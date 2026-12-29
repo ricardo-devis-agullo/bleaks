@@ -1,0 +1,162 @@
+namespace bleaks.sources.history.dump
+
+// Developer tool: print every history fragment of a repository, one sorted line each:
+//   sha  resource  path  start_line  fnv64(raw)  len(raw)  blob= author= date= committer= cdate= msg=fnv64(message)
+// usage: dump REPO [--revision R] [--include a,b] [--exclude a,b] [--max-commits N]
+//             [--commit-list ID,ID] [--raw] [--stats] [--secrets] [--batch N] [--repeat N]
+// --secrets prints "sha path line fnv64(value)" for what a `(?s)\A.+` rule finds in each fragment.
+
+@overflow(wrap)
+priv fn fnv(s: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for c in s {
+        h = (h ^ c.to_u64()) * 1099511628211
+    }
+    h
+}
+
+priv fn hex16(v: u64) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(16)
+    let i: u64 = 0
+    while i < 16 {
+        out.push_byte(digits[(v >> ((15 - i) * 4)) & 15])
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 1 {
+            std.sys.Stdio.eprintln("usage: dump REPO [--revision R] [--include a,b] [--max-commits N] [--raw] [--stats]")
+            return 2
+        }
+        let options = bleaks.sources.history.HistoryOptions { max_archive_depth: 0 }
+        let raw = false
+        let stats = false
+        let secrets = false
+        let batch: u64 = 64
+        let repeat: u64 = 1
+        let i: u64 = 1
+        while i < args.len() {
+            let a = args[i]
+            let v = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+            if a == "--revision" {
+                options.revision = v
+                i += 1
+            } else if a == "--include" {
+                options.include = v.split(",")
+                i += 1
+            } else if a == "--exclude" {
+                options.exclude = v.split(",")
+                i += 1
+            } else if a == "--max-commits" {
+                options.max_count = std.num.parse_u64(v) ?? 0
+                i += 1
+            } else if a == "--workers" {
+                options.workers = std.num.parse_u64(v) ?? 0
+                i += 1
+            } else if a == "--repeat" {
+                repeat = std.num.parse_u64(v) ?? 1
+                i += 1
+            } else if a == "--batch" {
+                batch = std.num.parse_u64(v) ?? 64
+                i += 1
+            } else if a == "--commit-list" {
+                options.commits = .Some(v.split(","))
+                i += 1
+            } else if a == "--raw" {
+                raw = true
+            } else if a == "--stats" {
+                stats = true
+            } else if a == "--secrets" {
+                secrets = true
+            }
+            i += 1
+        }
+        for _ in 1..repeat {
+            let again = try bleaks.sources.history.HistoryScan.open(args[0], options)
+            if again is .Ok(s) {
+                let ws: Vec<bleaks.sources.history.HistoryWarning> = []
+                while !s.done() {
+                    let _ = try s.next_batch(batch, mut ws)
+                }
+            }
+        }
+        let t0 = std.perf.now_ns()
+        let opened = try bleaks.sources.history.HistoryScan.open(args[0], options)
+        let scan = match opened {
+            .Ok(s) => s,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: ${e.message()}")
+                return 1
+            }
+        }
+        let t1 = std.perf.now_ns()
+        let lines: Vec<str> = []
+        let warnings: Vec<bleaks.sources.history.HistoryWarning> = []
+        let count: u64 = 0
+        let bytes: u64 = 0
+        while !scan.done() {
+            let got = try scan.next_batch(batch, mut warnings)
+            let frags = match got {
+                .Ok(f) => f,
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("error: ${e.message()}")
+                    return 1
+                }
+            }
+            for f in frags {
+                count += 1
+                bytes += f.raw.len()
+                if stats {
+                    continue
+                }
+                let c = scan.commits[f.commit]
+                if secrets {
+                    // What a `(?s)\A.+` rule reports: the text up to the first ill-formed byte,
+                    // without leading and trailing newlines.
+                    let b: [u8] = f.raw
+                    let stop = std.bytes.find_byte(b, 0, b.len(), 0x1A)
+                    let lo: u64 = 0
+                    let hi = stop
+                    while lo < hi && b[lo] == '\n' {
+                        lo += 1
+                    }
+                    while hi > lo && b[hi - 1] == '\n' {
+                        hi -= 1
+                    }
+                    if stop > 0 {
+                        lines.push("${c.sha}\t${f.path}\t${f.start_line}\t${hex16(fnv(b[lo..hi]))}")
+                    }
+                    continue
+                }
+                let line = "${c.sha}\t${f.resource.attribute()}\t${f.path}\t${f.start_line}\t${hex16(fnv(f.raw))}\t${f.raw.len()}"
+                if raw {
+                    line.push("\n")
+                    line.push(f.raw)
+                }
+                line.push("\tblob=${f.blob_sha}\tauthor=${c.author_name} <${c.author_email}>\tdate=${c.date}\tcommitter=${c.committer_name} <${c.committer_email}>\tcdate=${c.committer_date}\tmsg=${hex16(fnv(c.message))}")
+                lines.push(line)
+            }
+        }
+        let t2 = std.perf.now_ns()
+        for w in warnings {
+            std.sys.Stdio.eprintln("warning: ${w.msg}")
+        }
+        if stats {
+            std.sys.Stdio.eprintln("commits ${scan.commits.len()} fragments $count bytes $bytes walk ${(t1 - t0) / 1000000} ms diff ${(t2 - t1) / 1000000} ms")
+            return 0
+        }
+        lines.sort()
+        let out = std.bytes.Bytes.new()
+        for l in lines {
+            out.push_str(l)
+            out.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(out.view_of()) catch { _ => {} }
+        0
+    }
+}

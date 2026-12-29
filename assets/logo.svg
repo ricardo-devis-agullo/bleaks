@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 160" width="128" height="160" role="img" aria-label="bleaks">
+  <title>bleaks</title>
+  <defs>
+    <linearGradient id="drop" x1="0" y1="0" x2="0.35" y2="1">
+      <stop offset="0" stop-color="#4dc3ff"/>
+      <stop offset="0.55" stop-color="#1279d6"/>
+      <stop offset="1" stop-color="#003a7d"/>
+    </linearGradient>
+    <linearGradient id="drip" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1279d6"/>
+      <stop offset="1" stop-color="#003a7d"/>
+    </linearGradient>
+    <mask id="keyhole">
+      <rect width="128" height="160" fill="#fff"/>
+      <circle cx="64" cy="78" r="13" fill="#000"/>
+      <path d="M57 84 L71 84 L75 108 Q64 112 53 108 Z" fill="#000"/>
+    </mask>
+  </defs>
+  <path d="M64 6 C64 6 20 58 20 86 A44 44 0 0 0 108 86 C108 58 64 6 64 6 Z" fill="url(#drop)" mask="url(#keyhole)"/>
+  <path d="M40 60 C46 46 54 34 60 26" stroke="#fff" stroke-opacity="0.4" stroke-width="6" stroke-linecap="round" fill="none"/>
+  <path d="M52 134 C52 134 44 144 44 149 A8 8 0 0 0 60 149 C60 144 52 134 52 134 Z" fill="url(#drip)"/>
+  <path d="M77 138 C77 138 71 146 71 150 A6 6 0 0 0 83 150 C83 146 77 138 77 138 Z" fill="url(#drip)"/>
+</svg>

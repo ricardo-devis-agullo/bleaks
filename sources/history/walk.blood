@@ -1,0 +1,190 @@
+namespace bleaks.sources.history
+
+// The commit walk, a port of betterleaks' sources/gogit/history.go: newest committer
+// time first (ties by discovery sequence), each commit once, from a revision, a range
+// "A..B", a commit list, or HEAD plus every ref except refs/notes/*. SPEC §2.6.2.
+
+@derive(Copy)
+priv struct Position {
+    id: Oid
+    when: i64
+    seq: u64
+}
+
+/// Whether `a` pops before `b`.
+priv fn Position.before(a: Position, b: Position) -> bool {
+    if a.when == b.when {
+        return a.seq < b.seq
+    }
+    a.when > b.when
+}
+
+/// A binary heap of positions.
+priv struct Frontier {
+    items: Vec<Position> = []
+}
+
+priv fn Frontier.push(mut h: Frontier, p: Position) {
+    h.items.push(p)
+    let i = h.items.len() - 1
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if !h.items[i].before(h.items[parent]) {
+            break
+        }
+        h.items.swap(i, parent)
+        i = parent
+    }
+}
+
+priv fn Frontier.pop(mut h: Frontier) -> Option<Position> {
+    if h.items.len() == 0 {
+        return .None
+    }
+    let top = h.items[0]
+    let last = h.items.len() - 1
+    h.items.swap(0, last)
+    h.items.truncate(last)
+    let i: u64 = 0
+    let n = h.items.len()
+    loop {
+        let l = 2 * i + 1
+        let r = l + 1
+        let best = i
+        if l < n && h.items[l].before(h.items[best]) {
+            best = l
+        }
+        if r < n && h.items[r].before(h.items[best]) {
+            best = r
+        }
+        if best == i {
+            break
+        }
+        h.items.swap(i, best)
+        i = best
+    }
+    .Some(top)
+}
+
+/// The history walk state.
+pub struct Walk {
+    priv seen: Set<Oid> = Set.new()
+    priv frontier: Frontier = Frontier {}
+    priv pending: Map<Oid, Commit> = Map.new()
+    priv seq: u64 = 0
+    priv skip_parents: bool = false
+}
+
+priv fn Walk.enqueue(mut w: Walk, move c: Commit) {
+    w.seen.insert(c.id)
+    w.frontier.push(Position { id: c.id, when: c.committer.when, seq: w.seq })
+    w.seq += 1
+    w.pending.insert(c.id, c)
+}
+
+priv fn Walk.tip(mut w: Walk, repo: Repo, mut reader: ObjectReader, id: Oid) needs { std.sys.Fs } fails { HistoryError } {
+    let .Some(c) = repo.peel(mut reader, id)? else { return }
+    if !w.seen.contains(c.id) {
+        w.enqueue(c)
+    }
+}
+
+/// Mark everything reachable from `id` as visited.
+priv fn Walk.exclude(mut w: Walk, repo: Repo, mut reader: ObjectReader, id: Oid) needs { std.sys.Fs } fails { HistoryError } {
+    let .Some(c) = repo.peel(mut reader, id)? else { return }
+    let stack: Vec<Oid> = [c.id]
+    while stack.len() > 0 {
+        let cur = stack.pop() ?? Oid.zero()
+        if w.seen.contains(cur) {
+            continue
+        }
+        w.seen.insert(cur)
+        let commit = repo.commit(mut reader, cur)?
+        for p in repo.parents(commit) {
+            stack.push(p)
+        }
+    }
+}
+
+/// Start a walk (`history.go:60-103`).
+pub fn Walk.start(repo: Repo, mut reader: ObjectReader, revision: str, commit_list: Option<Vec<str>>) -> Walk needs { std.sys.Fs } fails { HistoryError } {
+    let w = Walk {}
+    if commit_list is .Some(ids) {
+        w.skip_parents = true
+        for text in ids {
+            if !is_hex(text, repo.width * 2) {
+                fail HistoryError.Invalid { msg: "invalid commit ID \"$text\"; use a full object ID" }
+            }
+            let .Some(id) = Oid.parse_hex(text) else { fail HistoryError.Invalid { msg: "invalid commit ID \"$text\"; use a full object ID" } }
+            let .Some(c) = repo.peel(mut reader, id)? else { fail HistoryError.Invalid { msg: "$text is not a commit" } }
+            if !w.seen.contains(c.id) {
+                w.enqueue(c)
+            }
+        }
+        return w
+    }
+    if revision.is_empty() {
+        if repo.resolve_reference("HEAD") is .Some(head) {
+            w.tip(repo, mut reader, head)?
+        }
+        for ref in repo.references() {
+            if ref.name.starts_with("refs/notes/") {
+                continue
+            }
+            let id = if ref.target.is_empty() {
+                ref.id
+            } else {
+                let .Some(resolved) = repo.resolve_reference(ref.name) else {
+                    if ref.name == "HEAD" {
+                        continue
+                    }
+                    fail HistoryError.Missing { msg: "resolve ref ${ref.name}: reference not found" }
+                }
+                resolved
+            }
+            w.tip(repo, mut reader, id)?
+        }
+        return w
+    }
+    let target = revision.clone()
+    let dots: Option<u64> = try revision.find("..")
+    if dots is .Some(at) {
+        let from = revision[..at].clone()
+        let to = revision[at + 2..].clone()
+        if from.is_empty() {
+            from = "HEAD"
+        }
+        if to.is_empty() {
+            to = "HEAD"
+        }
+        let from_id = repo.resolve_revision(mut reader, from) catch {
+            e => fail HistoryError.Missing { msg: "resolve revision \"$from\": ${e.message()}" }
+        }
+        w.exclude(repo, mut reader, from_id)?
+        target = to
+    }
+    let id = repo.resolve_revision(mut reader, target) catch {
+        e => fail HistoryError.Missing { msg: "resolve revision \"$target\": ${e.message()}" }
+    }
+    w.tip(repo, mut reader, id)?
+    w
+}
+
+/// The next commit, newest committer time first; `.None` when the walk is done.
+pub fn Walk.next(mut w: Walk, repo: Repo, mut reader: ObjectReader) -> Option<Commit> needs { std.sys.Fs } fails { HistoryError } {
+    let .Some(p) = w.frontier.pop() else { return .None }
+    let .Some(c) = w.pending.remove(p.id) else { fail HistoryError.Corrupt { msg: "walk lost a commit" } }
+    if w.skip_parents {
+        return .Some(c)
+    }
+    for id in repo.parents(c) {
+        if w.seen.contains(id) {
+            continue
+        }
+        let parent = repo.commit(mut reader, id) catch {
+            e => fail HistoryError.Missing { msg: "parent ${id.hex(repo.width)} of ${c.id.hex(repo.width)}: ${e.message()}" }
+        }
+        w.enqueue(parent)
+    }
+    .Some(c)
+}

@@ -1,0 +1,358 @@
+namespace expr
+
+// Go `regexp` (RE2) syntax on the Blood `regex` engine.
+//
+// The Blood engine reads most RE2 syntax the same way, but differs where Go is ASCII-only
+// or lenient. This rewrite makes the Blood pattern mean what Go's does:
+// - `\d \w \s \b` and their negations are ASCII classes (Blood's are Unicode);
+// - `{` that does not start a repetition, and `}`, are literal;
+// - escaped punctuation is a literal (`\<` is a word anchor in Blood);
+// - classes are re-emitted with escaped members, so `[` `&&` `--` stay literal;
+// - octal and `\Q...\E` escapes become hex literals.
+// Patterns are parsed in lossy mode, so an invalid UTF-8 byte behaves like Go's U+FFFD: `.`
+// and negated classes match it, `\w` does not.
+
+@derive(std.Show)
+priv struct RxErr {
+    msg: str
+}
+
+priv fn rx_err(move msg: str) -> RxErr { RxErr { msg } }
+
+priv fn push_hex_lit(mut out: str, r: u32) {
+    out.push("\\x{")
+    out.push(std.text.fmt_hex_u64_upper(r.to_u64(), 1))
+    out.push("}")
+}
+
+priv fn is_alnum(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// Ranges (inclusive) of Go's ASCII Perl classes, for use inside a class.
+priv fn perl_class_body(c: u8) -> str {
+    match c {
+        'd' => "0-9",
+        'D' => "\\x{0}-\\x{2F}\\x{3A}-\\x{10FFFF}",
+        'w' => "0-9A-Za-z_",
+        'W' => "\\x{0}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{5E}\\x{60}\\x{7B}-\\x{10FFFF}",
+        's' => "\\x{9}\\x{A}\\x{C}\\x{D}\\x{20}",
+        'S' => "\\x{0}-\\x{8}\\x{B}\\x{E}-\\x{1F}\\x{21}-\\x{10FFFF}",
+        _ => "",
+    }
+}
+
+priv fn is_perl_class(c: u8) -> bool {
+    c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' || c == 'S'
+}
+
+/// A single escaped scalar after `\` at `p[i]` (the byte after the backslash). Returns the
+/// scalar and the index after the escape.
+priv fn escape_scalar(p: [u8], i: u64) -> (u32, u64) fails { RxErr } {
+    let n = p.len()
+    if i >= n { fail rx_err("trailing backslash at end of expression") }
+    let c = p[i]
+    if c >= '0' && c <= '7' {
+        // Go: a lone \1-\7 is a backreference (unsupported); \0 and \NNN are octal.
+        if c != '0' && (i + 1 >= n || p[i + 1] < '0' || p[i + 1] > '7') { fail rx_err("invalid escape sequence") }
+        let v: u32 = (c - '0').to_u32()
+        let j = i + 1
+        let k: u64 = 0
+        while k < 2 && j < n && p[j] >= '0' && p[j] <= '7' {
+            v = v * 8 + (p[j] - '0').to_u32()
+            j += 1
+            k += 1
+        }
+        return (v, j)
+    }
+    if c == 'x' {
+        if i + 1 >= n { fail rx_err("invalid escape sequence") }
+        if p[i + 1] == '{' {
+            let j = i + 2
+            let v: u32 = 0
+            let digits: u64 = 0
+            while j < n && p[j] != '}' {
+                let h = hex_val(p[j])
+                if h >= 16 { fail rx_err("invalid escape sequence") }
+                v = v * 16 + h
+                digits += 1
+                if v > 0x10ffff { fail rx_err("invalid escape sequence") }
+                j += 1
+            }
+            if j >= n || digits == 0 { fail rx_err("invalid escape sequence") }
+            return (v, j + 1)
+        }
+        if i + 2 >= n { fail rx_err("invalid escape sequence") }
+        let h1 = hex_val(p[i + 1])
+        let h2 = hex_val(p[i + 2])
+        if h1 >= 16 || h2 >= 16 { fail rx_err("invalid escape sequence") }
+        return (h1 * 16 + h2, i + 3)
+    }
+    if c == 'a' { return (7, i + 1) }
+    if c == 'f' { return (12, i + 1) }
+    if c == 't' { return (9, i + 1) }
+    if c == 'n' { return (10, i + 1) }
+    if c == 'r' { return (13, i + 1) }
+    if c == 'v' { return (11, i + 1) }
+    if c < 0x80 && !is_alnum(c) { return (c.to_u32(), i + 1) }
+    fail rx_err("invalid escape sequence")
+}
+
+/// Copy `\p{...}`, `\pL`, `\P{...}` starting at the `p`/`P` at `i`.
+priv fn copy_unicode_class(p: [u8], i: u64, mut out: str) -> u64 fails { RxErr } {
+    let n = p.len()
+    if i + 1 >= n { fail rx_err("invalid character class range") }
+    let end = if p[i + 1] == '{' {
+        let j = i + 2
+        while j < n && p[j] != '}' { j += 1 }
+        if j >= n { fail rx_err("invalid character class range") }
+        j + 1
+    } else {
+        i + 1 + decode_rune(p, i + 1).1
+    }
+    out.push("\\")
+    out.push(std.text.from_utf8_slice(p[i..end]) catch { _ => { fail rx_err("invalid UTF-8") } })
+    end
+}
+
+/// One class member scalar at `i` (escape or literal) and the index after it.
+priv fn class_char(p: [u8], i: u64) -> (u32, u64) fails { RxErr } {
+    if p[i] == '\\' { return escape_scalar(p, i + 1)? }
+    let d = decode_rune(p, i)
+    (d.0, i + d.1)
+}
+
+/// Translate the class starting at `[` (`p[i]`); returns the index after `]`.
+priv fn translate_class(p: [u8], i: u64, mut out: str) -> u64 fails { RxErr } {
+    let n = p.len()
+    let j = i + 1
+    out.push("[")
+    if j < n && p[j] == '^' {
+        out.push("^")
+        j += 1
+    }
+    let first = true
+    loop {
+        if j >= n { fail rx_err("missing closing ]") }
+        if p[j] == ']' && !first {
+            out.push("]")
+            return j + 1
+        }
+        first = false
+        // POSIX [:name:] and [:^name:].
+        if p[j] == '[' && j + 1 < n && p[j + 1] == ':' {
+            let k = j + 2
+            while k + 1 < n && !(p[k] == ':' && p[k + 1] == ']') { k += 1 }
+            if k + 1 < n {
+                out.push(std.text.from_utf8_slice(p[j..(k + 2)]) catch { _ => { fail rx_err("invalid UTF-8") } })
+                j = k + 2
+                continue
+            }
+        }
+        if p[j] == '\\' && j + 1 < n && (p[j + 1] == 'p' || p[j + 1] == 'P') {
+            j = copy_unicode_class(p, j + 1, mut out)?
+            continue
+        }
+        if p[j] == '\\' && j + 1 < n && is_perl_class(p[j + 1]) {
+            out.push(perl_class_body(p[j + 1]))
+            j += 2
+            continue
+        }
+        let lo = class_char(p, j)?
+        j = lo.1
+        if j + 1 < n && p[j] == '-' && p[j + 1] != ']' {
+            let hi = class_char(p, j + 1)?
+            if hi.0 < lo.0 { fail rx_err("invalid character class range") }
+            push_hex_lit(mut out, lo.0)
+            out.push("-")
+            push_hex_lit(mut out, hi.0)
+            j = hi.1
+        } else {
+            push_hex_lit(mut out, lo.0)
+        }
+    }
+}
+
+/// Whether `p[i..]` (at `{`) is a repetition `{n}`, `{n,}` or `{n,m}`; returns its end.
+priv fn repeat_end(p: [u8], i: u64) -> Option<u64> {
+    let n = p.len()
+    let j = i + 1
+    let start = j
+    while j < n && is_digit(p[j]) { j += 1 }
+    if j == start || j >= n { return .None }
+    if p[j] == ',' {
+        j += 1
+        while j < n && is_digit(p[j]) { j += 1 }
+    }
+    if j < n && p[j] == '}' { return .Some(j + 1) }
+    .None
+}
+
+/// Rewrite a Go regexp into an equivalent pattern for `regex.parse_runtime_lossy`.
+priv fn translate_go_regex(p: [u8]) -> str fails { RxErr } {
+    let out = ""
+    let n = p.len()
+    let i: u64 = 0
+    while i < n {
+        let c = p[i]
+        if c == '\\' {
+            if i + 1 >= n { fail rx_err("trailing backslash at end of expression") }
+            let e = p[i + 1]
+            if is_perl_class(e) {
+                out.push("[")
+                if e == 'D' || e == 'W' || e == 'S' {
+                    out.push("^")
+                    out.push(perl_class_body(std.text.ascii_lower(e)))
+                } else {
+                    out.push(perl_class_body(e))
+                }
+                out.push("]")
+                i += 2
+            } else if e == 'b' {
+                out.push("(?-u:\\b)")
+                i += 2
+            } else if e == 'B' {
+                out.push("(?-u:\\B)")
+                i += 2
+            } else if e == 'A' {
+                out.push("\\A")
+                i += 2
+            } else if e == 'z' {
+                out.push("\\z")
+                i += 2
+            } else if e == 'p' || e == 'P' {
+                i = copy_unicode_class(p, i + 1, mut out)?
+            } else if e == 'Q' {
+                let j = i + 2
+                while j < n && !(p[j] == '\\' && j + 1 < n && p[j + 1] == 'E') {
+                    let d = decode_rune(p, j)
+                    push_hex_lit(mut out, d.0)
+                    j += d.1
+                }
+                i = if j < n { j + 2 } else { j }
+            } else {
+                let sc = escape_scalar(p, i + 1)?
+                push_hex_lit(mut out, sc.0)
+                i = sc.1
+            }
+        } else if c == '[' {
+            i = translate_class(p, i, mut out)?
+        } else if c == '{' {
+            if repeat_end(p, i) is .Some(end) {
+                out.push(std.text.from_utf8_slice(p[i..end]) ?? "")
+                i = end
+            } else {
+                out.push("\\{")
+                i += 1
+            }
+        } else if c == '}' {
+            out.push("\\}")
+            i += 1
+        } else {
+            let d = decode_rune(p, i)
+            if d.0 == 0xfffd && d.1 == 1 && c >= 0x80 { fail rx_err("invalid UTF-8") }
+            out.push(std.text.from_utf8_slice(p[i..(i + d.1)]) ?? "")
+            i += d.1
+        }
+    }
+    out
+}
+
+/// A regex literal of a program, parsed and built into matchers on first use, per `Scratch`
+/// (`RxCache`): that is most of the cost of compiling a filter, and most filters never run.
+priv struct LazyRx {
+    pat: Vec<u8>
+    find: bool
+}
+
+/// A parsed Go-syntax pattern, or why it is refused.
+priv struct ParsedRx {
+    parsed: Option<regex.Parsed>
+    err: str
+}
+
+priv fn parse_go_regex(pat: [u8]) -> ParsedRx {
+    let tr = translate_go_regex(pat) catch { e => { return ParsedRx { parsed: .None, err: e.msg } } }
+    let parsed = regex.parse_runtime_lossy(tr) catch { e => { return ParsedRx { parsed: .None, err: e.why } } }
+    ParsedRx { parsed: .Some(parsed), err: "" }
+}
+
+/// Compile a Go-syntax pattern. `find` also builds the leftmost-first engine `findMatch`
+/// needs. A pattern either engine refuses keeps the reason in `err`.
+priv fn compile_go_regex(pat: [u8], find: bool) -> Rx {
+    let l = parse_go_regex(pat)
+    let .Some(parsed) = l.parsed else { return Rx { m: .None, pike: .None, err: l.err.clone() } }
+    build_rx(parsed, find)
+}
+
+/// The matchers of a parsed pattern.
+priv fn build_rx(parsed: regex.Parsed, find: bool) -> Rx {
+    // Prefer the bounded DFA build; fall back to runtime budgets (PikeVM) when it refuses.
+    let m = regex.Matcher.from_parsed(parsed, regex.CompileOptions {}) catch {
+        _ => {
+            regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime }) catch { e => { return Rx { m: .None, pike: .None, err: e.why } } }
+        }
+    }
+    if !find { return Rx { m: .Some(m), pike: .None, err: "" } }
+    let pk = regex.pike_from_parsed(parsed) catch { e => { return Rx { m: .None, pike: .None, err: e.why } } }
+    Rx { m: .Some(m), pike: .Some(pk), err: "" }
+}
+
+/// Go `regexp.MatchString`.
+priv fn rx_is_match(rx: Rx, hay: [u8]) -> bool {
+    if rx.m is .Some(m) { return regex.is_match_bytes(m, hay) }
+    false
+}
+
+/// The regex literals of the programs a `Scratch` evaluated, built on first use, with their
+/// search state.
+priv struct RxCache {
+    /// `(program id << 20) | literal index` to an index of the vectors below.
+    index: Map<u64, u64> = Map.new()
+    rxs: Vec<Rx> = []
+    scs: Vec<regex.Scratch> = []
+    works: Vec<Option<regex.PikeWork>> = []
+}
+
+/// The cache slot of literal `id` of `p`, built now if it is not yet.
+priv fn rx_slot(mut c: RxCache, p: Program, id: u64) -> u64 {
+    let key = (p.id << 20) | id
+    if c.index.lookup(key) is .Some(i) {
+        return i
+    }
+    let rx = compile_go_regex(p.rxs[id].pat, p.rxs[id].find)
+    c.scs.push(if rx.m is .Some(m) { m.scratch() } else { regex.Scratch.new() })
+    c.rxs.push(rx)
+    c.works.push(.None)
+    let i = c.rxs.len() - 1
+    c.index.insert(key, i)
+    i
+}
+
+/// Fails when literal `id` of `p` is refused (building it now if needed).
+priv fn rx_check(mut c: RxCache, p: Program, id: u64) fails { EvalError } {
+    let i = rx_slot(mut c, p, id)
+    if c.rxs[i].err.len() > 0 {
+        fail EvalError { msg: "invalid regex pattern: ${c.rxs[i].err}" }
+    }
+}
+
+/// `rx_is_match` for literal `id` of `p`; fails when the pattern was refused.
+priv fn rx_hit(mut c: RxCache, p: Program, id: u64, hay: [u8]) -> bool fails { EvalError } {
+    let i = rx_slot(mut c, p, id)
+    if c.rxs[i].m is .Some(m) {
+        return m.is_match_bytes_at_scratch(hay, 0, mut c.scs[i])
+    }
+    fail EvalError { msg: "invalid regex pattern: ${c.rxs[i].err}" }
+}
+
+/// The leftmost-first match of literal `id` of `p` (`findMatch`); fails when it was refused.
+priv fn rx_find(mut c: RxCache, p: Program, id: u64, hay: [u8]) -> Option<regex.Span> fails { EvalError } {
+    let i = rx_slot(mut c, p, id)
+    let .Some(pk) = c.rxs[i].pike else { fail EvalError { msg: "invalid regex pattern: ${c.rxs[i].err}" } }
+    let w = match std.mem.replace(mut c.works[i], .None) {
+        .Some(x) => x,
+        .None => pk.work(),
+    }
+    let res = regex.find_first_bytes(pk, mut w, hay, 0)
+    c.works[i] = .Some(w)
+    res
+}

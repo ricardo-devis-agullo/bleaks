@@ -1,0 +1,399 @@
+namespace expr
+
+// Byte-string helpers with Go's `strings`, `unicode`, `encoding/base64` and `math` semantics.
+
+/// Decode the scalar at `i` like Go's `utf8.DecodeRune`: an invalid or truncated sequence is
+/// U+FFFD with width 1.
+priv fn decode_rune(s: [u8], i: u64) -> (u32, u64) {
+    let c = s[i]
+    if c < 0x80 { return (c.to_u32(), 1) }
+    let d = std.bytes.decode_utf8_at(s, i) catch { std.Malformed { .. } => { return (0xfffd, 1) } }
+    let r: u32 = d.c
+    (r, d.len)
+}
+
+/// Go's `utf8.RuneCount`: invalid bytes count one each.
+priv fn rune_count(s: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] < 0x80 {
+            i += 1
+        } else {
+            i += decode_rune(s, i).1
+        }
+        n += 1
+    }
+    n
+}
+
+priv fn is_ascii(s: [u8]) -> bool {
+    for i in 0..s.len() {
+        if s[i] >= 0x80 { return false }
+    }
+    true
+}
+
+priv fn push_scalar_go(mut out: std.bytes.Bytes, r: u32) {
+    let ok = r <= 0x10ffff && (r < 0xd800 || r > 0xdfff)
+    let _ = out.push_scalar(if ok { r } else { 0xfffd })
+}
+
+/// `strings.ToLower`.
+priv fn go_lower_into(s: [u8], mut out: std.bytes.Bytes) {
+    if is_ascii(s) {
+        for i in 0..s.len() {
+            out.push_byte(std.text.ascii_lower(s[i]))
+        }
+        return
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let d = decode_rune(s, i)
+        if d.0 < 0x80 {
+            out.push_byte(std.text.ascii_lower(d.0.to_u8()))
+        } else {
+            let c = std.text.Char.check(d.0) ?? std.text.Char(0xfffd)
+            push_scalar_go(mut out, std.text.lower_char(c))
+        }
+        i += d.1
+    }
+}
+
+/// `strings.ToUpper`.
+priv fn go_upper_into(s: [u8], mut out: std.bytes.Bytes) {
+    if is_ascii(s) {
+        for i in 0..s.len() {
+            out.push_byte(std.text.ascii_upper(s[i]))
+        }
+        return
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let d = decode_rune(s, i)
+        if d.0 < 0x80 {
+            out.push_byte(std.text.ascii_upper(d.0.to_u8()))
+        } else {
+            let c = std.text.Char.check(d.0) ?? std.text.Char(0xfffd)
+            push_scalar_go(mut out, std.text.upper_char(c))
+        }
+        i += d.1
+    }
+}
+
+/// Go's `unicode.IsSpace`.
+priv fn is_space_rune(r: u32) -> bool {
+    r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == 0x0b || r == 0x0c || r == 0x85 || r == 0xa0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200a) || r == 0x2028 || r == 0x2029 || r == 0x202f || r == 0x205f || r == 0x3000
+}
+
+/// `strings.TrimSpace` as a sub-range of `s`.
+priv fn trim_space_range(s: [u8]) -> (u64, u64) {
+    let lo: u64 = 0
+    while lo < s.len() {
+        let d = decode_rune(s, lo)
+        if !is_space_rune(d.0) || (d.0 == 0xfffd && d.1 == 1) { break }
+        lo += d.1
+    }
+    let hi = lo
+    let i = lo
+    while i < s.len() {
+        let d = decode_rune(s, i)
+        i += d.1
+        if !is_space_rune(d.0) { hi = i }
+    }
+    (lo, hi)
+}
+
+priv fn cutset_has(cut: [u8], r: u32) -> bool {
+    let i: u64 = 0
+    while i < cut.len() {
+        let d = decode_rune(cut, i)
+        if d.0 == r { return true }
+        i += d.1
+    }
+    false
+}
+
+/// `strings.Trim(s, cutset)` as a sub-range of `s`.
+priv fn trim_cutset_range(s: [u8], cut: [u8]) -> (u64, u64) {
+    if s.len() == 0 || cut.len() == 0 { return (0, s.len()) }
+    if is_ascii(cut) {
+        let lo: u64 = 0
+        let hi = s.len()
+        while lo < hi && s[lo] < 0x80 && in_bytes(cut, s[lo]) { lo += 1 }
+        while hi > lo && s[hi - 1] < 0x80 && in_bytes(cut, s[hi - 1]) { hi -= 1 }
+        return (lo, hi)
+    }
+    let lo: u64 = 0
+    while lo < s.len() {
+        let d = decode_rune(s, lo)
+        if !cutset_has(cut, d.0) { break }
+        lo += d.1
+    }
+    // Trailing runes: walk forward, remembering where the last kept rune ends.
+    let hi = lo
+    let i = lo
+    while i < s.len() {
+        let d = decode_rune(s, i)
+        i += d.1
+        if !cutset_has(cut, d.0) { hi = i }
+    }
+    (lo, hi)
+}
+
+priv fn in_bytes(set: [u8], c: u8) -> bool {
+    for i in 0..set.len() {
+        if set[i] == c { return true }
+    }
+    false
+}
+
+priv fn has_prefix(s: [u8], p: [u8]) -> bool {
+    p.len() <= s.len() && s[0..p.len()].eq(p)
+}
+
+priv fn has_suffix(s: [u8], p: [u8]) -> bool {
+    p.len() <= s.len() && s[(s.len() - p.len())..s.len()].eq(p)
+}
+
+/// `strings.Index`: first byte offset of `sep` in `s` at or after `from`.
+priv fn index_from(s: [u8], sep: [u8], from: u64) -> Option<u64> {
+    let n = sep.len()
+    if n == 0 { return if from <= s.len() { .Some(from) } else { .None } }
+    if n > s.len() { return .None }
+    let first = sep[0]
+    let i = from
+    let last = s.len() - n
+    while i <= last {
+        if s[i] == first && s[i..(i + n)].eq(sep) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn last_index(s: [u8], sep: [u8]) -> Option<u64> {
+    let n = sep.len()
+    if n == 0 { return .Some(s.len()) }
+    if n > s.len() { return .None }
+    let i = s.len() - n + 1
+    while i > 0 {
+        i -= 1
+        if s[i..(i + n)].eq(sep) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn count_sep(s: [u8], sep: [u8]) -> u64 {
+    if sep.len() == 0 { return rune_count(s) + 1 }
+    let n: u64 = 0
+    let i: u64 = 0
+    while index_from(s, sep, i) is .Some(j) {
+        n += 1
+        i = j + sep.len()
+    }
+    n
+}
+
+/// `strings.Replace(s, old, new, n)`; `n < 0` replaces every match.
+priv fn go_replace_into(s: [u8], old: [u8], new: [u8], n: i64, mut out: std.bytes.Bytes) {
+    if old.eq(new) || n == 0 {
+        out.push_bytes(s)
+        return
+    }
+    let m = count_sep(s, old)
+    if m == 0 {
+        out.push_bytes(s)
+        return
+    }
+    let limit: u64 = if n < 0 || n.to_u64() > m { m } else { n.to_u64() }
+    let start: u64 = 0
+    for k in 0..limit {
+        let j = start
+        if old.len() == 0 {
+            if k > 0 {
+                j += decode_rune(s, start).1
+            }
+        } else {
+            j = index_from(s, old, start) ?? s.len()
+        }
+        out.push_bytes(s[start..j])
+        out.push_bytes(new)
+        start = j + old.len()
+    }
+    out.push_bytes(s[start..s.len()])
+}
+
+priv fn b64_val(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { return c - 'A' }
+    if c >= 'a' && c <= 'z' { return c - 'a' + 26 }
+    if c >= '0' && c <= '9' { return c - '0' + 52 }
+    if c == '+' { return 62 }
+    if c == '/' { return 63 }
+    0xff
+}
+
+/// `base64.StdEncoding.DecodeString`: padding required, CR and LF ignored, unused
+/// trailing bits ignored. Fails on corrupt input.
+priv fn go_b64_decode_into(src: [u8], mut out: std.bytes.Bytes) -> bool {
+    let si: u64 = 0
+    let n = src.len()
+    loop {
+        // decodeQuantum
+        let dbuf: [u8; 4] = [0, 0, 0, 0]
+        let dlen: u64 = 4
+        let j: u64 = 0
+        let corrupt = false
+        let ended = false
+        while j < 4 {
+            if si == n {
+                if j == 0 { return true }
+                return false
+            }
+            let c = src[si]
+            si += 1
+            let v = b64_val(c)
+            if v != 0xff {
+                dbuf[j] = v
+                j += 1
+                continue
+            }
+            if c == '\n' || c == '\r' { continue }
+            if c != '=' { return false }
+            // Padding.
+            if j == 0 || j == 1 { return false }
+            if j == 2 {
+                while si < n && (src[si] == '\n' || src[si] == '\r') { si += 1 }
+                if si == n { return false }
+                if src[si] != '=' { return false }
+                si += 1
+            }
+            while si < n && (src[si] == '\n' || src[si] == '\r') { si += 1 }
+            if si < n { corrupt = true }
+            dlen = j
+            ended = true
+            break
+        }
+        let val: u32 = (dbuf[0].to_u32() << 18) | (dbuf[1].to_u32() << 12) | (dbuf[2].to_u32() << 6) | dbuf[3].to_u32()
+        let b0 = (val >> 16).to_u8()
+        let b1 = (val >> 8).to_u8()
+        let b2 = val.to_u8()
+        if dlen >= 2 { out.push_byte(b0) }
+        if dlen >= 3 { out.push_byte(b1) }
+        if dlen >= 4 { out.push_byte(b2) }
+        if corrupt { return false }
+        if ended { return true }
+    }
+}
+
+/// `base64.StdEncoding.EncodeToString`.
+priv fn go_b64_encode_into(src: [u8], mut out: std.bytes.Bytes) {
+    out.push_str(std.enc.base64_str(src, .Standard))
+}
+
+// ---------------------------------------------------------------------------
+// math: Go's pure-Go `Log`, `Log2` and `Frexp`, so entropy matches bit for bit.
+
+priv fn go_frexp(x: f64) -> (f64, i64) {
+    if x == 0.0 || std.f64.is_infinite(x) || std.f64.is_nan(x) { return (x, 0) }
+    let f = x
+    let e: i64 = 0
+    if std.f64.abs(f) < 2.2250738585072014e-308 {
+        f = f * 4503599627370496.0
+        e = -52
+    }
+    let bits = std.f64.to_bits(f)
+    e += ((bits >> 52) & 0x7ff).to_i64() - 1023 + 1
+    let nb = (bits & ~(0x7ffu64 << 52)) | (1022u64 << 52)
+    (std.f64.from_bits(nb), e)
+}
+
+priv fn go_log(x: f64) -> f64 {
+    let ln2_hi = 6.93147180369123816490e-01
+    let ln2_lo = 1.90821492927058770002e-10
+    let l1 = 6.666666666666735130e-01
+    let l2 = 3.999999999940941908e-01
+    let l3 = 2.857142874366239149e-01
+    let l4 = 2.222219843214978396e-01
+    let l5 = 1.818357216161805012e-01
+    let l6 = 1.531383769920937332e-01
+    let l7 = 1.479819860511658591e-01
+    if std.f64.is_nan(x) || (std.f64.is_infinite(x) && x > 0.0) { return x }
+    if x < 0.0 { return std.f64.NAN }
+    if x == 0.0 { return std.f64.NEG_INFINITY }
+    let fr = go_frexp(x)
+    let f1 = fr.0
+    let ki = fr.1
+    if f1 < 0.7071067811865476 {
+        f1 = f1 * 2.0
+        ki -= 1
+    }
+    let f = f1 - 1.0
+    let k = ki.to_f64()
+    // Same operations, and the same fused multiply-adds, as Go 1.26 emits for math.log on
+    // arm64: t1 + t2 and every `hfsq` use are fused.
+    let s = f / (2.0 + f)
+    let s2 = s * s
+    let s4 = s2 * s2
+    let poly1 = std.f64.fma(s4, std.f64.fma(s4, std.f64.fma(s4, l7, l5), l3), l1)
+    let t2 = s4 * std.f64.fma(s4, std.f64.fma(s4, l6, l4), l2)
+    let r = std.f64.fma(s2, poly1, t2)
+    let half_f = 0.5 * f
+    let a = std.f64.fma(s, std.f64.fma(half_f, f, r), k * ln2_lo)
+    let b = std.f64.fma(half_f, f, 0.0 - a)
+    let c = b - f
+    std.f64.fma(k, ln2_hi, 0.0 - c)
+}
+
+priv fn go_log2(x: f64) -> f64 {
+    let fr = go_frexp(x)
+    if fr.0 == 0.5 { return (fr.1 - 1).to_f64() }
+    std.f64.fma(go_log(fr.0), 1.4426950408889634, fr.1.to_f64())
+}
+
+/// betterleaks `ShannonEntropy`: Shannon entropy of the bytes of `s`, bit for bit as Go
+/// computes it on arm64 (terms summed in ascending byte order, fused updates).
+pub fn entropy(s: [u8]) -> f64 {
+    if s.len() == 0 { return 0.0 }
+    let freq: [u64; 256] = [0; 256]
+    let seen: [u8; 256] = [0; 256]
+    let k: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        let f = freq[c.to_u64()]
+        if f == 0 {
+            seen[k] = c
+            k += 1
+        }
+        freq[c.to_u64()] = f + 1
+    }
+    // Visit the distinct bytes in ascending order, as Go's loop over all 256 counts does.
+    for a in 1..k {
+        let x = seen[a]
+        let j = a
+        while j > 0 && seen[j - 1] > x {
+            seen[j] = seen[j - 1]
+            j -= 1
+        }
+        seen[j] = x
+    }
+    // log2(f/n) depends only on the count, so reuse it while the count repeats.
+    let n = s.len().to_f64()
+    let h = 0.0
+    let last_f: u64 = 0
+    let last_l = 0.0
+    for a in 0..k {
+        let f = freq[seen[a].to_u64()]
+        let p = f.to_f64() / n
+        if f != last_f {
+            last_l = go_log2(p)
+            last_f = f
+        }
+        h = std.f64.fma(0.0 - p, last_l, h)
+    }
+    h
+}
+
+/// `math.Pow` for the cases Expr's `**` reaches.
+priv fn go_pow(x: f64, y: f64) -> f64 {
+    std.f64.pow(x, y)
+}

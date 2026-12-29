@@ -1,0 +1,313 @@
+namespace bleaks.sources
+
+// The remote a git scan links findings to (SPEC §2.6.6; `sources/gogit/metadata.go:198-222`,
+// `scm/remote.go`): the current branch's remote, else the only remote, else `origin`; its
+// first URL turned into a public web URL; the platform inferred from the host unless given.
+
+/// `scm.PlatformFromString`: the canonical platform name, or `.None` for an invalid value.
+pub fn platform_name(s: str) -> Option<str> {
+    let l = bleaks.config.ascii_lower(s)
+    match l {
+        "" => .Some("unknown"),
+        "unknown" => .Some("unknown"),
+        "none" => .Some("none"),
+        "github" => .Some("github"),
+        "gitlab" => .Some("gitlab"),
+        "azuredevops" => .Some("azuredevops"),
+        "gitea" => .Some("gitea"),
+        "bitbucket" => .Some("bitbucket"),
+        _ => .None,
+    }
+}
+
+/// `scm.PlatformFromHost`.
+pub fn platform_from_host(host: str) -> str {
+    match bleaks.config.ascii_lower(host) {
+        "github.com" => "github",
+        "gitlab.com" => "gitlab",
+        "dev.azure.com" => "azuredevops",
+        "visualstudio.com" => "azuredevops",
+        "gitea.com" => "gitea",
+        "code.forgejo.org" => "gitea",
+        "codeberg.org" => "gitea",
+        "bitbucket.org" => "bitbucket",
+        _ => "unknown",
+    }
+}
+
+priv fn is_host_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-'
+}
+
+priv fn is_path_byte(c: u8) -> bool {
+    is_host_byte(c) || c == '_' || c == '/'
+}
+
+/// The scp-like form `[user@]host:[port/]path[.git]` as `https://host/path`.
+priv fn scp_to_https(remote: str) -> Option<str> {
+    let b: [u8] = remote
+    let start: u64 = 0
+    // `(?:[^/@:\s]+@)?`: a user part when the text up to the first `@` has none of `/@:` or
+    // whitespace.
+    let at = std.bytes.find_byte(b, 0, b.len(), '@')
+    if at < b.len() && at > 0 {
+        let ok = true
+        for i in 0..at {
+            let c = b[i]
+            if c == '/' || c == ':' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C {
+                ok = false
+            }
+        }
+        if ok {
+            start = at + 1
+        }
+    }
+    let i = start
+    while i < b.len() && is_host_byte(b[i]) {
+        i += 1
+    }
+    if i == start || i >= b.len() || b[i] != ':' || i - start <= 1 {
+        return .None
+    }
+    let host = remote[start..i].clone()
+    let p = i + 1
+    // `(?:\d{1,5}/)?`
+    let d = p
+    while d < b.len() && d - p < 5 && b[d] >= '0' && b[d] <= '9' {
+        d += 1
+    }
+    if d > p && d < b.len() && b[d] == '/' {
+        // The port form is only taken when the rest still matches a path.
+        if rest_is_path(b, d + 1) {
+            p = d + 1
+        }
+    }
+    if !rest_is_path(b, p) {
+        return .None
+    }
+    let path = remote[p..remote.len()].clone()
+    if path.ends_with(".git") && path.len() > 4 {
+        path = path[0..path.len() - 4].clone()
+    }
+    .Some("https://$host/$path")
+}
+
+priv fn rest_is_path(b: [u8], from: u64) -> bool {
+    if from >= b.len() {
+        return false
+    }
+    for i in from..b.len() {
+        if !is_path_byte(b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// `scm.ResolveRemoteURL(platform, remote)`: `(platform, web URL)`; the URL is empty when the
+/// remote has none (local paths, other transports) or the platform is `none`.
+pub fn resolve_remote_url(platform: str, remote: str) -> (str, str) {
+    if platform == "none" {
+        return (platform.clone(), "")
+    }
+    let r = remote.trim()
+    if !r.contains("://") {
+        if scp_to_https(r) is .Some(u) {
+            r = u
+        }
+    }
+    let .Some(sep) = (try r.find("://")).ok() else { return (platform.clone(), "") }
+    let scheme = bleaks.config.ascii_lower(r[0..sep].clone())
+    let rest = r[sep + 3..r.len()].clone()
+    let b: [u8] = rest
+    let auth_end = b.len()
+    for i in 0..b.len() {
+        if b[i] == '/' || b[i] == '?' || b[i] == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let authority = rest[0..auth_end].clone()
+    let tail = rest[auth_end..rest.len()].clone()
+    // Drop the query and fragment.
+    let tb: [u8] = tail
+    let path_end = tb.len()
+    for i in 0..tb.len() {
+        if tb[i] == '?' || tb[i] == '#' {
+            path_end = i
+            break
+        }
+    }
+    let path = tail[0..path_end].clone()
+    // Drop userinfo.
+    let ab: [u8] = authority
+    let host_port = authority.clone()
+    let i = ab.len()
+    while i > 0 {
+        i -= 1
+        if ab[i] == '@' {
+            host_port = authority[i + 1..authority.len()].clone()
+            break
+        }
+    }
+    let hostname = host_only(host_port)
+    if hostname.is_empty() {
+        return (platform.clone(), "")
+    }
+    if scheme == "ssh" || scheme == "git" {
+        host_port = if hostname.contains(":") { "[$hostname]" } else { hostname.clone() }
+    } else if scheme != "http" && scheme != "https" {
+        return (platform.clone(), "")
+    }
+    let out_scheme = if scheme == "ssh" || scheme == "git" { "https" } else { scheme.clone() }
+    let p = if platform == "unknown" { platform_from_host(hostname) } else { platform.clone() }
+    let url = "$out_scheme://$host_port$path"
+    while url.ends_with("/") {
+        url = url[0..url.len() - 1].clone()
+    }
+    if url.ends_with(".git") {
+        url = url[0..url.len() - 4].clone()
+    }
+    (p, url)
+}
+
+/// `url.URL.Hostname`: the host without its port or IPv6 brackets.
+priv fn host_only(host_port: str) -> str {
+    if host_port.starts_with("[") {
+        let b: [u8] = host_port
+        let close = std.bytes.find_byte(b, 0, b.len(), ']')
+        return if close < b.len() { host_port[1..close].clone() } else { "" }
+    }
+    let b: [u8] = host_port
+    let colon = std.bytes.find_byte(b, 0, b.len(), ':')
+    host_port[0..colon].clone()
+}
+
+/// One `[section "sub"]` variable of a git config file.
+priv struct ConfigVar {
+    section: str
+    sub: str
+    name: str
+    value: str
+}
+
+/// A minimal git-config reader: section and variable names case-insensitive, subsections exact,
+/// quoted values with escapes, `#`/`;` comments.
+priv fn parse_git_config(text: str) -> Vec<ConfigVar> {
+    let out: Vec<ConfigVar> = []
+    let section = ""
+    let sub = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") {
+            let b: [u8] = line
+            let close = std.bytes.find_byte(b, 0, b.len(), ']')
+            let inner = line[1..std.num.min(close, b.len())].trim()
+            sub = ""
+            let ib: [u8] = inner
+            let q = std.bytes.find_byte(ib, 0, ib.len(), '"')
+            if q < ib.len() {
+                section = bleaks.config.ascii_lower(inner[0..q].trim())
+                let rest = inner[q + 1..inner.len()].clone()
+                if rest.ends_with("\"") {
+                    rest = rest[0..rest.len() - 1].clone()
+                }
+                sub = rest.replace("\\\"", "\"").replace("\\\\", "\\")
+            } else {
+                let dot = std.bytes.find_byte(ib, 0, ib.len(), '.')
+                if dot < ib.len() {
+                    section = bleaks.config.ascii_lower(inner[0..dot].clone())
+                    sub = inner[dot + 1..inner.len()].clone()
+                } else {
+                    section = bleaks.config.ascii_lower(inner)
+                }
+            }
+            continue
+        }
+        let lb: [u8] = line
+        let eq = std.bytes.find_byte(lb, 0, lb.len(), '=')
+        let name = bleaks.config.ascii_lower(line[0..eq].trim())
+        let value = if eq < lb.len() { config_value(line[eq + 1..line.len()]) } else { "true" }
+        out.push(ConfigVar { section: section.clone(), sub: sub.clone(), name, value })
+    }
+    out
+}
+
+priv fn config_value(raw: str) -> str {
+    let b: [u8] = raw.trim()
+    let out = std.bytes.Bytes.new()
+    let quoted = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '"' {
+            quoted = !quoted
+        } else if c == '\\' && i + 1 < b.len() {
+            i += 1
+            let e = b[i]
+            out.push_byte(if e == 'n' { '\n' } else if e == 't' { '\t' } else if e == 'b' { 8 } else { e })
+        } else if (c == '#' || c == ';') && !quoted {
+            break
+        } else {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    let s = out.to_str() ?? ""
+    s.trim()
+}
+
+/// The fetch URL betterleaks links to for the repository whose metadata lives in `git_dir`
+/// (HEAD) and `common_dir` (config), or `""`.
+pub fn repo_remote_url(git_dir: str, common_dir: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(common_dir, "config")) catch { _ => return "" }
+    let vars = parse_git_config(text)
+    let remotes: Vec<str> = []
+    for v in vars {
+        if v.section == "remote" && !remotes.contains(v.sub) {
+            remotes.push(v.sub.clone())
+        }
+    }
+    let name = if remotes.len() == 1 { remotes[0].clone() } else { "origin" }
+    let head = std.sys.Fs.read_text(std.path.join(git_dir, "HEAD")) catch { _ => "" }
+    let h = head.trim()
+    if h.starts_with("ref: refs/heads/") {
+        let branch = h["ref: refs/heads/".len()..h.len()].clone()
+        for v in vars {
+            if v.section == "branch" && v.sub == branch && v.name == "remote" && !v.value.is_empty() {
+                name = v.value.clone()
+            }
+        }
+    }
+    let urls: Vec<str> = []
+    for v in vars {
+        if v.section == "remote" && v.sub == name && v.name == "url" {
+            urls.push(v.value.clone())
+        }
+    }
+    for v in vars {
+        if v.section == "remote" && v.sub == name && v.name == "pushurl" {
+            urls.push(v.value.clone())
+        }
+    }
+    urls.get_cloned(0) ?? ""
+}
+
+test "remote URLs resolve like scm.ResolveRemoteURL" {
+    assert resolve_remote_url("unknown", "git@github.com:gitleaks/test.git") == ("github", "https://github.com/gitleaks/test")
+    assert resolve_remote_url("unknown", "https://user:pw@gitlab.com/a/b.git?x=1#frag") == ("gitlab", "https://gitlab.com/a/b")
+    assert resolve_remote_url("unknown", "ssh://git@example.com:2222/a/b/") == ("unknown", "https://example.com/a/b")
+    assert resolve_remote_url("unknown", "/srv/repo.git") == ("unknown", "")
+    assert resolve_remote_url("none", "https://github.com/a/b") == ("none", "")
+    assert resolve_remote_url("gitea", "https://git.example.org/a/b") == ("gitea", "https://git.example.org/a/b")
+    assert resolve_remote_url("unknown", "C:/repo") == ("unknown", "")
+}
+
+test "git config remotes" {
+    let vars = parse_git_config("[core]\n\tbare = false\n[remote \"origin\"]\n        url = git@github.com:gitleaks/test.git ; comment\n[branch \"main\"]\n\tremote = origin\n")
+    assert vars.len() == 3
+    assert vars[1].section == "remote" && vars[1].sub == "origin" && vars[1].value == "git@github.com:gitleaks/test.git"
+}

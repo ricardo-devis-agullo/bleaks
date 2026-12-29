@@ -1,0 +1,581 @@
+namespace bleaks.config
+
+priv const MAX_EXTEND_DEPTH: u64 = 2
+
+/// One configuration as decoded, before `[extend]` is resolved (`rawConfig`).
+priv struct Raw {
+    priv config: Config
+    priv extend_path: str = ""
+    priv use_default: bool = false
+    priv disabled_rules: Vec<str> = []
+}
+
+/// The embedded default configuration, validated and compiled.
+pub fn load_default() -> Config fails { ConfigError } {
+    let c = default_rules_unchecked()?
+    check_min_version(c.min_version, "")?
+    let done = finish(move c)?
+    // The build-time hashes hold for exactly this text.
+    done.pristine_default = DEFAULT_CONFIG.len() == DEFAULT_HASHES_TEXT_LEN
+    done
+}
+
+/// The embedded default configuration, decoded but neither validated nor compiled.
+pub fn default_rules_unchecked() -> Config fails { ConfigError } {
+    // Built by generated code when it was generated from this text (`default_built.blood`).
+    if DEFAULT_BUILT_TEXT_LEN == DEFAULT_CONFIG.len() {
+        return default_built()
+    }
+    decoded_default()?
+}
+
+/// The embedded default configuration, decoded from its TOML (what `default_built` reproduces).
+pub fn decoded_default() -> Config fails { ConfigError } {
+    let raw = decode_known(DEFAULT_CONFIG, "")?
+    normalize(move raw.config)
+}
+
+test "the generated default configuration is the decoded one" {
+    let a = default_built()
+    let b = decoded_default()?
+    assert a.title == b.title && a.description == b.description && a.path == b.path
+    assert a.min_version == b.min_version && a.prefilter == b.prefilter && a.filter == b.filter
+    assert a.rules.len() == b.rules.len()
+    for i in 0..a.rules.len() {
+        let x = a.rules[i]
+        let y = b.rules[i]
+        assert x.id == y.id && x.description == y.description
+        assert x.regex_source == y.regex_source && x.path_source == y.path_source
+        assert x.value_group == y.value_group && x.specificity == y.specificity
+        assert x.keywords == y.keywords && x.tags == y.tags && x.confidence == y.confidence
+        assert x.components == y.components && x.skip_report == y.skip_report
+        assert x.validate_expr == y.validate_expr && x.analyze_expr == y.analyze_expr
+        assert x.revoke_expr == y.revoke_expr && x.filter_expr == y.filter_expr
+        assert x.tests.len() == 0 && y.tests.len() == 0
+    }
+    assert DEFAULT_BUILT_TEXT_LEN == DEFAULT_CONFIG.len()
+}
+
+/// Load the configuration in `text`, read from `path` (empty for none, as for
+/// `BETTERLEAKS_CONFIG_TOML`), following `[extend]` (`config.ParseTOML`).
+pub fn load_text(text: str, path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let raw = decode(text, path)?
+    resolve(mut raw, 0)?
+    let c = normalize(move raw.config)
+    finish(move c)?
+}
+
+/// Read and load the configuration file at `path` (`config.LoadFile`).
+pub fn load_file(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text = std.sys.Fs.read_text(path) catch { _ => fail ConfigError { msg: "open $path: no such file or directory" } }
+    load_text(text, path)?
+}
+
+/// Prefix `msg` the way `rawConfig.decode` does for a configuration read from a file.
+priv fn in_file(path: str, msg: str) -> str {
+    if path.is_empty() { msg.clone() } else { "config \"$path\": $msg" }
+}
+
+/// `rawConfig.resolve` (§1.4): minimum version, duplicate ids, then the extended base.
+priv fn resolve(mut raw: Raw, depth: u64) needs { std.sys.Fs } fails { ConfigError } {
+    check_min_version(raw.config.min_version, raw.config.path)?
+    let ids: Set<str> = []
+    for r in raw.config.rules {
+        if !ids.insert(r.id.clone()) {
+            fail ConfigError { msg: "duplicate rule ID \"${r.id}\"" }
+        }
+    }
+    if !raw.extend_path.is_empty() && raw.use_default {
+        fail ConfigError { msg: "unable to load config due to extend.path and extend.useDefault being set" }
+    }
+    if raw.extend_path.is_empty() && !raw.use_default {
+        return
+    }
+    if depth >= MAX_EXTEND_DEPTH {
+        fail ConfigError { msg: "config extension exceeds maximum depth of $MAX_EXTEND_DEPTH" }
+    }
+    let name = if raw.use_default { "default" } else { raw.extend_path.clone() }
+    let text = if raw.use_default {
+        DEFAULT_CONFIG.clone()
+    } else {
+        std.sys.Fs.read_text(raw.extend_path) catch {
+            _ => fail ConfigError { msg: "load extended config \"$name\": open ${raw.extend_path}: no such file or directory" }
+        }
+    }
+    let decoded = try { if raw.use_default { decode_known(text, "")? } else { decode(text, raw.extend_path)? } }
+    let base = match decoded {
+        .Ok(b) => b,
+        .Err(e) => fail ConfigError { msg: "load extended config \"$name\": ${e.msg}" },
+    }
+    resolve(mut base, depth + 1) catch { e => fail ConfigError { msg: "load extended config \"$name\": ${e.msg}" } }
+    merge(mut raw, move base)
+}
+
+/// `rawConfig.merge`: base rules that are not disabled and not redefined are appended, global
+/// expressions are OR-composed, and the result is sorted by id.
+priv fn merge(mut raw: Raw, move base: Raw) {
+    let disabled: Set<str> = []
+    for id in raw.disabled_rules {
+        disabled.insert(id.clone())
+    }
+    let current: Set<str> = []
+    for r in raw.config.rules {
+        current.insert(r.id.clone())
+    }
+    let Raw { config: base_config, extend_path: _p, use_default: _u, disabled_rules: _d } = base
+    let Config { title: _t, description: _ds, path: _bp, min_version: _m, prefilter: base_prefilter, filter: base_filter, rules: base_rules, pristine_default: _pd } = base_config
+    for r in move base_rules {
+        if disabled.contains(r.id) || current.contains(r.id) {
+            continue
+        }
+        raw.config.rules.push(move r)
+    }
+    raw.config.prefilter = extend_global_expr(base_prefilter, raw.config.prefilter)
+    raw.config.filter = extend_global_expr(base_filter, raw.config.filter)
+    raw.config.rules.sort_by { a, b => a.id.cmp(b.id) }
+}
+
+/// `extendGlobalExpr`: either program may skip, so compose them with `||`.
+pub fn extend_global_expr(base: str, current: str) -> str {
+    if base.is_empty() {
+        return current.clone()
+    }
+    if current.is_empty() {
+        return base.clone()
+    }
+    "(\n${base.trim()}\n) || (\n${current.trim()}\n)"
+}
+
+/// `parseTOML`'s normalization: keywords lowercased (Unicode), nil lists as empty.
+priv fn normalize(move c: Config) -> Config {
+    for i in 0..c.rules.len() {
+        let kws: Vec<str> = []
+        for k in c.rules[i].keywords {
+            kws.push(std.text.lower(k))
+        }
+        c.rules[i].keywords = kws
+    }
+    c
+}
+
+/// Validate and compile a configuration built in code (the SDK path: betterleaks' `scan.New`
+/// validates the `config.Config` it is given). Keywords are taken as given.
+pub fn prepare(move c: Config) -> Config fails { ConfigError } {
+    finish(move c)?
+}
+
+/// Validate (§1.3) and compile every rule.
+priv fn finish(move c: Config) -> Config fails { ConfigError } {
+    let pre = Precompiled.defaults()
+    let errors: Vec<Option<str>> = []
+    for i in 0..c.rules.len() {
+        errors.push(validate_rule(pre, mut c.rules[i]))
+    }
+    check_rules(move c, errors)?
+}
+
+/// `load_default` with the rules validated and compiled across workers (generic-password's
+/// regex alone takes most of a millisecond).
+pub fn load_default_parallel() -> Config needs { std.tasks.Tasks } fails { ConfigError } {
+    let c = default_rules_unchecked()?
+    check_min_version(c.min_version, "")?
+    let pre = Precompiled.defaults()
+    let found = std.sync.Mutex.new(Vec.new<(u64, str)>())
+    std.tasks.par_for_chunks_mut(mut c.rules, FINISH_CHUNK, { ci, ws =>
+        for k in 0..ws.len() {
+            if validate_rule(pre, mut ws[k]) is .Some(msg) {
+                found.with { mut f => f.push((ci * FINISH_CHUNK + k, msg)) }
+            }
+        }
+    })
+    let errors: Vec<Option<str>> = Vec.filled(c.rules.len(), .None)
+    for e in std.sync.Mutex.into_inner(move found) {
+        errors[e.0] = .Some(e.1.clone())
+    }
+    let done = check_rules(move c, errors)?
+    done.pristine_default = DEFAULT_CONFIG.len() == DEFAULT_HASHES_TEXT_LEN
+    done
+}
+
+priv const FINISH_CHUNK: u64 = 16
+
+/// The rest of `finish` once every rule was validated: the first error in rule order, duplicate
+/// ids and component references.
+priv fn check_rules(move c: Config, errors: Vec<Option<str>>) -> Config fails { ConfigError } {
+    let ids: Set<str> = []
+    for i in 0..c.rules.len() {
+        if errors[i] is .Some(msg) {
+            fail ConfigError { msg: msg.clone() }
+        }
+        if !ids.insert(c.rules[i].id.clone()) {
+            fail ConfigError { msg: "duplicate rule ID \"${c.rules[i].id}\"" }
+        }
+    }
+    for r in c.rules {
+        for comp in r.components {
+            let .Some(ix) = c.rule_index(comp.rule_id) else {
+                fail ConfigError { msg: "${r.id}: component rule ID \"${comp.rule_id}\" does not exist" }
+            }
+            if c.rules[ix].components.len() != 0 {
+                fail ConfigError { msg: "${r.id}: component rule \"${comp.rule_id}\" must not itself have components" }
+            }
+            if c.rules[ix].regex_source.is_empty() {
+                fail ConfigError { msg: "${r.id}: path-only rule \"${comp.rule_id}\" cannot be a credential component" }
+            }
+        }
+    }
+    c
+}
+
+/// `Rule.validate`, compiling the patterns on the way. Returns the first error.
+priv fn validate_rule(pre: Precompiled, mut r: Rule) -> Option<str> {
+    if r.id.trim().is_empty() {
+        let ctx = ""
+        if !r.description.is_empty() { ctx.push(", description: ${r.description}") }
+        if !r.regex_source.is_empty() { ctx.push(", regex: ${r.regex_source}") }
+        if !r.path_source.is_empty() { ctx.push(", path: ${r.path_source}") }
+        return .Some("rule |id| is missing or empty$ctx")
+    }
+    let id = r.id.clone()
+    if r.regex_source.is_empty() && r.path_source.is_empty() {
+        return .Some("$id: both |regex| and |path| are empty, this rule will have no effect")
+    }
+    if !r.confidence.is_empty() && !valid_confidence(r.confidence) {
+        return .Some("$id: invalid confidence \"${r.confidence}\" (expected low, medium, or high)")
+    }
+    r.path = .None
+    r.regex = .None
+    r.group_names = []
+    if !r.path_source.is_empty() {
+        let m = try pre.compile(r.path_source)
+        match m {
+            .Ok(p) => r.path = .Some(p),
+            .Err(e) => return .Some("$id: invalid path regex \"${r.path_source}\": ${e.msg}"),
+        }
+    }
+    let max_cap: i64 = 0
+    if !r.regex_source.is_empty() {
+        let m = try pre.compile(r.regex_source)
+        match m {
+            .Ok(re) => {
+                for name in re.capture_names() {
+                    r.group_names.push(name.clone())
+                }
+                max_cap = r.group_names.len().to_i64()
+                r.prefilter = rule_prefilter(pre, r.regex_source, re)
+                r.regex = .Some(re)
+            },
+            .Err(e) => return .Some("$id: invalid regex \"${r.regex_source}\": ${e.msg}"),
+        }
+    }
+    if r.value_group < 0 {
+        return .Some("$id: invalid regex value group ${r.value_group}, must be non-negative")
+    }
+    if r.regex_source.is_empty() && r.value_group != 0 {
+        return .Some("$id: regex value group ${r.value_group} requires a regex")
+    }
+    if !r.regex_source.is_empty() && r.value_group > max_cap {
+        return .Some("$id: invalid regex value group ${r.value_group}, max regex value group $max_cap")
+    }
+    if !r.analyze_expr.trim().is_empty() && r.validate_expr.trim().is_empty() {
+        return .Some("$id: analyze expression requires a validate expression")
+    }
+    if r.regex_source.is_empty() && (r.components.len() > 0 || !r.validate_expr.trim().is_empty() || !r.analyze_expr.trim().is_empty() || !r.revoke_expr.trim().is_empty()) {
+        return .Some("$id: path-only rules cannot declare components, validation, analysis, or revocation")
+    }
+    let seen: Set<str> = []
+    for comp in r.components {
+        if comp.rule_id.trim().is_empty() {
+            return .Some("$id: component rule ID is empty")
+        }
+        if comp.rule_id == id {
+            return .Some("$id: rule cannot reference itself as a component")
+        }
+        if !seen.insert(comp.rule_id.clone()) {
+            return .Some("$id: duplicate component rule ID \"${comp.rule_id}\"")
+        }
+        let w = try parse_window(comp.within)
+        if w is .Err(e) {
+            return .Some("$id: component \"${comp.rule_id}\" has invalid within value \"${comp.within}\": ${e.msg}")
+        }
+    }
+    validate_tests(r)
+}
+
+/// A DFA prefilter for a regex that runs on the Pike VM (`prefilter_source`), when one fits.
+priv fn rule_prefilter(pre: Precompiled, source: str, re: regex.Matcher) -> Option<regex.Matcher> {
+    if !re.uses_pike() {
+        return .None
+    }
+    let table_only = pre.lookup(source).is_some() || runtime_source(source)
+    let .Some((_src, m)) = prefilter_for(pre, source, table_only) else { return .None }
+    .Some(m)
+}
+
+/// Whether `source` is a default-config pattern the build-time table leaves to run time
+/// (`RUNTIME_SOURCES`): its prefilter is not compiled at startup either.
+priv fn runtime_source(source: str) -> bool {
+    for s in RUNTIME_SOURCES {
+        if s == source {
+            return true
+        }
+    }
+    false
+}
+
+/// The pattern of a rule's DFA prefilter: `relaxed_pattern(source)` when it compiles to a DFA,
+/// else the relaxed `value_suffix` when that does and cannot match the empty string.
+pub fn prefilter_source(source: str) -> Option<str> {
+    let .Some((src, _m)) = prefilter_for(Precompiled {}, source, false) else { return .None }
+    .Some(src)
+}
+
+priv fn prefilter_for(pre: Precompiled, source: str, table_only: bool) -> Option<(str, regex.Matcher)> {
+    let relaxed = relaxed_pattern(source)
+    if (try prefilter_compile(pre, relaxed, table_only)) is .Ok(m) {
+        if !m.uses_pike() {
+            return .Some((relaxed, m))
+        }
+    }
+    let .Some(suffix) = value_suffix(source) else { return .None }
+    let tail = relaxed_pattern(suffix)
+    if (try prefilter_compile(pre, tail, table_only)) is .Ok(m) {
+        if !m.uses_pike() && !regex.is_match(m, "") {
+            return .Some((tail, m))
+        }
+    }
+    .None
+}
+
+/// A prefilter pattern, compiled now, or only from the build-time table when the rule's own
+/// regex came from it: a default-config prefilter left out of the table (too costly to build) is
+/// not compiled at startup, where it would cost more than it saves.
+priv fn prefilter_compile(pre: Precompiled, pattern: str, table_only: bool) -> regex.Matcher fails { ConfigError } {
+    if !table_only {
+        return pre.compile(pattern)?
+    }
+    let .Some(m) = pre.lookup(pattern) else { fail ConfigError { msg: "not precompiled" } }
+    m
+}
+
+/// `Rule.validateTests`.
+priv fn validate_tests(r: Rule) -> Option<str> {
+    let names: Set<str> = []
+    for i in 0..r.tests.len() {
+        let t = r.tests[i]
+        let head = "rule \"${r.id}\" test ${i + 1} (\"${t.name}\"): "
+        if t.name.trim().is_empty() || !names.insert(t.name.clone()) {
+            return .Some("${head}test names must be nonempty and unique within a rule")
+        }
+        let .Some(expect) = t.expect else { return .Some("${head}expect is required; use [] for a negative case") }
+        if t.mode == "match" {
+            if !r.skip_report || r.components.len() != 0 {
+                return .Some("${head}match mode requires an owning skipReport leaf rule")
+            }
+        } else if !t.mode.is_empty() && t.mode != "finding" {
+            return .Some("${head}unknown mode \"${t.mode}\"")
+        }
+        for e in expect {
+            if !e.rule.is_empty() && e.rule != r.id {
+                return .Some("${head}expected rule must be \"${r.id}\"")
+            }
+            for set in e.component_sets {
+                for id in set.keys_view() {
+                    let found = false
+                    for comp in r.components {
+                        if comp.rule_id == id { found = true }
+                    }
+                    if !found {
+                        return .Some("${head}unknown expected component \"$id\"")
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// `applyRuleSelection` (§1.7): `--disable-rule` and `--isolate-rule`. Components of isolated
+/// rules are kept with `skipReport` forced on unless they were isolated themselves.
+pub fn Config.select_rules(mut c: Config, isolate: Vec<str>, disable: Vec<str>) fails { ConfigError } {
+    if isolate.len() == 0 && disable.len() == 0 {
+        return
+    }
+    c.pristine_default = false
+    let disabled: Set<str> = []
+    for id in disable {
+        if c.rule_index(id).is_none() {
+            fail ConfigError { msg: "requested rule \"$id\" not found in rules" }
+        }
+        disabled.insert(id.clone())
+    }
+    let selected: Set<str> = []
+    let forced: Set<str> = []
+    if isolate.len() > 0 {
+        let queue: Vec<str> = []
+        for id in isolate {
+            if c.rule_index(id).is_none() {
+                fail ConfigError { msg: "requested rule \"$id\" not found in rules" }
+            }
+            if disabled.contains(id) {
+                continue
+            }
+            if selected.insert(id.clone()) {
+                queue.push(id.clone())
+            }
+        }
+        let qi: u64 = 0
+        while qi < queue.len() {
+            let id = queue[qi].clone()
+            qi += 1
+            let ix = c.rule_index(id) ?? 0
+            for comp in c.rules[ix].components {
+                if disabled.contains(comp.rule_id) || selected.contains(comp.rule_id) {
+                    continue
+                }
+                if c.rule_index(comp.rule_id).is_none() {
+                    fail ConfigError { msg: "component rule \"${comp.rule_id}\" referenced by \"$id\" not found in rules" }
+                }
+                selected.insert(comp.rule_id.clone())
+                forced.insert(comp.rule_id.clone())
+                queue.push(comp.rule_id.clone())
+            }
+        }
+    } else {
+        for r in c.rules {
+            if !disabled.contains(r.id) {
+                selected.insert(r.id.clone())
+            }
+        }
+    }
+    let rules = std.mem.take(mut c.rules)
+    for r in move rules {
+        if selected.contains(r.id) {
+            if forced.contains(r.id) {
+                r.skip_report = true
+            }
+            c.rules.push(move r)
+        }
+    }
+    // A disabled component leaves a dangling reference: validate again, as betterleaks does
+    // when it builds the scanner.
+    let tmp = Config { rules: std.mem.take(mut c.rules) }
+    let checked = finish(move tmp)?
+    c.rules = checked.rules
+}
+
+// ---- minVersion -------------------------------------------------------------------------------
+
+/// `validateMinVersion`: empty means no check; otherwise `VERSION` must not be older.
+priv fn check_min_version(min_version: str, path: str) fails { ConfigError } {
+    if min_version.is_empty() {
+        return
+    }
+    let .Some(minimum) = parse_semver(min_version) else {
+        fail ConfigError { msg: "invalid minVersion \"$min_version\": malformed version: $min_version" }
+    }
+    let current = parse_semver(VERSION) ?? Semver {}
+    if compare_semver(current, minimum) < 0 {
+        fail ConfigError { msg: "config \"$path\" requires Betterleaks $min_version or newer; running $VERSION" }
+    }
+}
+
+priv struct Semver {
+    priv segments: Vec<u64> = []
+    priv pre: str = ""
+}
+
+/// hashicorp `go-version` `NewSemver`, enough for comparisons: optional `v`, dot-separated
+/// numbers, an optional `-prerelease` and an ignored `+metadata`.
+priv fn parse_semver(s: str) -> Option<Semver> {
+    let b: [u8] = s
+    let i: u64 = 0
+    if i < b.len() && b[i] == 'v' {
+        i += 1
+    }
+    let out = Semver {}
+    loop {
+        let start = i
+        let n: u64 = 0
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+            n = n * 10 + (b[i] - '0').to_u64()
+            i += 1
+        }
+        if i == start {
+            return .None
+        }
+        out.segments.push(n)
+        if i < b.len() && b[i] == '.' {
+            i += 1
+            continue
+        }
+        break
+    }
+    if out.segments.len() > 3 {
+        return .None
+    }
+    while out.segments.len() < 3 {
+        out.segments.push(0)
+    }
+    if i < b.len() && b[i] == '-' {
+        let start = i + 1
+        i = start
+        while i < b.len() && b[i] != '+' {
+            i += 1
+        }
+        if i == start {
+            return .None
+        }
+        let v: view str = s[start..i]
+        out.pre = v.to_owned()
+    }
+    if i < b.len() && b[i] == '+' {
+        i = b.len()
+    }
+    if i != b.len() {
+        return .None
+    }
+    .Some(out)
+}
+
+priv fn compare_semver(a: Semver, b: Semver) -> i64 {
+    for k in 0..3 {
+        if a.segments[k] < b.segments[k] { return -1 }
+        if a.segments[k] > b.segments[k] { return 1 }
+    }
+    if a.pre == b.pre { return 0 }
+    if a.pre.is_empty() { return 1 }
+    if b.pre.is_empty() { return -1 }
+    let pa = a.pre.split(".")
+    let pb = b.pre.split(".")
+    let n = std.num.max(pa.len(), pb.len())
+    for k in 0..n {
+        if k >= pa.len() { return -1 }
+        if k >= pb.len() { return 1 }
+        let x = pa[k]
+        let y = pb[k]
+        if x == y { continue }
+        let xn: Option<u64> = try std.num.parse_u64(x)
+        let yn: Option<u64> = try std.num.parse_u64(y)
+        if xn is .Some(p) {
+            if yn is .Some(q) {
+                return if p < q { -1 } else { 1 }
+            }
+            return -1
+        }
+        if yn.is_some() {
+            return 1
+        }
+        return if x < y { -1 } else { 1 }
+    }
+    0
+}
+
+test "semver comparison follows go-version" {
+    let cur = parse_semver("2.0.3") ?? Semver {}
+    assert compare_semver(cur, parse_semver("v2.0.0-rc.8") ?? Semver {}) > 0
+    assert compare_semver(cur, parse_semver("v2.0.3") ?? Semver {}) == 0
+    assert compare_semver(cur, parse_semver("v2.1") ?? Semver {}) < 0
+    assert compare_semver(parse_semver("2.0.0-rc.8") ?? Semver {}, parse_semver("2.0.0-rc.10") ?? Semver {}) < 0
+    assert parse_semver("garbage").is_none()
+}

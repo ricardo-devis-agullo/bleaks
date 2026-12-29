@@ -1,0 +1,731 @@
+namespace bleaks.sources.history
+
+// A port of betterleaks' sources/gogit/editscript.go and editfrontier.go, which adapt
+// github.com/sergi/go-diff/diffmatchpatch (Copyright (c) 2012-2016 The go-diff authors;
+// original library copyright (c) 2006 Google Inc.; see THIRD-PARTY-NOTICES.md). It
+// reproduces diffmatchpatch's DiffMainRunes edit script exactly (half-match split, Myers
+// bisection, merge cleanup) over line tokens, reporting run lengths.
+
+/// An edit operation. Equalities and deletions consume the first text, equalities and
+/// insertions the second.
+@derive(Copy, std.Eq, std.Show)
+pub enum EditOp {
+    Delete
+    Equal
+    Insert
+}
+
+/// One run of an edit script.
+@derive(Copy, std.Eq, std.Show)
+pub struct Edit {
+    pub op: EditOp
+    pub n: u64
+}
+
+/// betterleaks bounds one edit search by a minute (`limits.go:36`); a search that runs out
+/// scans the whole change.
+pub const DIFF_TIMEOUT_NS: u64 = 60_000_000_000
+
+/// Reusable edit search state: the deadline and the bisection's diagonal arrays.
+pub struct EditSearch {
+    priv deadline: u64 = 0
+    priv stopped: bool = false
+    priv v: Vec<i64> = []
+}
+
+pub fn EditSearch.new() -> EditSearch { EditSearch {} }
+
+/// The edit script turning `a` into `b`, or `.None` when the search ran out of time.
+/// Partial scripts are never returned.
+pub fn EditSearch.diff(mut s: EditSearch, a: [u32], b: [u32], timeout_ns: u64) -> Option<Vec<Edit>> {
+    s.stopped = false
+    let now = std.perf.now_ns()
+    s.deadline = if timeout_ns > std.u64.MAX - now { std.u64.MAX } else { now + timeout_ns }
+    let edits = s.main(a, b, -1)
+    if s.expired() {
+        return .None
+    }
+    .Some(edits)
+}
+
+priv fn EditSearch.expired(mut s: EditSearch) -> bool {
+    if !s.stopped && std.perf.now_ns() >= s.deadline {
+        s.stopped = true
+    }
+    s.stopped
+}
+
+/// Go's truncating division by two, for possibly negative distances.
+priv fn half(x: i64) -> i64 {
+    if x < 0 { 0 - ((0 - x) / 2) } else { x / 2 }
+}
+
+priv fn runes_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn common_rune_prefix(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] {
+        i += 1
+    }
+    i
+}
+
+pub fn common_rune_suffix(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[a.len() - 1 - i] == b[b.len() - 1 - i] {
+        i += 1
+    }
+    i
+}
+
+priv fn has_rune_prefix(s: [u32], prefix: [u32]) -> bool {
+    s.len() >= prefix.len() && runes_equal(s[..prefix.len()], prefix)
+}
+
+priv fn has_rune_suffix(s: [u32], suffix: [u32]) -> bool {
+    s.len() >= suffix.len() && runes_equal(s[s.len() - suffix.len()..], suffix)
+}
+
+priv fn EditSearch.main(mut s: EditSearch, text1: [u32], text2: [u32], distance: i64) -> Vec<Edit> {
+    if s.stopped {
+        return []
+    }
+    if runes_equal(text1, text2) {
+        if text1.len() > 0 {
+            return [Edit { op: .Equal, n: text1.len() }]
+        }
+        return []
+    }
+    let prefix = common_rune_prefix(text1, text2)
+    let a = text1[prefix..]
+    let b = text2[prefix..]
+    let suffix = common_rune_suffix(a, b)
+    let middle = s.compute(a[..a.len() - suffix], b[..b.len() - suffix], distance)
+    if s.stopped {
+        return []
+    }
+    let diffs: Vec<Edit> = Vec.with_capacity(middle.len() + 3)
+    if prefix != 0 {
+        diffs.push(Edit { op: .Equal, n: prefix })
+    }
+    diffs.append_move(move middle)
+    if suffix != 0 {
+        diffs.push(Edit { op: .Equal, n: suffix })
+    }
+    s.cleanup_merge(move diffs, text1, text2)
+}
+
+/// Diff texts that share neither a prefix nor a suffix.
+priv fn EditSearch.compute(mut s: EditSearch, text1: [u32], text2: [u32], distance: i64) -> Vec<Edit> {
+    if text1.len() == 0 {
+        return [Edit { op: .Insert, n: text2.len() }]
+    }
+    if text2.len() == 0 {
+        return [Edit { op: .Delete, n: text1.len() }]
+    }
+    let first_longer = text1.len() > text2.len()
+    let op: EditOp = if first_longer { .Delete } else { .Insert }
+    let long_len = if first_longer { text1.len() } else { text2.len() }
+    let short_len = if first_longer { text2.len() } else { text1.len() }
+    let i = if first_longer { s.index_runes(text1, text2, 0) } else { s.index_runes(text2, text1, 0) }
+    if i >= 0 {
+        let iu = i.to_u64()
+        return [Edit { op, n: iu }, Edit { op: .Equal, n: short_len }, Edit { op, n: long_len - iu - short_len }]
+    }
+    if s.stopped {
+        return []
+    }
+    if short_len == 1 {
+        return [Edit { op: .Delete, n: text1.len() }, Edit { op: .Insert, n: text2.len() }]
+    }
+    if s.half_match(text1, text2) is .Some(hm) {
+        let diffs = s.main(text1[..hm.end1], text2[..hm.end2], -1)
+        diffs.push(Edit { op: .Equal, n: hm.start1 - hm.end1 })
+        let rest = s.main(text1[hm.start1..], text2[hm.start2..], -1)
+        diffs.append_move(move rest)
+        return diffs
+    }
+    if s.stopped {
+        return []
+    }
+    s.bisect(text1, text2, distance)
+}
+
+/// A common run at text1[end1:start1] and text2[end2:start2].
+@derive(Copy)
+priv struct HalfSplit {
+    end1: u64
+    start1: u64
+    end2: u64
+    start2: u64
+}
+
+/// Look for a common run at least half as long as the longer text.
+priv fn EditSearch.half_match(mut s: EditSearch, text1: [u32], text2: [u32]) -> Option<HalfSplit> {
+    let first_longer = text1.len() > text2.len()
+    let long_len = if first_longer { text1.len() } else { text2.len() }
+    let short_len = if first_longer { text2.len() } else { text1.len() }
+    if long_len < 4 || short_len * 2 < long_len {
+        return .None
+    }
+    // Seed from the second quarter, then from the third; keep the longer.
+    let hm1 = if first_longer { s.half_match_at(text1, text2, (long_len + 3) / 4) } else { s.half_match_at(text2, text1, (long_len + 3) / 4) }
+    if s.stopped {
+        return .None
+    }
+    let hm2 = if first_longer { s.half_match_at(text1, text2, (long_len + 1) / 2) } else { s.half_match_at(text2, text1, (long_len + 1) / 2) }
+    let hm = HalfSplit { end1: 0, start1: 0, end2: 0, start2: 0 }
+    if hm1 is .Some(a) {
+        hm = a
+        if hm2 is .Some(b) {
+            if !(a.start1 - a.end1 > b.start1 - b.end1) {
+                hm = b
+            }
+        }
+    } else if hm2 is .Some(b) {
+        hm = b
+    } else {
+        return .None
+    }
+    if first_longer {
+        return .Some(hm)
+    }
+    .Some(HalfSplit { end1: hm.end2, start1: hm.start2, end2: hm.end1, start2: hm.start1 })
+}
+
+/// Extend every occurrence in `short` of the quarter-length seed at long[i:], reporting
+/// positions in `long` first.
+priv fn EditSearch.half_match_at(mut s: EditSearch, long: [u32], short: [u32], i: u64) -> Option<HalfSplit> {
+    let seed = long[i..i + long.len() / 4]
+    let best = HalfSplit { end1: 0, start1: 0, end2: 0, start2: 0 }
+    let best_len: u64 = 0
+    let j = s.index_runes(short, seed, 0)
+    let matches: u64 = 0
+    while j != -1 {
+        if matches % 64 == 63 && s.expired() {
+            return .None
+        }
+        let ju = j.to_u64()
+        // A later seed can improve the split only if there is room for a longer match on
+        // its two sides. Ties keep the first occurrence.
+        if std.num.min(i, ju) + std.num.min(long.len() - i, short.len() - ju) <= best_len {
+            if ju >= i {
+                break
+            }
+        } else {
+            let prefix = common_rune_prefix(long[i..], short[ju..])
+            let suffix = common_rune_suffix(long[..i], short[..ju])
+            if best_len < suffix + prefix {
+                best_len = suffix + prefix
+                best = HalfSplit { end1: i - suffix, start1: i + prefix, end2: ju - suffix, start2: ju + prefix }
+            }
+        }
+        j = s.index_runes(short, seed, ju + 1)
+        matches += 1
+    }
+    if s.stopped || best_len * 2 < long.len() {
+        return .None
+    }
+    .Some(best)
+}
+
+/// The first index of `pattern` in `target` at or after `from`, or -1 (diffmatchpatch's
+/// runesIndexOf).
+priv fn EditSearch.index_runes(mut s: EditSearch, target: [u32], pattern: [u32], from: u64) -> i64 {
+    if from.to_i64() > target.len().to_i64() - 1 {
+        return -1
+    }
+    if pattern.len() == 0 {
+        return from.to_i64()
+    }
+    if pattern.len() > target.len() {
+        return -1
+    }
+    let first = pattern[0]
+    let last = target.len() - pattern.len()
+    let i = from
+    while i <= last {
+        if i % 64 == 63 && s.expired() {
+            return -1
+        }
+        if target[i] == first && runes_equal(target[i + 1..i + pattern.len()], pattern[1..]) {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+/// Myers visits about depth² diagonals; the bit-string search visits
+/// len(a)*ceil(len(b)/64) words per pass. Keep small edits on the scalar path.
+pub fn wide_frontier(depth: i64, n1: i64, n2: i64) -> bool {
+    depth >= 128 && depth * depth >= n1 * n2 / 48
+}
+
+/// Find the middle snake of Myers's O(ND) search and diff each side.
+priv fn EditSearch.bisect(mut s: EditSearch, text1: [u32], text2: [u32], distance: i64) -> Vec<Edit> {
+    let n1 = text1.len().to_i64()
+    let n2 = text2.len().to_i64()
+    let depth = std.num.max(std.num.max(n1 - n2, n2 - n1), distance) / 2
+    if wide_frontier(depth, n1, n2) {
+        return s.wide_split(text1, text2, distance)
+    }
+    let max_d = (n1 + n2 + 1) / 2
+    let v_offset = max_d
+    let v_length = 2 * max_d + 1
+    let total = (2 * v_length).to_u64()
+    if s.v.len() < total {
+        s.v = Vec.filled(total, -1)
+    }
+    for i in 0..total {
+        s.v[i] = -1
+    }
+    // v1 is s.v[0..v_length], v2 is s.v[v_length..2*v_length].
+    let v2b = v_length.to_u64()
+    s.v[(v_offset + 1).to_u64()] = 0
+    s.v[v2b + (v_offset + 1).to_u64()] = 0
+    let delta = n1 - n2
+    // With an odd total, the forward path collides with the reverse path.
+    let front = delta % 2 != 0
+    let k1start: i64 = 0
+    let k1end: i64 = 0
+    let k2start: i64 = 0
+    let k2end: i64 = 0
+    let d: i64 = 0
+    while d < max_d {
+        if distance < 0 && d % 256 == 0 && wide_frontier(d, n1, n2) {
+            return s.wide_split(text1, text2, distance)
+        }
+        if d % 16 == 0 && s.expired() {
+            return []
+        }
+        let k1 = 0 - d + k1start
+        while k1 <= d - k1end {
+            let k1o = (v_offset + k1).to_u64()
+            let x1 = std.num.max(s.v[k1o - 1] + 1, s.v[k1o + 1])
+            let y1 = x1 - k1
+            while x1 < n1 && y1 < n2 && text1[x1.to_u64()] == text2[y1.to_u64()] {
+                x1 += 1
+                y1 += 1
+            }
+            s.v[k1o] = x1
+            if x1 > n1 {
+                k1end += 2
+            } else if y1 > n2 {
+                k1start += 2
+            } else if front {
+                let k2o = v_offset + delta - k1
+                if k2o >= 0 && k2o < v_length {
+                    if x1 >= n1 - s.v[v2b + k2o.to_u64()] {
+                        return s.split(text1, text2, x1.to_u64(), y1.to_u64(), 2 * d - 1)
+                    }
+                }
+            }
+            k1 += 2
+        }
+        let k2 = 0 - d + k2start
+        while k2 <= d - k2end {
+            let k2o = (v_offset + k2).to_u64()
+            let x2 = std.num.max(s.v[v2b + k2o - 1] + 1, s.v[v2b + k2o + 1])
+            let y2 = x2 - k2
+            while x2 < n1 && y2 < n2 && text1[(n1 - x2 - 1).to_u64()] == text2[(n2 - y2 - 1).to_u64()] {
+                x2 += 1
+                y2 += 1
+            }
+            s.v[v2b + k2o] = x2
+            if x2 > n1 {
+                k2end += 2
+            } else if y2 > n2 {
+                k2start += 2
+            } else if !front {
+                let k1o = v_offset + delta - k2
+                if k1o >= 0 && k1o < v_length {
+                    let x1 = s.v[k1o.to_u64()]
+                    // diffmatchpatch derives y from the offset, as here.
+                    let y1 = v_offset + x1 - k1o
+                    if x1 >= n1 - x2 {
+                        return s.split(text1, text2, x1.to_u64(), y1.to_u64(), 2 * d)
+                    }
+                }
+            }
+            k2 += 2
+        }
+        d += 1
+    }
+    // The texts have nothing in common.
+    [Edit { op: .Delete, n: text1.len() }, Edit { op: .Insert, n: text2.len() }]
+}
+
+priv fn EditSearch.split(mut s: EditSearch, text1: [u32], text2: [u32], x: u64, y: u64, distance: i64) -> Vec<Edit> {
+    let diffs = s.main(text1[..x], text2[..y], half(distance + 1))
+    let rest = s.main(text1[x..], text2[y..], half(distance))
+    diffs.append_move(move rest)
+    diffs
+}
+
+/// Find the same middle snake as `bisect` when the Myers frontier grows wide. LCS lengths
+/// give prefix edit distances: x+y-2*LCS(a[:x],b[:y]). At the middle edit depth only the
+/// furthest x on each diagonal is needed.
+priv fn EditSearch.wide_split(mut s: EditSearch, a: [u32], b: [u32], distance: i64) -> Vec<Edit> {
+    // Only destination tokens need masks. ID zero never matches.
+    let ids: Map<u32, u32> = Map.new()
+    let current: Vec<u32> = Vec.filled(b.len(), 0)
+    for i in 0..b.len() {
+        if i % 16384 == 0 && s.expired() {
+            return []
+        }
+        let t = b[i]
+        let id = ids.lookup(t) ?? 0
+        if id == 0 {
+            id = (ids.len() + 1).to_u32()
+            ids.insert(t, id)
+        }
+        current[i] = id
+    }
+    let old: Vec<u32> = Vec.filled(a.len(), 0)
+    for i in 0..a.len() {
+        if i % 16384 == 0 && s.expired() {
+            return []
+        }
+        old[i] = ids.lookup(a[i]) ?? 0
+    }
+    let masks: Vec<u64> = Vec.filled(ids.len() + 1, 0)
+    let la = a.len().to_i64()
+    let lb = b.len().to_i64()
+    let dist = distance
+    if dist < 0 {
+        let none: Vec<i64> = []
+        let lcs = s.lcs_frontier(old, current, mut masks, mut none)
+        if s.stopped {
+            return []
+        }
+        dist = la + lb - 2 * lcs.to_i64()
+    }
+    if dist == la + lb {
+        return [Edit { op: .Delete, n: a.len() }, Edit { op: .Insert, n: b.len() }]
+    }
+    let forward_depth = (dist + 1) / 2
+    let reverse_depth = dist / 2
+    let forward: Vec<i64> = Vec.filled((2 * forward_depth + 1).to_u64(), -1)
+    let reverse: Vec<i64> = Vec.filled((2 * reverse_depth + 1).to_u64(), -1)
+    s.lcs_frontier(old, current, mut masks, mut forward)
+    if s.stopped {
+        return []
+    }
+    old.reverse()
+    current.reverse()
+    s.lcs_frontier(old, current, mut masks, mut reverse)
+    if s.stopped {
+        return []
+    }
+    // For odd distances Myers detects the first forward collision in ascending k. For even
+    // distances it checks reverse k in ascending order, hence forward k in descending order.
+    let k = 0 - forward_depth
+    let step: i64 = 2
+    if dist % 2 == 0 {
+        k = forward_depth
+        step = -2
+    }
+    while k >= 0 - forward_depth && k <= forward_depth {
+        let back = la - lb - k + reverse_depth
+        let x = forward[(k + forward_depth).to_u64()]
+        if back >= 0 && back < reverse.len().to_i64() && x >= 0 && reverse[back.to_u64()] >= la - x {
+            return s.split(a, b, x.to_u64(), (x - k).to_u64(), dist)
+        }
+        k += step
+    }
+    // A replacement also preserves every destination line if the frontiers fail to meet.
+    [Edit { op: .Delete, n: a.len() }, Edit { op: .Insert, n: b.len() }]
+}
+
+/// The Allison-Dix bit-string LCS recurrence (1986), 64 columns at a time. With a non-empty
+/// `frontier` (length 2*depth+1) it also records the furthest x reached on each diagonal at
+/// edit distance `depth`.
+@overflow(wrap)
+priv fn EditSearch.lcs_frontier(mut s: EditSearch, a: [u32], b: [u32], mut masks: Vec<u64>, mut frontier: Vec<i64>) -> u64 {
+    let carry: Vec<u64> = Vec.filled(a.len(), 1)
+    let use_frontier = frontier.len() > 0
+    let depth = (frontier.len() / 2).to_i64()
+    let ranks: Vec<i64> = if use_frontier { Vec.filled(a.len(), 0) } else { [] }
+    if use_frontier {
+        for i in 0..frontier.len() {
+            frontier[i] = -1
+        }
+        if depth <= a.len().to_i64() {
+            frontier[(2 * depth).to_u64()] = depth
+        }
+        if depth <= b.len().to_i64() {
+            frontier[0] = 0
+        }
+    }
+    let lcs: u64 = 0
+    let col: u64 = 0
+    while col < b.len() {
+        let end = std.num.min(col + 64, b.len())
+        let width = end - col
+        for j in 0..width {
+            let id = b[col + j].to_u64()
+            masks[id] = masks[id] | (1 << j)
+        }
+        let row: u64 = 0
+        for i in 0..a.len() {
+            if i % 16384 == 0 && s.expired() {
+                return 0
+            }
+            let above = row
+            let x = above | masks[a[i].to_u64()]
+            let sub = (above << 1) | carry[i]
+            let diff = x - sub
+            let borrow: u64 = if x < sub { 1 } else { 0 }
+            row = x & (diff ^ std.u64.MAX)
+            // A shift out of the high bit and a subtraction borrow cannot both occur.
+            carry[i] = (above >> 63) | borrow
+            if use_frontier {
+                let ones = std.u64.popcount(row).to_i64()
+                let xpos = (i + 1).to_i64()
+                let dist = xpos + col.to_i64() - 2 * ranks[i]
+                ranks[i] = ranks[i] + ones
+                // Bits set in this word lower edit distance; other columns raise it.
+                if dist - ones <= depth && dist + width.to_i64() - ones >= depth {
+                    record_frontier(mut frontier, depth, xpos, col.to_i64(), width.to_i64(), dist, row)
+                }
+            }
+        }
+        lcs += std.u64.popcount(row)
+        for j in 0..width {
+            masks[b[col + j].to_u64()] = 0
+        }
+        col += 64
+    }
+    lcs
+}
+
+priv fn record_frontier(mut v: Vec<i64>, depth: i64, x: i64, col: i64, width: i64, dist0: i64, word0: u64) {
+    let dist = dist0
+    let word = word0
+    let j: i64 = 1
+    while j <= width {
+        dist += 1 - 2 * (word & 1).to_i64()
+        word = word >> 1
+        if dist == depth {
+            let k = x - (col + j)
+            let at = (depth + k).to_u64()
+            if v[at] < x {
+                v[at] = x
+            }
+        }
+        j += 1
+    }
+}
+
+/// Replace `diffs[start..end]` with `items`.
+priv fn replace_runs(mut diffs: Vec<Edit>, start: u64, end: u64, items: [Edit]) {
+    let out: Vec<Edit> = Vec.with_capacity(diffs.len() - (end - start) + items.len())
+    for i in 0..start {
+        out.push(diffs[i])
+    }
+    for e in items {
+        out.push(e)
+    }
+    for i in end..diffs.len() {
+        out.push(diffs[i])
+    }
+    diffs = out
+}
+
+/// diffmatchpatch's DiffCleanupMerge: merge adjacent runs, factor common affixes out of
+/// replacements, and shift single edits sideways to eliminate equalities.
+priv fn EditSearch.cleanup_merge(mut s: EditSearch, move input: Vec<Edit>, text1: [u32], text2: [u32]) -> Vec<Edit> {
+    let diffs = input
+    loop {
+        diffs.push(Edit { op: .Equal, n: 0 })
+        let pointer: u64 = 0
+        let count_delete: u64 = 0
+        let count_insert: u64 = 0
+        let len_delete: u64 = 0
+        let len_insert: u64 = 0
+        let at1: u64 = 0
+        let at2: u64 = 0
+        let steps: u64 = 0
+        while pointer < diffs.len() {
+            if steps % 64 == 63 && s.expired() {
+                return []
+            }
+            steps += 1
+            let n = diffs[pointer].n
+            match diffs[pointer].op {
+                .Insert => {
+                    count_insert += 1
+                    len_insert += n
+                    at2 += n
+                    pointer += 1
+                }
+                .Delete => {
+                    count_delete += 1
+                    len_delete += n
+                    at1 += n
+                    pointer += 1
+                }
+                .Equal => {
+                    if count_delete + count_insert > 1 {
+                        let del = at1 - len_delete
+                        let ins = at2 - len_insert
+                        if count_delete != 0 && count_insert != 0 {
+                            let c = common_rune_prefix(text2[ins..ins + len_insert], text1[del..del + len_delete])
+                            if c != 0 {
+                                let x = pointer - count_delete - count_insert
+                                if x > 0 && diffs[x - 1].op == .Equal {
+                                    diffs[x - 1].n += c
+                                } else {
+                                    diffs.insert(0, Edit { op: .Equal, n: c }) catch { _ => {} }
+                                    pointer += 1
+                                }
+                                del += c
+                                ins += c
+                                len_delete -= c
+                                len_insert -= c
+                            }
+                            let c2 = common_rune_suffix(text2[ins..ins + len_insert], text1[del..del + len_delete])
+                            if c2 != 0 {
+                                diffs[pointer].n += c2
+                                len_delete -= c2
+                                len_insert -= c2
+                            }
+                        }
+                        let start = pointer - count_delete - count_insert
+                        if count_delete == 0 {
+                            replace_runs(mut diffs, start, pointer, [Edit { op: .Insert, n: len_insert }])
+                        } else if count_insert == 0 {
+                            replace_runs(mut diffs, start, pointer, [Edit { op: .Delete, n: len_delete }])
+                        } else {
+                            replace_runs(mut diffs, start, pointer, [Edit { op: .Delete, n: len_delete }, Edit { op: .Insert, n: len_insert }])
+                        }
+                        pointer = start + 1
+                        if count_delete != 0 {
+                            pointer += 1
+                        }
+                        if count_insert != 0 {
+                            pointer += 1
+                        }
+                    } else if pointer != 0 && diffs[pointer - 1].op == .Equal {
+                        diffs[pointer - 1].n += n
+                        diffs.remove(pointer) catch { _ => Edit { op: .Equal, n: 0 } }
+                    } else {
+                        pointer += 1
+                    }
+                    at1 += n
+                    at2 += n
+                    count_delete = 0
+                    count_insert = 0
+                    len_delete = 0
+                    len_insert = 0
+                }
+            }
+        }
+        if diffs.len() > 0 && diffs[diffs.len() - 1].n == 0 {
+            diffs.truncate(diffs.len() - 1)
+        }
+        // Shift single edits surrounded by equalities over one of them, e.g.
+        // A<ins>BA</ins>C becomes <ins>AB</ins>AC.
+        let changes = false
+        at1 = 0
+        at2 = 0
+        pointer = 1
+        while pointer + 1 < diffs.len() {
+            if pointer % 64 == 63 && s.expired() {
+                return []
+            }
+            let prev = diffs[pointer - 1]
+            let cur = diffs[pointer]
+            let next = diffs[pointer + 1]
+            if prev.op == .Equal && next.op == .Equal {
+                // Equalities read from text1; an insertion's text is in text2.
+                let at = if cur.op == .Insert { at2 + prev.n } else { at1 + prev.n }
+                let before = text1[at1..at1 + prev.n]
+                let after1 = if cur.op != .Insert { at1 + prev.n + cur.n } else { at1 + prev.n }
+                let after = text1[after1..after1 + next.n]
+                let shifted_left = if cur.op == .Insert { has_rune_suffix(text2[at..at + cur.n], before) } else { has_rune_suffix(text1[at..at + cur.n], before) }
+                if shifted_left {
+                    diffs[pointer + 1].n += prev.n
+                    diffs.remove(pointer - 1) catch { _ => Edit { op: .Equal, n: 0 } }
+                    changes = true
+                } else {
+                    let shifted_right = if cur.op == .Insert { has_rune_prefix(text2[at..at + cur.n], after) } else { has_rune_prefix(text1[at..at + cur.n], after) }
+                    if shifted_right {
+                        diffs[pointer - 1].n += next.n
+                        diffs.remove(pointer + 1) catch { _ => Edit { op: .Equal, n: 0 } }
+                        changes = true
+                    }
+                }
+            }
+            // diffs[pointer] begins where the (possibly shifted) diffs[pointer-1] ends.
+            let d = diffs[pointer - 1]
+            match d.op {
+                .Equal => {
+                    at1 += d.n
+                    at2 += d.n
+                }
+                .Delete => at1 += d.n,
+                .Insert => at2 += d.n,
+            }
+            pointer += 1
+        }
+        if !changes {
+            break
+        }
+    }
+    diffs
+}
+
+@overflow(wrap)
+priv fn xorshift(x: u64) -> u64 {
+    let s = x ^ (x << 13)
+    s = s ^ (s >> 7)
+    s ^ (s << 17)
+}
+
+// betterleaks' TestWideSplitMatchesScalarBisect: the bit-parallel split finds the same
+// middle snake as Myers' bisection, for partial words, duplicates and both parities.
+test "wide split matches the scalar bisection" {
+    let s = EditSearch.new()
+    s.deadline = std.u64.MAX
+    let seed: u64 = 0x9E3779B97F4A7C15
+    let lens: Vec<u64> = [2, 19, 63, 64, 65, 127, 128, 129]
+    let mlens: Vec<u64> = [2, 63, 64, 65, 129]
+    let alphabets: Vec<u64> = [2, 7, 200]
+    for n in lens {
+        for m in mlens {
+            for alphabet in alphabets {
+                let a: Vec<u32> = []
+                let b: Vec<u32> = []
+                for _ in 0..n {
+                    seed = xorshift(seed)
+                    a.push((seed % alphabet + 10).to_u32())
+                }
+                for _ in 0..m {
+                    seed = xorshift(seed)
+                    b.push((seed % alphabet + 10).to_u32())
+                }
+                a[0] = 1
+                a[n - 1] = 2
+                b[0] = 3
+                b[m - 1] = 4
+                let want = s.bisect(a, b, -1)
+                let got = s.wide_split(a, b, -1)
+                assert want == got
+            }
+        }
+    }
+}

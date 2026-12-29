@@ -1,0 +1,193 @@
+namespace regex
+
+priv fn lz_work(m: Matcher, lazy: bool) -> PikeWork {
+    let w: PikeWork = pike_work_for(m.prog)
+    w.lazy.off = !lazy
+    w
+}
+
+priv fn lz_same_span(a: Option<Span>, b: Option<Span>) -> bool {
+    match a {
+        .Some(x) => if b is .Some(y) { x.lo == y.lo && x.hi == y.hi } else { false },
+        .None => b.is_none(),
+    }
+}
+
+priv fn lz_same_spans(a: buf<Span>, b: buf<Span>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a.get(i).lo != b.get(i).lo || a.get(i).hi != b.get(i).hi { return false }
+    }
+    true
+}
+
+priv fn lz_same_caps(a: Option<Captures>, b: Option<Captures>) -> bool {
+    match a {
+        .Some(x) => match b {
+            .Some(y) => {
+                if x.len() != y.len() { return false }
+                for g in 0..x.len() { if x.group(g) != y.group(g) { return false } }
+                true
+            },
+            .None => false,
+        },
+        .None => b.is_none(),
+    }
+}
+
+/// The lazy DFA against the PikeVM on one program: spans from `mid` (scalar and raw addressing),
+/// both `find_all` iterations, presence and captures.
+priv fn lz_check(m: Matcher, d: [u8], mid: u64, mut t: std.Tape) -> bool {
+    let on: PikeWork = lz_work(m, true)
+    let off: PikeWork = lz_work(m, false)
+    let ok: bool = true
+    if !lz_same_span(pike_find_first_bytes(m.prog, m.alphabet, mut on, d, mid), pike_find_first_bytes(m.prog, m.alphabet, mut off, d, mid)) {
+        t.show("find_at", mid)
+        ok = false
+    }
+    if !lz_same_span(pike_find_first_raw_bytes(m.prog, m.alphabet, mut on, d, mid), pike_find_first_raw_bytes(m.prog, m.alphabet, mut off, d, mid)) {
+        t.show("find_at_raw", mid)
+        ok = false
+    }
+    if pike_is_match_bytes(m.prog, m.alphabet, mut on, d, mid) != pike_is_match_bytes(m.prog, m.alphabet, mut off, d, mid) {
+        t.show("is_match_at", mid)
+        ok = false
+    }
+    if !lz_same_spans(pike_find_all_first(m.prog, m.alphabet, mut on, d, false), pike_find_all_first(m.prog, m.alphabet, mut off, d, false)) {
+        t.show("find_all", 0u64)
+        ok = false
+    }
+    if !lz_same_spans(pike_find_all_first(m.prog, m.alphabet, mut on, d, true), pike_find_all_first(m.prog, m.alphabet, mut off, d, true)) {
+        t.show("find_all_raw", 0u64)
+        ok = false
+    }
+    if !lz_same_caps(pike_captures_bytes(m.prog, m.alphabet, mut on, d, mid), pike_captures_bytes(m.prog, m.alphabet, mut off, d, mid)) {
+        t.show("captures_at", mid)
+        ok = false
+    }
+    if !lz_same_caps(pike_captures_from(m.prog, m.alphabet, mut on, d, mid, true), pike_captures_from(m.prog, m.alphabet, mut off, d, mid, true)) {
+        t.show("captures_at_raw", mid)
+        ok = false
+    }
+    ok
+}
+
+priv fn lz_matchers() -> Vec<Matcher> fails { Refused } {
+    let rt: CompileOptions = CompileOptions { budget: .Runtime }
+    let pats: [str] = [
+        "a+?b", "(?m)^foo$", "(?m)^\\s*(\\w+)\\s*=\\s*(\\S+?)\\s*$", "(?mR)^x.*$", "(?mR)$", "^a|b",
+        "a|ab|abc", "(|a)*", "(a*)+", "(?s).{0,8}?z", "x(?:\\r?\\n.{0,4}?){0,3}?y", "\\bfoo\\b",
+        "\\Bo+\\B", "(?-u:\\b)\\w+(?-u:\\b)", "a(?!b)", "colou?r(?!s)", "\\Afoo|bar\\z", "(?m)$|^",
+        "(?i)(?:linear|gh)[\\w.-]{0,4}?(?:key|token)[\"' ]*[:=][\"' ]*([a-f0-9]{8})(?:['\"\\s;]|$)",
+        "(?m)(?:^|[^\\w.\\-\\r\\n])(?:client[_.-]*(?:secret|token))[ \\t]*[=:][ \\t]*(?:\"([0-9a-f]{6})\"|([0-9a-f]{6})(?:[\\s,;]|$))",
+        "é+|ü", "\\p{L}+?\\d", "[^a]+?$", "a*", "\\b", "(?m)^", "x*?$", "(?U)a+b", "(a|b)*?c",
+        "(?-u:\\xff)+", "(?-u)[\\x80-\\xff]+b", "(?-u)\\bab", "(?-u)(?m)^.$",
+    ]
+    let out: Vec<Matcher> = Vec.new()
+    for i in 0..pats.len { out.push(Matcher.compile(pats[i], rt)?) }
+    out.push(Matcher.compile("foo|bär", CompileOptions { budget: .Runtime, word: true })?)
+    out.push(Matcher.compile("a.c|.", CompileOptions { budget: .Runtime, unicode: false })?)
+    // More classes than one mask holds: the builtin byte program.
+    let wide: str = "(?i)(?:[à-æ]|[è-ë]|[ì-ï]|[ò-ö]|[ù-ü]|ß|ç|ñ|abcdefghijklmnopqrstuvwxyz0123456789)+?[ĀāĂăĄąĆćĈĉĊċČčĎďĐđĒēĔĕĖėĘęĚěĜĝĞğĠġĢģĤĥĦħĨĩĪīĬĭĮįİıĲĳĴĵĶķĸĹĺĻļĽľĿŀŁłŃńŅņŇňŉŊŋŌōŎŏŐőŒœŔŕŖŗŘřŚśŜŝŞşŠšŢţŤťŦŧŨũŪūŬŭŮůŰűŲųŴŵŶŷŸŹźŻżŽž](?m:$)"
+    out.push(Matcher.compile(wide, rt)?)
+    out
+}
+
+test "the lazy DFA reads every Pike fallback program here" {
+    let ms: Vec<Matcher> = lz_matchers()?
+    let covered: u64 = 0
+    let raw: u64 = 0
+    let counted: u64 = 0
+    for i in 0..ms.len() {
+        let c: LazyCache = lazy_cache_empty()
+        if ms[i].prog.run is .Some { counted += 1 }
+        if lazy_ready(mut c, ms[i].prog, ms[i].alphabet) { covered += 1 }
+        if ms[i].prog.raw_bytes { raw += 1 }
+    }
+    assert covered + counted == ms.len()
+    assert raw >= 3
+    assert Matcher.compile("(?m)^a.*?b$", CompileOptions { budget: .Runtime })?.uses_lazy_dfa()
+    assert !Matcher.compile("[a-z]+", CompileOptions {})?.uses_lazy_dfa()
+}
+
+test "lazy DFA spans and captures" {
+    let rt: CompileOptions = CompileOptions { budget: .Runtime }
+    let m: Matcher = Matcher.compile("(?m)^\\s*(\\w+?)\\s*=\\s*(\\S+)$", rt)?
+    assert m.uses_lazy_dfa()
+    let hay: str = "# cfg\nname = demo\r\n  key=v1\nbad line\nx = 1"
+    let all: buf<Span> = find_all(m, hay)
+    assert all.len() == 2
+    assert all.get(0).lo == 19 && all.get(0).hi == 27
+    assert all.get(1).lo == 37 && all.get(1).hi == 42
+    let caps: Captures = m.captures_at(hay, 7) ?? Captures.span(0, 0)
+    assert caps.group(0) == .Some((19, 27))
+    assert caps.group(1) == .Some((21, 24))
+    assert caps.group(2) == .Some((25, 27))
+    let alt: Matcher = Matcher.compile("a|ab|abc|^z", rt)?
+    assert alt.uses_lazy_dfa()
+    assert find(alt, "xabc") is .Some(Span { lo: 1, hi: 2 })
+    let lazy: Matcher = Matcher.compile("x(?:.{0,3}?)y", rt)?
+    assert find(lazy, "x12y34y") is .Some(Span { lo: 0, hi: 4 })
+    let sc: Scratch = m.scratch()
+    assert m.is_match_bytes_at_scratch("a\nb = c", 0, mut sc)
+    assert !m.is_match_bytes_at_scratch("a\nb c", 0, mut sc)
+    let broken: [u8] = [0x6eu8, 0x20u8, 0x3du8, 0x20u8, 0xffu8, 0x0au8, 0x6bu8, 0x3du8, 0x76u8]
+    let spans: buf<Span> = find_all_bytes(m, broken)
+    assert spans.len() == 1 && spans.get(0).lo == 6 && spans.get(0).hi == 9
+}
+
+test "a scratch reused across matchers rebuilds its states" {
+    let rt: CompileOptions = CompileOptions { budget: .Runtime }
+    let a: Matcher = Matcher.compile("(?m)^[a]+?$", rt)?
+    let b: Matcher = Matcher.compile("(?m)^[b]+?$", rt)?
+    let sc: Scratch = Scratch.new()
+    assert a.find_bytes_at_scratch("b\naa\n", 0, mut sc) is .Some(Span { lo: 2, hi: 4 })
+    assert b.find_bytes_at_scratch("aa\nb\n", 0, mut sc) is .Some(Span { lo: 3, hi: 4 })
+    assert a.find_bytes_at_scratch("b\nb\n", 0, mut sc) is .None
+}
+
+test "lazy DFA against the PikeVM" {
+    let ms: Vec<Matcher> = lz_matchers()?
+    let tokens: [str] = [
+        "a", "b", "ab", "abc", "c", "x", "y", "z", "foo", "bar", "bär", "o", "colour", "colors", " ",
+        "\n", "\r\n", "\r", "=", "\t", "\"", "'", "key", "linear", "Token", "client_secret", "0a1b2c3d",
+        "deadbeef", "é", "ü", "ß", "Ā", "日本", "_", ".", "-", "1", ";",
+    ]
+    let nms: u64 = ms.len()
+    verify.property(
+        name: "lazy_dfa_differential_pikevm",
+        seed: 0x5eed_1a2b_3c4d_5e6fu64,
+        trials: 120u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        let target: u64 = t.uint_span(0u64, 120u64)
+        let hb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(target + 32)
+        while hb.len() < target {
+            let r: u64 = t.pick(tokens.len + 5)
+            if r < tokens.len {
+                hb.push_str(tokens[r])
+            } else if r == tokens.len {
+                hb.push_byte(0x80u8)
+            } else if r == tokens.len + 1 {
+                hb.push_byte(0xffu8)
+            } else if r == tokens.len + 2 {
+                hb.push_byte(0xc3u8)
+            } else if r == tokens.len + 3 {
+                hb.push_byte(0xe2u8); hb.push_byte(0x82u8)
+            } else {
+                hb.push_byte(0xf0u8); hb.push_byte(0x9fu8); hb.push_byte(0x98u8); hb.push_byte(0x80u8)
+            }
+        }
+        let dv: [u8] = hb.view_of()
+        let mid: u64 = t.uint_span(0u64, dv.len)
+        t.show("hay_len", dv.len)
+        let ok: bool = true
+        for i in 0..nms {
+            if !lz_check(ms[i], dv, mid, mut t) {
+                t.show("matcher", i)
+                ok = false
+            }
+        }
+        ok
+    }
+}

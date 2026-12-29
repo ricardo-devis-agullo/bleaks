@@ -1,0 +1,648 @@
+namespace expr
+
+// A port of expr-lang/expr v1.17.8 parser/parser.go: same grammar, precedence and node shapes.
+
+@derive(Copy, Eq)
+priv enum BinOp {
+    Or
+    And
+    Eq
+    Ne
+    Lt
+    Gt
+    Le
+    Ge
+    In
+    Matches
+    Contains
+    StartsWith
+    EndsWith
+    Range
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Pow
+    Coalesce
+    Pipe
+}
+
+@derive(Copy, Eq)
+priv enum UnOp {
+    Not
+    Neg
+    Plus
+}
+
+priv const NONE: u64 = 18446744073709551615
+
+/// Syntax tree nodes. Children are indices into `Ast` arena `nodes`; lists live in `kids`.
+@derive(Copy)
+priv enum Node {
+    Nil
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(u64, u64)
+    Ident(u64)
+    Pointer(u64)
+    Unary(UnOp, u64)
+    Binary(BinOp, u64, u64)
+    Member(u64, u64, bool, bool)
+    Slice(u64, u64, u64)
+    Call(u64, u64, u64)
+    Builtin(u64, u64, u64)
+    Predicate(u64)
+    Chain(u64)
+    Cond(u64, u64, u64)
+    Array(u64, u64)
+    MapLit(u64, u64)
+    Seq(u64, u64)
+    Let(u64, u64, u64)
+    Const(u64, u64)
+    StrSet(u64, u64, u64)
+}
+
+priv struct Ast {
+    nodes: Vec<Node>
+    kids: Vec<u64>
+    names: Vec<str>
+    cpool: std.bytes.Bytes
+    root: u64
+}
+
+priv struct Parser {
+    cpool: std.bytes.Bytes
+    toks: Vec<Token>
+    pos: u64
+    depth: u64
+    nodes: Vec<Node>
+    kids: Vec<u64>
+    names: Vec<str>
+}
+
+priv fn perr(move msg: str, t: Token) -> CompileError {
+    CompileError { msg, at: t.lo }
+}
+
+priv fn Parser.cur(p: Parser) -> Token { p.toks[p.pos] }
+
+priv fn Parser.next(mut p: Parser) {
+    if p.pos + 1 < p.toks.len() { p.pos += 1 }
+}
+
+priv fn Parser.add(mut p: Parser, n: Node) -> u64 {
+    p.nodes.push(n)
+    p.nodes.len() - 1
+}
+
+/// A string node holding source text `s[lo..hi]` (a property name or map key).
+priv fn Parser.add_text(mut p: Parser, s: [u8], lo: u64, hi: u64) -> u64 {
+    let vlo = p.cpool.len()
+    p.cpool.push_bytes(s[lo..hi])
+    p.add(.Str(vlo, p.cpool.len()))
+}
+
+priv fn Parser.add_kids(mut p: Parser, ks: Vec<u64>) -> u64 {
+    let lo = p.kids.len()
+    for k in ks { p.kids.push(k) }
+    lo
+}
+
+priv fn tok_is(s: [u8], t: Token, kind: Tk, text: str) -> bool {
+    t.kind == kind && word_is(s, t.lo, t.hi, text)
+}
+
+priv fn Parser.is_op(p: Parser, s: [u8], text: str) -> bool { tok_is(s, p.cur(), .Op, text) }
+
+priv fn Parser.is_br(p: Parser, s: [u8], text: str) -> bool { tok_is(s, p.cur(), .Bracket, text) }
+
+priv fn Parser.expect(mut p: Parser, s: [u8], kind: Tk, text: str) fails { CompileError } {
+    if tok_is(s, p.cur(), kind, text) {
+        p.next()
+        return
+    }
+    fail perr("unexpected token", p.cur())
+}
+
+priv fn Parser.expect_ident(mut p: Parser) fails { CompileError } {
+    if p.cur().kind == .Ident {
+        p.next()
+        return
+    }
+    fail perr("unexpected token", p.cur())
+}
+
+priv fn Parser.intern(mut p: Parser, s: [u8], lo: u64, hi: u64) -> u64 fails { CompileError } {
+    let name = std.text.from_utf8_slice(s[lo..hi]) catch { _ => { fail CompileError { msg: "bad identifier", at: lo } } }
+    for i in 0..p.names.len() {
+        if p.names[i] == name { return i }
+    }
+    p.names.push(name)
+    p.names.len() - 1
+}
+
+/// Binary operator for token `t`, with Go's precedence and right associativity flag.
+priv fn binary_op(s: [u8], t: Token) -> Option<(BinOp, u64, bool)> {
+    if t.kind != .Op { return .None }
+    let lo = t.lo
+    let hi = t.hi
+    if word_is(s, lo, hi, "|") { return .Some((BinOp.Pipe, 0, false)) }
+    if word_is(s, lo, hi, "or") || word_is(s, lo, hi, "||") { return .Some((BinOp.Or, 10, false)) }
+    if word_is(s, lo, hi, "and") || word_is(s, lo, hi, "&&") { return .Some((BinOp.And, 15, false)) }
+    if word_is(s, lo, hi, "==") { return .Some((BinOp.Eq, 20, false)) }
+    if word_is(s, lo, hi, "!=") { return .Some((BinOp.Ne, 20, false)) }
+    if word_is(s, lo, hi, "<") { return .Some((BinOp.Lt, 20, false)) }
+    if word_is(s, lo, hi, ">") { return .Some((BinOp.Gt, 20, false)) }
+    if word_is(s, lo, hi, ">=") { return .Some((BinOp.Ge, 20, false)) }
+    if word_is(s, lo, hi, "<=") { return .Some((BinOp.Le, 20, false)) }
+    if word_is(s, lo, hi, "in") { return .Some((BinOp.In, 20, false)) }
+    if word_is(s, lo, hi, "matches") { return .Some((BinOp.Matches, 20, false)) }
+    if word_is(s, lo, hi, "contains") { return .Some((BinOp.Contains, 20, false)) }
+    if word_is(s, lo, hi, "startsWith") { return .Some((BinOp.StartsWith, 20, false)) }
+    if word_is(s, lo, hi, "endsWith") { return .Some((BinOp.EndsWith, 20, false)) }
+    if word_is(s, lo, hi, "..") { return .Some((BinOp.Range, 25, false)) }
+    if word_is(s, lo, hi, "+") { return .Some((BinOp.Add, 30, false)) }
+    if word_is(s, lo, hi, "-") { return .Some((BinOp.Sub, 30, false)) }
+    if word_is(s, lo, hi, "*") { return .Some((BinOp.Mul, 60, false)) }
+    if word_is(s, lo, hi, "/") { return .Some((BinOp.Div, 60, false)) }
+    if word_is(s, lo, hi, "%") { return .Some((BinOp.Mod, 60, false)) }
+    if word_is(s, lo, hi, "**") || word_is(s, lo, hi, "^") { return .Some((BinOp.Pow, 100, true)) }
+    if word_is(s, lo, hi, "??") { return .Some((BinOp.Coalesce, 500, false)) }
+    .None
+}
+
+priv fn is_comparison(op: BinOp) -> bool {
+    op == .Lt || op == .Gt || op == .Le || op == .Ge
+}
+
+priv fn allowed_negate_suffix(s: [u8], t: Token) -> bool {
+    not_suffix(s, t.lo, t.hi)
+}
+
+/// Builtin functions known to Expr (`builtin.Index`); calls to these parse as builtins.
+priv fn is_builtin_name(name: str) -> bool {
+    match name {
+        "all" | "none" | "any" | "one" | "filter" | "map" | "find" | "findIndex" | "findLast" | "findLastIndex" | "count" | "sum" | "groupBy" | "sortBy" | "reduce" => true,
+        "len" | "type" | "abs" | "ceil" | "floor" | "round" | "int" | "float" | "string" | "trim" | "trimPrefix" | "trimSuffix" | "upper" | "lower" | "split" | "splitAfter" | "replace" | "repeat" | "join" | "indexOf" | "lastIndexOf" | "hasPrefix" | "hasSuffix" | "max" | "min" | "mean" | "median" | "toJSON" | "fromJSON" | "toBase64" | "fromBase64" | "now" | "duration" | "date" | "timezone" | "first" | "last" | "get" | "take" | "keys" | "values" | "toPairs" | "fromPairs" | "reverse" | "uniq" | "concat" | "flatten" | "sort" | "bitand" | "bitor" | "bitxor" | "bitnand" | "bitnot" | "bitshl" | "bitshr" | "bitushr" => true,
+        _ => false,
+    }
+}
+
+/// Argument shapes of predicate builtins: 'e' expression, 'p' predicate, upper case optional.
+priv fn predicate_args(name: str) -> str {
+    match name {
+        "all" | "none" | "any" | "one" | "filter" | "map" | "find" | "findIndex" | "findLast" | "findLastIndex" | "groupBy" => "ep",
+        "count" | "sum" => "eP",
+        "sortBy" | "reduce" => "epE",
+        _ => "",
+    }
+}
+
+priv fn Parser.parse_sequence(mut p: Parser, s: [u8]) -> u64 fails { CompileError } {
+    let first = p.parse_expression(s, 0)?
+    if !p.is_op(s, ";") { return first }
+    let items: Vec<u64> = [first]
+    while p.is_op(s, ";") {
+        p.next()
+        if p.cur().kind == .Eof { break }
+        items.push(p.parse_expression(s, 0)?)
+    }
+    if items.len() == 1 { return items[0] }
+    let n = items.len()
+    let lo = p.add_kids(items)
+    p.add(.Seq(lo, n))
+}
+
+priv fn Parser.parse_expression(mut p: Parser, s: [u8], precedence: u64) -> u64 fails { CompileError } {
+    if precedence == 0 && p.is_op(s, "let") { return p.parse_let(s)? }
+    if precedence == 0 && p.is_op(s, "if") { return p.parse_if(s)? }
+    let left = p.parse_primary(s)?
+    let prev_coalesce = false
+    loop {
+        let op_tok = p.cur()
+        if op_tok.kind != .Op { break }
+        let negate = word_is(s, op_tok.lo, op_tok.hi, "not")
+        if negate {
+            let backup = p.pos
+            p.next()
+            if !allowed_negate_suffix(s, p.cur()) { fail perr("unexpected token", p.cur()) }
+            let .Some(sop) = binary_op(s, p.cur()) else { fail perr("unexpected token", p.cur()) }
+            if sop.1 < precedence {
+                p.pos = backup
+                break
+            }
+            op_tok = p.cur()
+        }
+        let .Some(bop) = binary_op(s, op_tok) else { break }
+        let op = bop.0
+        let prec = bop.1
+        if prec < precedence { break }
+        p.next()
+        if op == .Pipe {
+            let ident = p.cur()
+            p.expect_ident()?
+            let args: Vec<u64> = [left]
+            left = p.parse_call(s, ident, move args, true)?
+            prev_coalesce = false
+            continue
+        }
+        if prev_coalesce && op != .Coalesce {
+            fail perr("Operator and coalesce expressions (??) cannot be mixed. Wrap either by parentheses.", op_tok)
+        }
+        if is_comparison(op) {
+            left = p.parse_comparison(s, left, op, prec)?
+            prev_coalesce = false
+            continue
+        }
+        let right = if bop.2 { p.parse_expression(s, prec)? } else { p.parse_expression(s, prec + 1)? }
+        left = p.add(.Binary(op, left, right))
+        if negate { left = p.add(.Unary(.Not, left)) }
+        prev_coalesce = op == .Coalesce
+    }
+    if precedence == 0 { left = p.parse_conditional(s, left)? }
+    left
+}
+
+priv fn Parser.parse_let(mut p: Parser, s: [u8]) -> u64 fails { CompileError } {
+    p.expect(s, .Op, "let")?
+    let name_tok = p.cur()
+    p.expect_ident()?
+    p.expect(s, .Op, "=")?
+    let value = p.parse_expression(s, 0)?
+    p.expect(s, .Op, ";")?
+    let body = p.parse_sequence(s)?
+    let name = p.intern(s, name_tok.lo, name_tok.hi)?
+    p.add(.Let(name, value, body))
+}
+
+priv fn Parser.parse_if(mut p: Parser, s: [u8]) -> u64 fails { CompileError } {
+    p.next()
+    let cond = p.parse_expression(s, 0)?
+    p.expect(s, .Bracket, "{")?
+    let a = p.parse_sequence(s)?
+    p.expect(s, .Bracket, "}")?
+    p.expect(s, .Op, "else")?
+    let b = if p.is_op(s, "if") {
+        p.parse_if(s)?
+    } else {
+        p.expect(s, .Bracket, "{")?
+        let e = p.parse_sequence(s)?
+        p.expect(s, .Bracket, "}")?
+        e
+    }
+    p.add(.Cond(cond, a, b))
+}
+
+priv fn Parser.parse_conditional(mut p: Parser, s: [u8], node: u64) -> u64 fails { CompileError } {
+    let n = node
+    while p.is_op(s, "?") {
+        p.next()
+        if !p.is_op(s, ":") {
+            let a = p.parse_expression(s, 0)?
+            p.expect(s, .Op, ":")?
+            let b = p.parse_expression(s, 0)?
+            n = p.add(.Cond(n, a, b))
+        } else {
+            p.next()
+            let b = p.parse_expression(s, 0)?
+            n = p.add(.Cond(n, n, b))
+        }
+    }
+    n
+}
+
+priv fn Parser.parse_comparison(mut p: Parser, s: [u8], left: u64, op: BinOp, prec: u64) -> u64 fails { CompileError } {
+    let root = NONE
+    let l = left
+    let o = op
+    loop {
+        let comparator = p.parse_expression(s, prec + 1)?
+        let cmp = p.add(.Binary(o, l, comparator))
+        root = if root == NONE { cmp } else { p.add(.Binary(.And, root, cmp)) }
+        l = comparator
+        let t = p.cur()
+        let .Some(next) = binary_op(s, t) else { break }
+        if !is_comparison(next.0) { break }
+        o = next.0
+        p.next()
+    }
+    root
+}
+
+priv fn Parser.parse_primary(mut p: Parser, s: [u8]) -> u64 fails { CompileError } {
+    let t = p.cur()
+    if t.kind == .Op {
+        let un: Option<(UnOp, u64)> = if word_is(s, t.lo, t.hi, "not") || word_is(s, t.lo, t.hi, "!") {
+            .Some((UnOp.Not, 50))
+        } else if word_is(s, t.lo, t.hi, "-") {
+            .Some((UnOp.Neg, 90))
+        } else if word_is(s, t.lo, t.hi, "+") {
+            .Some((UnOp.Plus, 90))
+        } else {
+            .None
+        }
+        if un is .Some(u) {
+            p.next()
+            let e = p.parse_expression(s, u.1)?
+            let n = p.add(.Unary(u.0, e))
+            return p.parse_postfix(s, n)?
+        }
+    }
+    if p.is_br(s, "(") {
+        p.next()
+        let e = p.parse_sequence(s)?
+        p.expect(s, .Bracket, ")")?
+        return p.parse_postfix(s, e)?
+    }
+    if p.depth > 0 && (p.is_op(s, "#") || p.is_op(s, ".")) {
+        let name = NONE
+        if p.is_op(s, "#") {
+            p.next()
+            let nt = p.cur()
+            if nt.kind == .Ident {
+                name = p.intern(s, nt.lo, nt.hi)?
+                p.next()
+            }
+        }
+        let n = p.add(.Pointer(name))
+        return p.parse_postfix(s, n)?
+    }
+    if p.is_op(s, "::") {
+        p.next()
+        let nt = p.cur()
+        p.expect_ident()?
+        let c = p.parse_call(s, nt, [], false)?
+        return p.parse_postfix(s, c)?
+    }
+    p.parse_secondary(s)?
+}
+
+priv fn parse_int_text(s: [u8], lo: u64, hi: u64, base: u64, t: Token) -> i64 fails { CompileError } {
+    let v: u64 = 0
+    let any = false
+    for i in lo..hi {
+        let c = s[i]
+        if c == '_' { continue }
+        let d = hex_val(c).to_u64()
+        if d >= base { fail perr("invalid integer literal", t) }
+        if v > (9223372036854775807 - d) / base { fail perr("integer literal is too large", t) }
+        v = v * base + d
+        any = true
+    }
+    if !any { fail perr("invalid integer literal", t) }
+    v.to_i64()
+}
+
+priv fn Parser.parse_number(mut p: Parser, s: [u8], t: Token) -> u64 fails { CompileError } {
+    let lo = t.lo
+    let hi = t.hi
+    let hex = hi - lo > 2 && s[lo] == '0' && (s[lo + 1] == 'x' || s[lo + 1] == 'X')
+    if hex { return p.add(.Int(parse_int_text(s, lo + 2, hi, 16, t)?)) }
+    let is_float = false
+    for i in lo..hi {
+        if s[i] == '.' || s[i] == 'e' || s[i] == 'E' { is_float = true }
+    }
+    if is_float {
+        let text = ""
+        for i in lo..hi {
+            if s[i] != '_' { text.push(std.text.from_utf8_slice(s[i..(i + 1)]) ?? "") }
+        }
+        let f = std.num.parse_f64(text) catch { _ => { fail perr("invalid float literal", t) } }
+        if std.f64.is_infinite(f) { fail perr("float literal is too large", t) }
+        return p.add(.Float(f))
+    }
+    if hi - lo > 2 && s[lo] == '0' && (s[lo + 1] == 'b' || s[lo + 1] == 'B') { return p.add(.Int(parse_int_text(s, lo + 2, hi, 2, t)?)) }
+    if hi - lo > 2 && s[lo] == '0' && (s[lo + 1] == 'o' || s[lo + 1] == 'O') { return p.add(.Int(parse_int_text(s, lo + 2, hi, 8, t)?)) }
+    p.add(.Int(parse_int_text(s, lo, hi, 10, t)?))
+}
+
+priv fn Parser.parse_secondary(mut p: Parser, s: [u8]) -> u64 fails { CompileError } {
+    let t = p.cur()
+    let node: u64 = 0
+    if t.kind == .Ident {
+        p.next()
+        if word_is(s, t.lo, t.hi, "true") { return p.add(.Bool(true)) }
+        if word_is(s, t.lo, t.hi, "false") { return p.add(.Bool(false)) }
+        if word_is(s, t.lo, t.hi, "nil") { return p.add(.Nil) }
+        if p.is_br(s, "(") {
+            node = p.parse_call(s, t, [], true)?
+        } else {
+            let name = p.intern(s, t.lo, t.hi)?
+            node = p.add(.Ident(name))
+        }
+    } else if t.kind == .Number {
+        p.next()
+        return p.parse_number(s, t)?
+    } else if t.kind == .Str {
+        p.next()
+        node = p.add(.Str(t.vlo, t.vhi))
+    } else if p.is_br(s, "[") {
+        node = p.parse_array(s)?
+    } else if p.is_br(s, "{") {
+        node = p.parse_map(s)?
+    } else {
+        fail perr("unexpected token", t)
+    }
+    p.parse_postfix(s, node)?
+}
+
+priv fn Parser.parse_call(mut p: Parser, s: [u8], t: Token, move args: Vec<u64>, check_overrides: bool) -> u64 fails { CompileError } {
+    let name_id = p.intern(s, t.lo, t.hi)?
+    let name = p.names[name_id].clone()
+    let shape = predicate_args(name)
+    let all = args
+    if shape.len() > 0 {
+        p.expect(s, .Bracket, "(")?
+        let start = all.len()
+        for i in start..shape.len() {
+            let a = shape.byte(i)
+            let optional = a == 'P' || a == 'E'
+            if optional {
+                if p.is_br(s, ")") { break }
+            } else if p.is_br(s, ")") {
+                fail perr("expected at least ${shape.len() - start} arguments", p.cur())
+            }
+            if i > start { p.expect(s, .Op, ",")? }
+            let node = if a == 'p' || a == 'P' { p.parse_predicate(s)? } else { p.parse_expression(s, 0)? }
+            all.push(node)
+        }
+        if p.is_op(s, ",") { p.next() }
+        p.expect(s, .Bracket, ")")?
+        let n = all.len()
+        let lo = p.add_kids(all)
+        return p.add(.Builtin(name_id, lo, n))
+    }
+    let full = p.parse_arguments(s, move all)?
+    let n = full.len()
+    let lo = p.add_kids(full)
+    if is_builtin_name(name) {
+        return p.add(.Builtin(name_id, lo, n))
+    }
+    let callee = p.add(.Ident(name_id))
+    p.add(.Call(callee, lo, n))
+}
+
+priv fn Parser.parse_arguments(mut p: Parser, s: [u8], move args: Vec<u64>) -> Vec<u64> fails { CompileError } {
+    let all = args
+    let offset = all.len()
+    p.expect(s, .Bracket, "(")?
+    while !p.is_br(s, ")") {
+        if all.len() > offset { p.expect(s, .Op, ",")? }
+        if p.is_br(s, ")") { break }
+        if p.cur().kind == .Eof { fail perr("unexpected end of expression", p.cur()) }
+        all.push(p.parse_expression(s, 0)?)
+    }
+    p.expect(s, .Bracket, ")")?
+    all
+}
+
+priv fn Parser.parse_predicate(mut p: Parser, s: [u8]) -> u64 fails { CompileError } {
+    let brackets = p.is_br(s, "{")
+    if brackets { p.next() }
+    p.depth += 1
+    let node = if brackets { p.parse_sequence(s)? } else { p.parse_expression(s, 0)? }
+    if !brackets && p.is_op(s, ";") { fail perr("wrap predicate with brackets { and }", p.cur()) }
+    p.depth -= 1
+    if brackets { p.expect(s, .Bracket, "}")? }
+    p.add(.Predicate(node))
+}
+
+priv fn Parser.parse_array(mut p: Parser, s: [u8]) -> u64 fails { CompileError } {
+    p.expect(s, .Bracket, "[")?
+    let items: Vec<u64> = []
+    while !p.is_br(s, "]") {
+        if items.len() > 0 {
+            p.expect(s, .Op, ",")?
+            if p.is_br(s, "]") { break }
+        }
+        if p.cur().kind == .Eof { fail perr("unexpected end of expression", p.cur()) }
+        items.push(p.parse_expression(s, 0)?)
+    }
+    p.expect(s, .Bracket, "]")?
+    let n = items.len()
+    let lo = p.add_kids(items)
+    p.add(.Array(lo, n))
+}
+
+priv fn Parser.parse_map(mut p: Parser, s: [u8]) -> u64 fails { CompileError } {
+    p.expect(s, .Bracket, "{")?
+    let items: Vec<u64> = []
+    while !p.is_br(s, "}") {
+        if items.len() > 0 {
+            p.expect(s, .Op, ",")?
+            if p.is_br(s, "}") { break }
+            if p.is_op(s, ",") { fail perr("unexpected token", p.cur()) }
+        }
+        let t = p.cur()
+        let key: u64 = 0
+        if t.kind == .Str {
+            key = p.add(.Str(t.vlo, t.vhi))
+            p.next()
+        } else if t.kind == .Number || t.kind == .Ident {
+            key = p.add_text(s, t.lo, t.hi)
+            p.next()
+        } else if p.is_br(s, "(") {
+            key = p.parse_expression(s, 0)?
+        } else {
+            fail perr("a map key must be a quoted string, a number, a identifier, or an expression enclosed in parentheses", t)
+        }
+        p.expect(s, .Op, ":")?
+        let v = p.parse_expression(s, 0)?
+        items.push(key)
+        items.push(v)
+    }
+    p.expect(s, .Bracket, "}")?
+    let n = items.len() / 2
+    let lo = p.add_kids(items)
+    p.add(.MapLit(lo, n))
+}
+
+priv fn is_valid_identifier_word(s: [u8], lo: u64, hi: u64) -> bool {
+    if hi <= lo { return false }
+    let c = s[lo]
+    if !(is_ascii_alpha(c) || c >= 0x80) { return false }
+    let i = lo
+    while i < hi {
+        let l = ident_len(s, i)
+        if l == 0 { return false }
+        i += l
+    }
+    true
+}
+
+priv fn Parser.parse_postfix(mut p: Parser, s: [u8], node: u64) -> u64 fails { CompileError } {
+    let n = node
+    loop {
+        let t = p.cur()
+        if t.kind != .Op && t.kind != .Bracket { break }
+        let optional = tok_is(s, t, .Op, "?.")
+        let bracket = tok_is(s, t, .Bracket, "[")
+        if tok_is(s, t, .Op, ".") || optional {
+            p.next()
+            let prop = p.cur()
+            if optional && tok_is(s, prop, .Bracket, "[") {
+                bracket = true
+            } else {
+                p.next()
+                let ok = prop.kind == .Ident || (prop.kind == .Op && is_valid_identifier_word(s, prop.lo, prop.hi))
+                if !ok { fail perr("expected name", prop) }
+                let property = p.add_text(s, prop.lo, prop.hi)
+                let base = n
+                let is_chain = false
+                if p.nodes[n] is .Chain(inner) {
+                    base = inner
+                    is_chain = true
+                }
+                let method = p.is_br(s, "(")
+                let member = p.add(.Member(base, property, optional, method))
+                if method {
+                    let args = p.parse_arguments(s, [])?
+                    let cnt = args.len()
+                    let lo = p.add_kids(args)
+                    n = p.add(.Call(member, lo, cnt))
+                } else {
+                    n = member
+                }
+                if is_chain || optional { n = p.add(.Chain(n)) }
+                continue
+            }
+        }
+        if !bracket { break }
+        p.next()
+        if p.is_op(s, ":") {
+            p.next()
+            let to = NONE
+            if !p.is_br(s, "]") { to = p.parse_expression(s, 0)? }
+            n = p.add(.Slice(n, NONE, to))
+            p.expect(s, .Bracket, "]")?
+        } else {
+            let from = p.parse_expression(s, 0)?
+            if p.is_op(s, ":") {
+                p.next()
+                let to = NONE
+                if !p.is_br(s, "]") { to = p.parse_expression(s, 0)? }
+                n = p.add(.Slice(n, from, to))
+                p.expect(s, .Bracket, "]")?
+            } else {
+                n = p.add(.Member(n, from, optional, false))
+                if optional { n = p.add(.Chain(n)) }
+                p.expect(s, .Bracket, "]")?
+            }
+        }
+    }
+    n
+}
+
+/// Parse `src` into a syntax tree, as Expr's parser does.
+priv fn parse_program(src: str) -> Ast fails { CompileError } {
+    let s: [u8] = src
+    let cpool = std.bytes.Bytes.new()
+    let toks = lex(s, mut cpool)?
+    let p = Parser { cpool, toks, pos: 0, depth: 0, nodes: [], kids: [], names: [] }
+    let root = p.parse_sequence(s)?
+    if p.cur().kind != .Eof { fail perr("unexpected token", p.cur()) }
+    let Parser { cpool, nodes, kids, names, .. } = move p
+    Ast { nodes, kids, names, cpool, root }
+}

@@ -1,0 +1,348 @@
+namespace expr
+
+// A port of expr-lang/expr v1.17.8 parser/lexer: same tokens, keywords, escapes and errors.
+
+@derive(Copy, Eq)
+priv enum Tk {
+    Ident
+    Number
+    Str
+    Op
+    Bracket
+    Eof
+}
+
+/// A token: its source bytes `lo..hi`; for a string, its decoded value is `cpool[vlo..vhi]`.
+@derive(Copy)
+priv struct Token {
+    kind: Tk
+    lo: u64
+    hi: u64
+    vlo: u64
+    vhi: u64
+}
+
+priv fn lex_err(move msg: str, at: u64) -> CompileError {
+    CompileError { msg, at }
+}
+
+priv fn is_ascii_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$'
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// Length of the Unicode white space scalar at `i`, or 0. Covers Go's `unicode.IsSpace`.
+priv fn space_len(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c { return 1 }
+    if c < 0x80 { return 0 }
+    let d = std.bytes.decode_utf8_at(s, i) catch { std.Malformed { .. } => { return 0 } }
+    let r: u32 = d.c
+    if r == 0x85 || r == 0xa0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200a) || r == 0x2028 || r == 0x2029 || r == 0x202f || r == 0x205f || r == 0x3000 {
+        return d.len
+    }
+    0
+}
+
+/// Length of the identifier scalar (letter, digit, `_`, `$`) at `i`, or 0. Non-ASCII scalars
+/// that are not white space count as letters.
+priv fn ident_len(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if is_ascii_alpha(c) || is_digit(c) { return 1 }
+    if c < 0x80 { return 0 }
+    if space_len(s, i) > 0 { return 0 }
+    let d = std.bytes.decode_utf8_at(s, i) catch { std.Malformed { .. } => { return 0 } }
+    d.len
+}
+
+priv fn hex_val(c: u8) -> u32 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u32() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u32() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u32() + 10 }
+    16
+}
+
+priv fn push_rune(mut out: std.bytes.Bytes, r: u32) {
+    let ok = r <= 0x10ffff && (r < 0xd800 || r > 0xdfff)
+    let _ = out.push_scalar(if ok { r } else { 0xfffd })
+}
+
+/// Scan and decode a quoted string starting at the quote `s[start]`. Returns the index after
+/// the closing quote; the decoded bytes are appended to `out`.
+priv fn lex_string(s: [u8], start: u64, mut out: std.bytes.Bytes) -> u64 fails { CompileError } {
+    let quote = s[start]
+    let n = s.len()
+    let i = start + 1
+    loop {
+        if i >= n { fail lex_err("literal not terminated", i) }
+        let c = s[i]
+        if c == quote { return i + 1 }
+        if c == '\n' { fail lex_err("literal not terminated", i) }
+        if c == '\r' {
+            out.push_byte('\n')
+            i += 1
+            continue
+        }
+        if c != '\\' {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if i + 1 >= n { fail lex_err("literal not terminated", i) }
+        let e = s[i + 1]
+        i += 2
+        if e == 'a' { out.push_byte(0x07) }
+        else if e == 'b' { out.push_byte(0x08) }
+        else if e == 'f' { out.push_byte(0x0c) }
+        else if e == 'n' { out.push_byte('\n') }
+        else if e == 'r' { out.push_byte('\r') }
+        else if e == 't' { out.push_byte('\t') }
+        else if e == 'v' { out.push_byte(0x0b) }
+        else if e == '\\' { out.push_byte('\\') }
+        else if e == quote { out.push_byte(quote) }
+        else if e >= '0' && e <= '7' {
+            // The lexer accepts \[0-7] plus two octal digits; unescape needs \[0-3].
+            if i + 2 > n { fail lex_err("invalid char escape", i) }
+            let d1 = s[i]
+            let d2 = s[i + 1]
+            if d1 < '0' || d1 > '7' || d2 < '0' || d2 > '7' { fail lex_err("invalid char escape", i) }
+            if e > '3' { fail lex_err("unable to unescape octal sequence in string", i) }
+            let v: u32 = (e - '0').to_u32() * 64 + (d1 - '0').to_u32() * 8 + (d2 - '0').to_u32()
+            push_rune(mut out, v)
+            i += 2
+        } else if e == 'x' || e == 'u' || e == 'U' {
+            if e == 'u' && i < n && s[i] == '{' {
+                let j = i + 1
+                let v: u32 = 0
+                let digits: u64 = 0
+                while j < n && s[j] != '}' {
+                    let h = hex_val(s[j])
+                    if h >= 16 || digits >= 6 { fail lex_err("invalid char escape", j) }
+                    v = v * 16 + h
+                    digits += 1
+                    j += 1
+                }
+                if j >= n || digits == 0 { fail lex_err("invalid char escape", j) }
+                if v > 0x10ffff { fail lex_err("unable to unescape string", j) }
+                push_rune(mut out, v)
+                i = j + 1
+            } else {
+                let want: u64 = if e == 'x' { 2 } else if e == 'u' { 4 } else { 8 }
+                if i + want > n { fail lex_err("invalid char escape", i) }
+                let v: u64 = 0
+                for k in 0..want {
+                    let h = hex_val(s[i + k])
+                    if h >= 16 { fail lex_err("invalid char escape", i + k) }
+                    v = v * 16 + h.to_u64()
+                }
+                if v > 0x10ffff { fail lex_err("unable to unescape string", i) }
+                push_rune(mut out, v.to_u32())
+                i += want
+            }
+        } else {
+            fail lex_err("invalid char escape", i - 1)
+        }
+    }
+}
+
+/// A backquoted raw string; a doubled backquote stands for one.
+priv fn lex_raw(s: [u8], start: u64, mut out: std.bytes.Bytes) -> u64 fails { CompileError } {
+    let n = s.len()
+    let i = start + 1
+    loop {
+        if i >= n { fail lex_err("literal not terminated", i) }
+        let c = s[i]
+        if c == '`' {
+            if i + 1 < n && s[i + 1] == '`' {
+                out.push_byte('`')
+                i += 2
+                continue
+            }
+            return i + 1
+        }
+        out.push_byte(c)
+        i += 1
+    }
+}
+
+priv fn in_set(c: u8, set: str) -> bool {
+    for k in 0..set.len() {
+        if set.byte(k) == c { return true }
+    }
+    false
+}
+
+priv fn accept_run(s: [u8], i: u64, set: str) -> u64 {
+    let j = i
+    while j < s.len() && in_set(s[j], set) { j += 1 }
+    j
+}
+
+/// Go's `scanNumber` from `i`; returns the end of the number.
+priv fn lex_number(s: [u8], start: u64) -> u64 fails { CompileError } {
+    let n = s.len()
+    let i = start
+    let digits = "0123456789_"
+    if i < n && s[i] == '0' {
+        i += 1
+        if i < n && (s[i] == 'x' || s[i] == 'X') {
+            i += 1
+            digits = "0123456789abcdefABCDEF_"
+        } else if i < n && (s[i] == 'o' || s[i] == 'O') {
+            i += 1
+            digits = "01234567_"
+        } else if i < n && (s[i] == 'b' || s[i] == 'B') {
+            i += 1
+            digits = "01_"
+        }
+    }
+    i = accept_run(s, i, digits)
+    let end = i
+    if i < n && s[i] == '.' {
+        if i + 1 < n && s[i + 1] == '.' { return end }
+        i = accept_run(s, i + 1, digits)
+    }
+    if i < n && (s[i] == 'e' || s[i] == 'E') {
+        i += 1
+        if i < n && (s[i] == '+' || s[i] == '-') { i += 1 }
+        i = accept_run(s, i, digits)
+    }
+    if i < n && ident_len(s, i) > 0 { fail lex_err("bad number syntax", i) }
+    i
+}
+
+priv fn word_is(s: [u8], lo: u64, hi: u64, w: str) -> bool {
+    if hi - lo != w.len() { return false }
+    for k in 0..w.len() {
+        if s[lo + k] != w.byte(k) { return false }
+    }
+    true
+}
+
+priv fn op_keyword(s: [u8], lo: u64, hi: u64) -> bool {
+    word_is(s, lo, hi, "in") || word_is(s, lo, hi, "or") || word_is(s, lo, hi, "and") || word_is(s, lo, hi, "matches") || word_is(s, lo, hi, "contains") || word_is(s, lo, hi, "startsWith") || word_is(s, lo, hi, "endsWith") || word_is(s, lo, hi, "let") || word_is(s, lo, hi, "if") || word_is(s, lo, hi, "else")
+}
+
+priv fn not_suffix(s: [u8], lo: u64, hi: u64) -> bool {
+    word_is(s, lo, hi, "in") || word_is(s, lo, hi, "matches") || word_is(s, lo, hi, "contains") || word_is(s, lo, hi, "startsWith") || word_is(s, lo, hi, "endsWith")
+}
+
+priv fn tok(kind: Tk, lo: u64, hi: u64) -> Token {
+    Token { kind, lo, hi, vlo: 0, vhi: 0 }
+}
+
+/// Tokenize `s`. String literal values are appended to `cpool`.
+priv fn lex(s: [u8], mut cpool: std.bytes.Bytes) -> Vec<Token> fails { CompileError } {
+    let toks: Vec<Token> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        let sp = space_len(s, i)
+        if sp > 0 {
+            i += sp
+            continue
+        }
+        if c == '\'' || c == '"' {
+            let vlo = cpool.len()
+            let end = lex_string(s, i, mut cpool)?
+            toks.push(Token { kind: .Str, lo: i, hi: end, vlo, vhi: cpool.len() })
+            i = end
+        } else if c == '`' {
+            let vlo = cpool.len()
+            let end = lex_raw(s, i, mut cpool)?
+            toks.push(Token { kind: .Str, lo: i, hi: end, vlo, vhi: cpool.len() })
+            i = end
+        } else if (c == 'b' || c == 'B') && i + 1 < n && (s[i + 1] == '\'' || s[i + 1] == '"') {
+            fail lex_err("bytes literals are not supported", i)
+        } else if is_digit(c) {
+            let end = lex_number(s, i)?
+            toks.push(tok(.Number, i, end))
+            i = end
+        } else if c == '?' {
+            let end = if i + 1 < n && (s[i + 1] == '.' || s[i + 1] == '?') { i + 2 } else { i + 1 }
+            toks.push(tok(.Op, i, end))
+            i = end
+        } else if c == '/' {
+            if i + 1 < n && s[i + 1] == '/' {
+                let j = i + 2
+                while j < n && s[j] != '\n' { j += 1 }
+                i = if j < n { j + 1 } else { j }
+            } else if i + 1 < n && s[i + 1] == '*' {
+                let j = i + 2
+                let closed = false
+                while j < n {
+                    if s[j] == '*' && j + 1 < n && s[j + 1] == '/' {
+                        closed = true
+                        break
+                    }
+                    j += 1
+                }
+                if !closed { fail lex_err("unclosed comment", j) }
+                i = j + 2
+            } else {
+                toks.push(tok(.Op, i, i + 1))
+                i += 1
+            }
+        } else if c == '#' {
+            toks.push(tok(.Op, i, i + 1))
+            let j = i + 1
+            while j < n && ident_len(s, j) > 0 { j += ident_len(s, j) }
+            if j > i + 1 { toks.push(tok(.Ident, i + 1, j)) }
+            i = j
+        } else if c == '|' {
+            let end = if i + 1 < n && s[i + 1] == '|' { i + 2 } else { i + 1 }
+            toks.push(tok(.Op, i, end))
+            i = end
+        } else if c == ':' {
+            let end = if i + 1 < n && s[i + 1] == ':' { i + 2 } else { i + 1 }
+            toks.push(tok(.Op, i, end))
+            i = end
+        } else if c == '(' || c == '[' || c == '{' || c == ')' || c == ']' || c == '}' {
+            toks.push(tok(.Bracket, i, i + 1))
+            i += 1
+        } else if c == ',' || c == ';' || c == '%' || c == '+' || c == '-' || c == '^' {
+            toks.push(tok(.Op, i, i + 1))
+            i += 1
+        } else if c == '&' || c == '!' || c == '=' || c == '*' || c == '<' || c == '>' {
+            let end = if i + 1 < n && (s[i + 1] == '&' || s[i + 1] == '=' || s[i + 1] == '*') { i + 2 } else { i + 1 }
+            toks.push(tok(.Op, i, end))
+            i = end
+        } else if c == '.' {
+            if i + 1 < n && is_digit(s[i + 1]) {
+                let end = lex_number(s, i)?
+                toks.push(tok(.Number, i, end))
+                i = end
+            } else {
+                let end = if i + 1 < n && s[i + 1] == '.' { i + 2 } else { i + 1 }
+                toks.push(tok(.Op, i, end))
+                i = end
+            }
+        } else if ident_len(s, i) > 0 {
+            let j = i
+            while j < n && ident_len(s, j) > 0 { j += ident_len(s, j) }
+            if word_is(s, i, j, "not") {
+                toks.push(tok(.Op, i, j))
+                // `not in`, `not matches`, ...: the next word joins only when it is one of them.
+                let k = j
+                while k < n && s[k] == ' ' { k += 1 }
+                let m = k
+                while m < n && ident_len(s, m) > 0 { m += ident_len(s, m) }
+                if m > k && not_suffix(s, k, m) {
+                    toks.push(tok(.Op, k, m))
+                    i = m
+                } else {
+                    i = j
+                }
+            } else {
+                toks.push(tok(if op_keyword(s, i, j) { Tk.Op } else { Tk.Ident }, i, j))
+                i = j
+            }
+        } else {
+            fail lex_err("unrecognized character", i)
+        }
+    }
+    toks.push(tok(.Eof, n, n))
+    toks
+}

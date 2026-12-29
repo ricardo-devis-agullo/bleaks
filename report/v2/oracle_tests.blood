@@ -1,0 +1,343 @@
+namespace bleaks.report.v2
+
+// Byte-for-byte checks against reports written by the oracle, betterleaks 2.0.3
+// (`report/v2/testdata/make_fixtures.sh` regenerates `report/v2/testdata/oracle`; the parity
+// goldens in `tools/parity/golden` are oracle reports too). Each report is read back into
+// ReportFinding values and ScanSummary, written again, and compared with the oracle's bytes.
+
+priv const ORACLE_DIR: str = "report/v2/testdata/oracle"
+priv const GOLDEN_DIR: str = "tools/parity/golden"
+
+priv fn field(v: std.json.Value, k: str) -> Option<std.json.Value> {
+    if v.get_view(k) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+priv fn str_field(v: std.json.Value, k: str) -> str {
+    if v.get_view(k) is .Some(x) { x.as_str() ?? "" } else { "" }
+}
+
+priv fn u64_field(v: std.json.Value, k: str) -> u64 {
+    if v.get_view(k) is .Some(x) { x.as_u64() ?? 0 } else { 0 }
+}
+
+priv fn bool_field(v: std.json.Value, k: str) -> bool {
+    if v.get_view(k) is .Some(x) { x.as_bool() ?? false } else { false }
+}
+
+priv fn number_text(v: std.json.Value, k: str) -> str {
+    let .Some(x) = field(v, k) else { return "" }
+    match x {
+        .Number { value } => value.text.clone(),
+        _ => "",
+    }
+}
+
+priv fn items(v: std.json.Value, k: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(x) = field(v, k) else { return out }
+    for i in 0..x.len() {
+        if x.at_view(i) is .Some(e) { out.push(e.to_owned()) }
+    }
+    out
+}
+
+priv fn strs(v: std.json.Value, k: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in items(v, k) {
+        out.push(e.as_str() ?? "")
+    }
+    out
+}
+
+priv fn pairs(v: std.json.Value, k: str) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    let .Some(x) = field(v, k) else { return out }
+    match x {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out.push(Pair { key: keys[i].clone(), value: values[i].as_str() ?? "" })
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn read_location(v: std.json.Value) -> ReportLocation {
+    let .Some(l) = field(v, "location") else { return ReportLocation {} }
+    ReportLocation {
+        path: str_field(l, "path"),
+        start_line: u64_field(l, "start_line"),
+        end_line: u64_field(l, "end_line"),
+        start_column: u64_field(l, "start_column"),
+        end_column: u64_field(l, "end_column"),
+    }
+}
+
+priv fn read_match(v: std.json.Value) -> ReportMatch {
+    let .Some(m) = field(v, "match") else { return ReportMatch {} }
+    ReportMatch {
+        full: str_field(m, "full"),
+        value: str_field(m, "value"),
+        entropy: number_text(m, "entropy"),
+        fingerprint: str_field(m, "fingerprint"),
+        captures: pairs(m, "captures"),
+        context: str_field(m, "context"),
+    }
+}
+
+/// A finding as the oracle wrote it.
+priv fn read_finding(v: std.json.Value) -> ReportFinding {
+    let sets: Vec<ComponentSet> = []
+    for s in items(v, "component_sets") {
+        let comps: Vec<ComponentFinding> = []
+        for c in items(s, "components") {
+            comps.push(ComponentFinding {
+                rule_hash: str_field(c, "rule_hash"),
+                rule_id: str_field(c, "rule_id"),
+                optional: bool_field(c, "optional"),
+                matched: read_match(c),
+                location: read_location(c),
+                encodings: strs(c, "encodings"),
+                decode_depth: u64_field(c, "decode_depth"),
+            })
+        }
+        sets.push(ComponentSet { components: comps })
+    }
+    ReportFinding {
+        rule_id: str_field(v, "rule_id"),
+        rule_hash: str_field(v, "rule_hash"),
+        description: str_field(v, "description"),
+        confidence: str_field(v, "confidence"),
+        encodings: strs(v, "encodings"),
+        decode_depth: u64_field(v, "decode_depth"),
+        matched: read_match(v),
+        attributes: pairs(v, "attributes"),
+        location: read_location(v),
+        component_sets: sets,
+        component_sets_truncated: bool_field(v, "component_sets_truncated"),
+        tags: strs(v, "tags"),
+    }
+}
+
+/// The scan block as the oracle wrote it; the counts are rebuilt with `ScanSummary.count`.
+priv fn read_scan(v: std.json.Value, findings: Vec<ReportFinding>) -> ScanSummary {
+    let src = field(v, "source") ?? std.json.Value.Null
+    let s = ScanSummary {
+        state: str_field(v, "state"),
+        source_type: str_field(src, "type"),
+        targets: strs(src, "targets"),
+        started: str_field(v, "started"),
+        finished: str_field(v, "finished"),
+        betterleaks_version: str_field(v, "betterleaks_version"),
+        config_hash: str_field(v, "config_hash"),
+        bytes_scanned: u64_field(v, "bytes_scanned"),
+    }
+    for f in findings {
+        s.count(f)
+    }
+    s
+}
+
+priv struct Report {
+    findings: Vec<ReportFinding>
+    scan: ScanSummary
+}
+
+priv fn read_report(text: str, jsonl: bool) -> Report fails { std.json.Bad } {
+    let findings: Vec<ReportFinding> = []
+    if !jsonl {
+        let doc = std.json.Value.parse(text)?
+        for f in items(doc, "findings") {
+            findings.push(read_finding(f))
+        }
+        let scan = read_scan(field(doc, "scan") ?? std.json.Value.Null, findings)
+        return Report { findings: findings, scan: scan }
+    }
+    let scan = ScanSummary {}
+    for line in text.lines() {
+        if line.is_empty() {
+            continue
+        }
+        let v = std.json.Value.parse(line)?
+        if field(v, "finding") is .Some(f) {
+            findings.push(read_finding(f))
+        } else if field(v, "scan") is .Some(s) {
+            scan = read_scan(s, findings)
+        }
+    }
+    Report { findings: findings, scan: scan }
+}
+
+priv fn write_report(r: Report, jsonl: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    if jsonl {
+        write_jsonl(r.findings, r.scan, mut out)
+    } else {
+        write_json(r.findings, r.scan, mut out)
+    }
+    out.to_str() ?? ""
+}
+
+/// The first differing line of two texts, for a readable failure.
+priv fn first_diff(got: str, want: str) -> str {
+    let g = got.split("\n")
+    let w = want.split("\n")
+    for i in 0..std.num.max(g.len(), w.len()) {
+        let a = g.get_cloned(i) ?? "<eof>"
+        let b = w.get_cloned(i) ?? "<eof>"
+        if a != b {
+            return "line ${i + 1}: got `$a` want `$b`"
+        }
+    }
+    ""
+}
+
+priv fn check_roundtrip(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let want = std.sys.Fs.read_text(path)?
+    let jsonl = path.ends_with(".jsonl")
+    let got = write_report(read_report(want, jsonl)?, jsonl)
+    if got == want { "" } else { "$path: ${first_diff(got, want)}" }
+}
+
+priv fn report_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        if e.name.ends_with(".json") || e.name.ends_with(".jsonl") {
+            out.push(std.path.join(dir, e.name))
+        }
+    }
+    out.sort()
+    out
+}
+
+test "oracle reports round-trip byte for byte" {
+    provide { std.sys.Host } {
+        let files = report_files(ORACLE_DIR)?
+        assert files.len() >= 20
+        for path in files {
+            let diff = check_roundtrip(path)?
+            assert diff == ""
+        }
+    }
+}
+
+test "parity goldens round-trip byte for byte" {
+    provide { std.sys.Host } {
+        let files = report_files(GOLDEN_DIR)?
+        assert files.len() > 0
+        for path in files {
+            let diff = check_roundtrip(path)?
+            assert diff == ""
+        }
+    }
+}
+
+test "scan counts match the oracle" {
+    provide { std.sys.Host } {
+        for path in report_files(ORACLE_DIR)? {
+            let text = std.sys.Fs.read_text(path)?
+            let jsonl = path.ends_with(".jsonl")
+            let r = read_report(text, jsonl)?
+            let raw = if jsonl { std.json.Value.parse(text.lines()[text.lines().len() - 1])? } else { std.json.Value.parse(text)? }
+            let scan = field(raw, "scan") ?? std.json.Value.Null
+            assert r.scan.num_findings == u64_field(scan, "num_findings")
+            let c = field(scan, "confidence_counts") ?? std.json.Value.Null
+            assert r.scan.confidence_counts.high == u64_field(c, "high")
+            assert r.scan.confidence_counts.medium == u64_field(c, "medium")
+            assert r.scan.confidence_counts.low == u64_field(c, "low")
+            assert r.scan.confidence_counts.none == u64_field(c, "none")
+            assert r.scan.confidence_counts.other == u64_field(c, "other")
+        }
+    }
+}
+
+priv fn check_entropy(m: ReportMatch) -> str {
+    if m.entropy.is_empty() || entropy_text(m.value) == m.entropy {
+        return ""
+    }
+    "value `${m.value}`: got ${entropy_text(m.value)} want ${m.entropy}"
+}
+
+test "entropy text matches every unredacted oracle finding" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        let files = report_files(ORACLE_DIR)?
+        for path in report_files(GOLDEN_DIR)? {
+            files.push(path.clone())
+        }
+        for path in files {
+            if path.contains("_r") {
+                continue
+            }
+            let r = read_report(std.sys.Fs.read_text(path)?, path.ends_with(".jsonl"))?
+            for f in r.findings {
+                assert check_entropy(f.matched) == ""
+                checked += 1
+                for set in f.component_sets {
+                    for c in set.components {
+                        assert check_entropy(c.matched) == ""
+                    }
+                }
+            }
+        }
+        assert checked > 100
+    }
+}
+
+/// A key that survives redaction: rule hash, fingerprint and coordinates.
+priv fn finding_key(f: ReportFinding) -> str {
+    let l = f.location
+    "${f.rule_hash}|${f.matched.fingerprint}|${l.start_line}:${l.start_column}-${l.end_line}:${l.end_column}"
+}
+
+/// Redact the findings of `base` with `percent` in the order of `redacted` and compare.
+priv fn check_redaction(base: str, redacted: str, percent: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let b = read_report(std.sys.Fs.read_text(std.path.join(ORACLE_DIR, base))?, base.ends_with(".jsonl"))?
+    let want = std.sys.Fs.read_text(std.path.join(ORACLE_DIR, redacted))?
+    let jsonl = redacted.ends_with(".jsonl")
+    let order = read_report(want, jsonl)?
+    // Stage 1 runs in the scanner per scanned text; in these fixtures each file (and each file of
+    // a commit) is one fragment.
+    let groups: Map<str, Vec<ReportFinding>> = Map.new()
+    for f in b.findings {
+        let sha = ""
+        for a in f.attributes {
+            if a.key == "git.sha" { sha = a.value.clone() }
+        }
+        let g = "${f.location.path}|$sha"
+        let list = groups.lookup(g) ?? []
+        list.push(f.clone())
+        groups.insert(g, list)
+    }
+    let staged: Vec<ReportFinding> = []
+    groups.for_each { _g, list =>
+        let fragment = list.clone()
+        redact_source_text(mut fragment, percent, [])
+        for f in fragment {
+            staged.push(f.clone())
+        }
+    }
+    let by_key: Map<str, u64> = Map.new()
+    for i in 0..staged.len() {
+        by_key.insert(finding_key(staged[i]), i)
+    }
+    let findings: Vec<ReportFinding> = []
+    for f in order.findings {
+        let .Some(i) = by_key.lookup(finding_key(f)) else { return "$redacted: no base finding for ${finding_key(f)}" }
+        findings.push(redacted_copy(staged[i], percent))
+    }
+    let got = write_report(Report { findings: findings, scan: order.scan }, jsonl)
+    if got == want { "" } else { "$redacted: ${first_diff(got, want)}" }
+}
+
+test "redacted reports match the oracle" {
+    provide { std.sys.Host } {
+        assert check_redaction("fs.json", "fs_r100.json", 100)? == ""
+        assert check_redaction("fs.json", "fs_r50.json", 50)? == ""
+        assert check_redaction("fs.json", "fs_r20.jsonl", 20)? == ""
+        assert check_redaction("fs.json", "fs_r1.json", 1)? == ""
+        assert check_redaction("fs_ctx2l.json", "fs_ctx_r50.json", 50)? == ""
+        assert check_redaction("git.json", "git_r50.json", 50)? == ""
+    }
+}

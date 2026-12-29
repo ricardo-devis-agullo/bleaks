@@ -1,0 +1,111 @@
+namespace h.cmp
+
+/// Old (PikeVM) vs new (lazy DFA) engine on every pattern and input file: find_all spans, every
+/// match's captures, and is_match. Prints mismatches and per-pattern timings.
+/// Args: patterns.hex inputs.list [only-pattern-index]
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let pats = std.sys.Fs.read_text(args[0]) catch { _ => return 2 }
+        let list = std.sys.Fs.read_text(args[1]) catch { _ => return 2 }
+        let only: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? std.u64.MAX } else { std.u64.MAX }
+        let inputs: Vec<Vec<u8>> = []
+        for p in list.lines() {
+            if p.is_empty() { continue }
+            let data = std.sys.Fs.read(p) catch { _ => continue }
+            inputs.push(data)
+        }
+        let pi: u64 = 0
+        let bad: u64 = 0
+        let checked: u64 = 0
+        let matches: u64 = 0
+        for line in pats.lines() {
+            if line.is_empty() { continue }
+            let idx = pi
+            pi += 1
+            if only != std.u64.MAX && idx != only { continue }
+            let pat = h.unhex(line)
+            let .Ok(m) = try h.compile_regex(pat) else { continue }
+            if !m.uses_pike() { continue }
+            let lazy = m.uses_lazy_dfa()
+            let t_new: u64 = 0
+            let t_old: u64 = 0
+            let n_m: u64 = 0
+            let pat_bad: u64 = 0
+            let s_new = m.scratch()
+            let s_old = regex.Scratch.pike_only()
+            for ii in 0..inputs.len() {
+                let d: [u8] = inputs[ii]
+                let a: buf<regex.Span> = std.buf.new<regex.Span>()
+                let b: buf<regex.Span> = std.buf.new<regex.Span>()
+                let t0 = std.perf.now_ns()
+                m.find_all_bytes_into_scratch(d, mut s_new, mut a)
+                let t1 = std.perf.now_ns()
+                m.find_all_bytes_into_scratch(d, mut s_old, mut b)
+                let t2 = std.perf.now_ns()
+                t_new += t1 - t0
+                t_old += t2 - t1
+                checked += 1
+                let same = a.len() == b.len()
+                if same {
+                    for k in 0..a.len() {
+                        if a.get(k).lo != b.get(k).lo || a.get(k).hi != b.get(k).hi { same = false; break }
+                    }
+                }
+                if !same {
+                    bad += 1
+                    pat_bad += 1
+                    let first: u64 = 0
+                    while first < a.len() && first < b.len() && a.get(first).lo == b.get(first).lo && a.get(first).hi == b.get(first).hi { first += 1 }
+                    let an = if first < a.len() { "${a.get(first).lo}..${a.get(first).hi}" } else { "-" }
+                    let bn = if first < b.len() { "${b.get(first).lo}..${b.get(first).hi}" } else { "-" }
+                    std.sys.Stdio.eprintln("MISMATCH find_all p=$idx input=$ii new=${a.len()} old=${b.len()} at #$first new=$an old=$bn")
+                }
+                n_m += b.len()
+                let im_new = m.is_match_bytes_at_scratch(d, 0, mut s_new)
+                let im_old = m.is_match_bytes_at_scratch(d, 0, mut s_old)
+                if im_new != im_old {
+                    bad += 1
+                    pat_bad += 1
+                    std.sys.Stdio.eprintln("MISMATCH is_match p=$idx input=$ii new=$im_new old=$im_old")
+                }
+                if (try std.text.from_utf8_slice(d)) is .Ok(text) {
+                    for k in 0..b.len() {
+                        let sp = b.get(k)
+                        let cn = m.captures_at_scratch(text, sp.lo, mut s_new)
+                        let co = m.captures_at_scratch(text, sp.lo, mut s_old)
+                        let ok = match cn {
+                            .Some(x) => match co {
+                                .Some(y) => {
+                                    let eq = x.len() == y.len()
+                                    if eq { for g in 0..x.len() { if x.group(g) != y.group(g) { eq = false } } }
+                                    eq
+                                },
+                                .None => false,
+                            },
+                            .None => co.is_none(),
+                        }
+                        if !ok {
+                            bad += 1
+                            pat_bad += 1
+                            std.sys.Stdio.eprintln("MISMATCH captures p=$idx input=$ii match=$k at ${sp.lo}")
+                            break
+                        }
+                    }
+                }
+            }
+            matches += n_m
+            let t_warm: u64 = 0
+            for ii in 0..inputs.len() {
+                let d: [u8] = inputs[ii]
+                let a: buf<regex.Span> = std.buf.new<regex.Span>()
+                let t0 = std.perf.now_ns()
+                m.find_all_bytes_into_scratch(d, mut s_new, mut a)
+                t_warm += std.perf.now_ns() - t0
+            }
+            std.sys.Stdio.write_out("p=$idx lazy=$lazy matches=$n_m bad=$pat_bad new_us=${t_new / 1000} old_us=${t_old / 1000} warm_us=${t_warm / 1000}\n") catch { _ => return 3 }
+        }
+        std.sys.Stdio.write_out("checked=$checked matches=$matches mismatches=$bad\n") catch { _ => return 3 }
+        if bad == 0 { 0 } else { 1 }
+    }
+}

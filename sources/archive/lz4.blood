@@ -1,0 +1,365 @@
+namespace bleaks.sources.archive
+
+// LZ4 frames (pierrec/lz4/v4 Reader: concatenated, skippable and legacy frames) and the
+// Snappy framing format (klauspost/compress/s2 Reader with Snappy blocks).
+
+priv fn u32le(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16) | (d[at + 3].to_u64() << 24)
+}
+
+/// Decode one LZ4 block into `out`; matches may reach back into earlier output.
+priv fn lz4_block(src: [u8], mut out: Vec<u8>, frame_start: u64) -> Status {
+    let p: u64 = 0
+    let n = src.len()
+    while p < n {
+        let token = src[p].to_u64()
+        p += 1
+        let lit = token >> 4
+        if lit == 15 {
+            loop {
+                if p >= n {
+                    return .Corrupt
+                }
+                let b = src[p].to_u64()
+                p += 1
+                lit += b
+                if b != 255 {
+                    break
+                }
+            }
+        }
+        if lit > n - p {
+            return .Corrupt
+        }
+        for i in 0..lit {
+            out.push(src[p + i])
+        }
+        p += lit
+        if p == n {
+            return .Ok
+        }
+        if n - p < 2 {
+            return .Corrupt
+        }
+        let offset = src[p].to_u64() | (src[p + 1].to_u64() << 8)
+        p += 2
+        let ml = (token & 15) + 4
+        if token & 15 == 15 {
+            loop {
+                if p >= n {
+                    return .Corrupt
+                }
+                let b = src[p].to_u64()
+                p += 1
+                ml += b
+                if b != 255 {
+                    break
+                }
+            }
+        }
+        if offset == 0 || offset > out.len() - frame_start {
+            return .Corrupt
+        }
+        let from = out.len() - offset
+        for i in 0..ml {
+            out.push(out[from + i])
+        }
+    }
+    .Corrupt
+}
+
+pub fn decode_lz4(data: [u8]) -> Content {
+    let out: Vec<u8> = []
+    let p: u64 = 0
+    let frames: u64 = 0
+    while p < data.len() || frames == 0 {
+        if data.len() - p < 4 {
+            return Content { data: out, status: if frames == 0 || p < data.len() { .Truncated } else { .Ok } }
+        }
+        let magic = u32le(data, p)
+        if magic >= 0x184D2A50 && magic <= 0x184D2A5F {
+            if data.len() - p < 8 {
+                return Content { data: out, status: .Truncated }
+            }
+            let size = u32le(data, p + 4)
+            if data.len() - p - 8 < size {
+                return Content { data: out, status: .Truncated }
+            }
+            p += 8 + size
+            frames += 1
+            continue
+        }
+        if magic == 0x184C2102 {
+            // Legacy frame: compressed blocks of up to 8 MiB output until EOF or a magic.
+            p += 4
+            let start = out.len()
+            while data.len() - p >= 4 {
+                let size = u32le(data, p)
+                if size == 0x184D2204 || size == 0x184C2102 || (size >= 0x184D2A50 && size <= 0x184D2A5F) {
+                    break
+                }
+                p += 4
+                if data.len() - p < size {
+                    return Content { data: out, status: .Truncated }
+                }
+                let st = lz4_block(data[p..p + size], mut out, start)
+                if !(st is .Ok) {
+                    return Content { data: out, status: st }
+                }
+                p += size
+            }
+            if p < data.len() && data.len() - p < 4 {
+                return Content { data: out, status: .Truncated }
+            }
+            frames += 1
+            continue
+        }
+        if magic != 0x184D2204 {
+            return Content { data: out, status: .Corrupt }
+        }
+        p += 4
+        if data.len() - p < 3 {
+            return Content { data: out, status: .Truncated }
+        }
+        let flg = data[p].to_u64()
+        let bd = data[p + 1].to_u64()
+        if flg >> 6 != 1 || flg & 2 != 0 || bd & 0x8F != 0 || (bd >> 4) < 4 {
+            return Content { data: out, status: .Corrupt }
+        }
+        let block_max: u64 = 1 << (8 + 2 * (bd >> 4))
+        let hlen: u64 = 3 + (if flg & 8 != 0 { 8 } else { 0 }) + (if flg & 1 != 0 { 4 } else { 0 })
+        if data.len() - p < hlen {
+            return Content { data: out, status: .Truncated }
+        }
+        p += hlen
+        let block_sum = flg & 0x10 != 0
+        let content_sum = flg & 4 != 0
+        let start = out.len()
+        loop {
+            if data.len() - p < 4 {
+                return Content { data: out, status: .Truncated }
+            }
+            let word = u32le(data, p)
+            p += 4
+            if word == 0 {
+                break
+            }
+            let raw = word & 0x80000000 != 0
+            let size = word & 0x7FFFFFFF
+            if size > block_max {
+                return Content { data: out, status: .Corrupt }
+            }
+            if data.len() - p < size {
+                return Content { data: out, status: .Truncated }
+            }
+            if raw {
+                for i in 0..size {
+                    out.push(data[p + i])
+                }
+            } else {
+                let st = lz4_block(data[p..p + size], mut out, start)
+                if !(st is .Ok) {
+                    return Content { data: out, status: st }
+                }
+            }
+            p += size
+            if block_sum {
+                if data.len() - p < 4 {
+                    return Content { data: out, status: .Truncated }
+                }
+                p += 4
+            }
+        }
+        if content_sum {
+            if data.len() - p < 4 {
+                return Content { data: out, status: .Truncated }
+            }
+            p += 4
+        }
+        frames += 1
+    }
+    Content { data: out, status: .Ok }
+}
+
+/// Snappy's masked CRC-32C.
+priv fn snappy_crc(d: [u8]) -> u64 {
+    let c = std.hash.crc32c(d).to_u64()
+    ((((c >> 15) | (c << 17)) & 0xFFFFFFFF) + 0xA282EAD8) & 0xFFFFFFFF
+}
+
+priv fn snappy_decoded_len(src: [u8]) -> Option<u64> {
+    let v: u64 = 0
+    let shift: u64 = 0
+    for b in src {
+        if shift > 28 {
+            return .None
+        }
+        v |= (b.to_u64() & 0x7F) << shift
+        if b < 0x80 {
+            return .Some(v)
+        }
+        shift += 7
+    }
+    .None
+}
+
+/// Decode one Snappy block into `out`.
+priv fn snappy_block(src: [u8], mut out: Vec<u8>) -> Status {
+    let p: u64 = 0
+    let want: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if p >= src.len() || shift > 28 {
+            return .Corrupt
+        }
+        let b = src[p].to_u64()
+        p += 1
+        want |= (b & 0x7F) << shift
+        if b < 0x80 {
+            break
+        }
+        shift += 7
+    }
+    let start = out.len()
+    let offset: u64 = 0
+    while p < src.len() {
+        let tag = src[p].to_u64()
+        p += 1
+        let kind = tag & 3
+        if kind == 0 {
+            let len = tag >> 2
+            if len >= 60 {
+                let extra = len - 59
+                if src.len() - p < extra {
+                    return .Corrupt
+                }
+                len = 0
+                for i in 0..extra {
+                    len |= src[p + i].to_u64() << (8 * i)
+                }
+                p += extra
+            }
+            len += 1
+            if src.len() - p < len || len > want - (out.len() - start) {
+                return .Corrupt
+            }
+            for i in 0..len {
+                out.push(src[p + i])
+            }
+            p += len
+            continue
+        }
+        let len: u64 = 0
+        if kind == 1 {
+            // S2's Decode also reads Snappy-framed blocks: copy1 with offset 0 repeats
+            // the last offset.
+            if p >= src.len() {
+                return .Corrupt
+            }
+            len = (tag >> 2) & 7
+            let toffset = ((tag >> 5) << 8) | src[p].to_u64()
+            p += 1
+            if toffset == 0 {
+                let extra: u64 = if len == 5 { 1 } else if len == 6 { 2 } else if len == 7 { 3 } else { 0 }
+                if src.len() - p < extra {
+                    return .Corrupt
+                }
+                if len == 5 {
+                    len = src[p].to_u64() + 4
+                } else if len == 6 {
+                    len = (src[p].to_u64() | (src[p + 1].to_u64() << 8)) + 256
+                } else if len == 7 {
+                    len = (src[p].to_u64() | (src[p + 1].to_u64() << 8) | (src[p + 2].to_u64() << 16)) + 65536
+                }
+                p += extra
+            } else {
+                offset = toffset
+            }
+            len += 4
+        } else if kind == 2 {
+            if src.len() - p < 2 {
+                return .Corrupt
+            }
+            len = 1 + (tag >> 2)
+            offset = src[p].to_u64() | (src[p + 1].to_u64() << 8)
+            p += 2
+        } else {
+            if src.len() - p < 4 {
+                return .Corrupt
+            }
+            len = 1 + (tag >> 2)
+            offset = u32le(src, p)
+            p += 4
+        }
+        if offset == 0 || offset > out.len() - start || len > want - (out.len() - start) {
+            return .Corrupt
+        }
+        let from = out.len() - offset
+        for i in 0..len {
+            out.push(out[from + i])
+        }
+    }
+    if out.len() - start != want { .Corrupt } else { .Ok }
+}
+
+pub fn decode_snappy(data: [u8]) -> Content {
+    let out: Vec<u8> = []
+    let p: u64 = 0
+    let seen_id = false
+    let snappy_frame = true
+    while p < data.len() {
+        if data.len() - p < 4 {
+            return Content { data: out, status: .Truncated }
+        }
+        let kind = data[p].to_u64()
+        let len = data[p + 1].to_u64() | (data[p + 2].to_u64() << 8) | (data[p + 3].to_u64() << 16)
+        p += 4
+        if data.len() - p < len {
+            return Content { data: out, status: .Truncated }
+        }
+        let body = data[p..p + len]
+        p += len
+        if kind == 0xFF {
+            let snappy = len == 6 && body[0] == 's' && body[1] == 'N' && body[2] == 'a' && body[3] == 'P' && body[4] == 'p' && body[5] == 'Y'
+            let s2 = len == 6 && body[0] == 'S' && body[1] == '2' && body[2] == 's' && body[3] == 'T' && body[4] == 'w' && body[5] == 'O'
+            if !snappy && !s2 {
+                return Content { data: out, status: .Corrupt }
+            }
+            seen_id = true
+            snappy_frame = snappy
+            continue
+        }
+        if !seen_id {
+            return Content { data: out, status: .Corrupt }
+        }
+        if kind == 0 || kind == 1 {
+            if len < 4 {
+                return Content { data: out, status: .Corrupt }
+            }
+            // A Snappy-framed stream allows 64 KiB per chunk, S2 4 MiB.
+            let max_block: u64 = if snappy_frame { 65536 } else { 4194304 }
+            let decoded_len = if kind == 1 { len - 4 } else { snappy_decoded_len(body[4..len]) ?? std.u64.MAX }
+            if decoded_len > max_block {
+                return Content { data: out, status: .Corrupt }
+            }
+            let crc = u32le(body, 0)
+            let start = out.len()
+            if kind == 0 {
+                let st = snappy_block(body[4..len], mut out)
+                if !(st is .Ok) {
+                    return Content { data: out, status: st }
+                }
+            } else {
+                for i in 4..len {
+                    out.push(body[i])
+                }
+            }
+            if snappy_crc(out[start..out.len()]) != crc {
+                return Content { data: out, status: .Corrupt }
+            }
+        } else if kind <= 0x7F {
+            return Content { data: out, status: .Corrupt }
+        }
+    }
+    Content { data: out, status: if seen_id { .Ok } else { .Truncated } }
+}

@@ -1,0 +1,619 @@
+namespace bleaks.guards
+
+// betterleaks v2.0.3's keyword guards and search windows (docs/PERF.md, proposal 2). betterleaks
+// analyses every rule regex when it builds its scanner (`compileRule`, scan/scanner.go:1061-1107);
+// tools/guards runs that analysis and writes the result to table.blood. This runtime replays
+// what the scanner does with it for each fragment and decode pass: the keyword dispatch of
+// scan/scanner.go:783-815 (`collect`) and the window search of detectFragmentWithRule,
+// scan/scanner.go:1157-1229 (`search`). Every check is a necessary condition for a match, and
+// the regex runs on exactly the bytes betterleaks gives it, so the matches are betterleaks'.
+
+/// A half-open byte range of the fragment.
+@derive(Copy, std.Eq, std.Show)
+pub struct Span {
+    pub start: u64
+    pub end: u64
+}
+
+/// How far around a keyword hit a match can reach (`regexspan.Plan`). A negative `before`
+/// means any number of bytes but at most `before_newlines` newlines; the same for `after` and
+/// `newlines`.
+@derive(Copy, std.Eq, std.Show)
+pub struct Plan {
+    pub before: i64 = 0
+    pub before_newlines: i64 = 0
+    pub after: i64 = 0
+    pub newlines: i64 = 0
+}
+
+/// A set of ASCII bytes: bit `b` of `lo` for `b < 64`, bit `b - 64` of `hi` otherwise.
+@derive(Copy, std.Eq, std.Show)
+pub struct ByteSet {
+    pub lo: u64 = 0
+    pub hi: u64 = 0
+}
+
+pub fn ByteSet.contains(s: ByteSet, b: u8) -> bool {
+    if b < 64 {
+        return (s.lo >> b.to_u64()) & 1 == 1
+    }
+    b < 128 && (s.hi >> (b.to_u64() - 64)) & 1 == 1
+}
+
+/// `assignmentGuard` (scan/assignment_guard.go): after the keyword, at most `identifier_max`
+/// identifier bytes, at most `padding_max` padding bytes, then an operator byte.
+@derive(Copy, std.Eq, std.Show)
+pub struct AssignGuard {
+    pub identifier: ByteSet = ByteSet {}
+    pub identifier_max: u64 = 0
+    pub padding: ByteSet = ByteSet {}
+    pub padding_max: u64 = 0
+    pub operator: ByteSet = ByteSet {}
+}
+
+/// `assignmentGuard.possible` (scan/assignment_guard.go:67-90). Non-ASCII input is accepted.
+pub fn AssignGuard.possible(g: AssignGuard, text: [u8], end: u64) -> bool {
+    let n = text.len()
+    let i = end
+    let count: u64 = 0
+    while count < g.identifier_max && i < n {
+        let b = text[i]
+        if b >= 128 {
+            return true
+        }
+        if !g.identifier.contains(b) {
+            break
+        }
+        i += 1
+        count += 1
+    }
+    count = 0
+    while count < g.padding_max && i < n {
+        let b = text[i]
+        if b >= 128 {
+            return true
+        }
+        if !g.padding.contains(b) {
+            break
+        }
+        i += 1
+        count += 1
+    }
+    i < n && (text[i] >= 128 || g.operator.contains(text[i]))
+}
+
+/// One keyword element of a context guard (`contextBranch`, scan/context_guard.go:33-38).
+pub struct Branch {
+    /// Folded keywords this branch's keyword element matches.
+    pub words: Vec<str> = []
+    /// Their pattern ids.
+    pub patterns: Vec<u32> = []
+    /// Guard DFAs (indexes into `Table.dfas`) for the text before and after the keyword.
+    pub before: Option<u32> = .None
+    pub after: Option<u32> = .None
+    pub plan: Option<Plan> = .None
+}
+
+/// `contextGuard` (scan/context_guard.go:27-31). No branches means no guard.
+pub struct ContextGuard {
+    pub has_plans: bool = false
+    pub branches: Vec<Branch> = []
+}
+
+/// `literalGuard` (scan/context_guard.go:392-397). An empty `lit` means no guard.
+pub struct LiteralGuard {
+    pub lit: str = ""
+    pub before: Option<u32> = .None
+    pub after: Option<u32> = .None
+    pub plan: Option<Plan> = .None
+}
+
+/// Which keyword guard a rule has (`compiledRule.guard`).
+@derive(Copy, std.Eq, std.Show)
+pub enum GuardKind { None, Assign, Context }
+
+/// A rule's precomputed analysis (`compiledRule`, scan/rule.go:16-31).
+pub struct Rule {
+    pub id: str
+    /// The rule's regex and keywords as configured: the analysis holds for these only.
+    pub regex: str = ""
+    pub source_keywords: Vec<str> = []
+    /// Component-only: never dispatched by keywords.
+    pub skip_report: bool = false
+    /// False for path-only rules.
+    pub has_regex: bool = true
+    /// The rule has a path regex, which must match before the content regex runs.
+    pub has_path: bool = false
+    /// Pattern ids that admit the rule (`keywordRuleIndexes`).
+    pub keywords: Vec<u32> = []
+    /// Pattern ids that only place windows (`searchAnchors`, `anchorRuleIndexes`).
+    pub anchors: Vec<u32> = []
+    pub guard: GuardKind = .None
+    pub assign: AssignGuard = AssignGuard {}
+    pub context: ContextGuard = ContextGuard {}
+    pub anchor_guard: ContextGuard = ContextGuard {}
+    /// The window plan (`compiledRule.span`); `.None` searches the whole fragment.
+    pub span: Option<Plan> = .None
+    /// Mandatory ASCII punctuation; 0 for none.
+    pub required_byte: u8 = 0
+    pub required_exact: Vec<str> = []
+    /// Lowercase literals required case-insensitively.
+    pub required_folded: Vec<str> = []
+    pub literal: LiteralGuard = LiteralGuard {}
+}
+
+/// Every rule's analysis, in betterleaks' candidate order (specificity descending, then config
+/// order), with the keyword dispatch betterleaks derives from it (scan/scanner.go:256-300).
+pub struct Table {
+    /// Keyword patterns by pattern id: lowercase keywords and anchors, sorted.
+    pub patterns: Vec<str>
+    pub rules: Vec<Rule>
+    pub dfas: Vec<Dfa>
+    /// Per pattern id: the rules it admits, ascending.
+    pub keyword_rules: Vec<Vec<u32>>
+    /// Per pattern id: the rules it only places windows for, ascending.
+    pub anchor_rules: Vec<Vec<u32>>
+    /// Reported rules without keywords: candidates on every pass.
+    pub no_keyword: Vec<u32>
+    /// Finds the keyword hits `collect` takes.
+    pub matcher: Matcher
+    priv by_id: Map<str, u64>
+}
+
+pub fn Table.new(move patterns: Vec<str>, move rules: Vec<Rule>, move dfas: Vec<Dfa>) -> Table {
+    let keyword_rules: Vec<Vec<u32>> = []
+    let anchor_rules: Vec<Vec<u32>> = []
+    for _ in 0..patterns.len() {
+        keyword_rules.push([])
+        anchor_rules.push([])
+    }
+    let no_keyword: Vec<u32> = []
+    let by_id: Map<str, u64> = Map.new()
+    for ri in 0..rules.len() {
+        for p in rules[ri].keywords {
+            keyword_rules[p.to_u64()].push(ri.to_u32())
+        }
+        for p in rules[ri].anchors {
+            anchor_rules[p.to_u64()].push(ri.to_u32())
+        }
+        if !rules[ri].skip_report && rules[ri].keywords.is_empty() {
+            no_keyword.push(ri.to_u32())
+        }
+        by_id.insert(rules[ri].id.clone(), ri)
+    }
+    let matcher = Matcher.build(patterns)
+    Table { patterns, rules, dfas, keyword_rules, anchor_rules, no_keyword, matcher, by_id }
+}
+
+/// The index of rule `id`.
+pub fn Table.index(t: Table, id: str) -> Option<u64> {
+    t.by_id.lookup(id)
+}
+
+/// Whether the table was generated for a configuration with exactly these rules (id, regex,
+/// keywords and `skipReport`, in any order). Pattern ids and the dispatch depend on every rule's
+/// keywords, so a configuration that differs anywhere must not use the table.
+pub fn Table.agrees(t: Table, ids: [str], regexes: [str], keywords: [Vec<str>], skip_report: [bool]) -> bool {
+    if ids.len() != t.rules.len() {
+        return false
+    }
+    for i in 0..ids.len() {
+        let .Some(ri) = t.index(ids[i]) else { return false }
+        let r = t.rules[ri]
+        if r.regex != regexes[i] || r.skip_report != skip_report[i] || r.source_keywords.len() != keywords[i].len() {
+            return false
+        }
+        for k in 0..keywords[i].len() {
+            if r.source_keywords[k] != keywords[i][k] {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Per-worker state for one fragment and pass (`ruleCandidates`, scan/scanner.go:55-97).
+pub struct Scratch {
+    priv marked: Vec<bool>
+    priv windows: Vec<Windows>
+    priv touched: Vec<bool>
+    priv used: Vec<u32> = []
+    /// The keyword hits of the current text.
+    pub hits: Vec<Hit> = []
+}
+
+pub fn Table.scratch(t: Table) -> Scratch {
+    let windows: Vec<Windows> = []
+    for _ in 0..t.rules.len() {
+        windows.push(Windows {})
+    }
+    Scratch { marked: Vec.filled(t.rules.len(), false), windows, touched: Vec.filled(t.rules.len(), false) }
+}
+
+/// A scratch for no table, for callers that keep one whether or not they use a table.
+pub fn Scratch.empty() -> Scratch {
+    Scratch { marked: [], windows: [], touched: [] }
+}
+
+/// Whether `collect` admitted rule `ri`.
+pub fn Scratch.marked(sc: Scratch, ri: u64) -> bool {
+    sc.marked[ri]
+}
+
+/// The rules `collect` looked at for the current text (every admitted rule is among them).
+pub fn Scratch.touched(sc: Scratch) -> [u32] {
+    sc.used.view_of()
+}
+
+/// The windows `collect` gathered for rule `ri`.
+pub fn Scratch.windows(sc: Scratch, ri: u64) -> [Span] {
+    sc.windows[ri].spans.view_of()
+}
+
+priv fn Scratch.touch(mut sc: Scratch, ri: u64) {
+    if !sc.touched[ri] {
+        sc.touched[ri] = true
+        sc.used.push(ri.to_u32())
+    }
+}
+
+/// Forget the previous text (`ruleCandidates.reset`).
+pub fn Scratch.reset(mut sc: Scratch) {
+    for ri in sc.used {
+        let i = ri.to_u64()
+        sc.marked[i] = false
+        sc.touched[i] = false
+        sc.windows[i].reset()
+    }
+    sc.used.clear()
+}
+
+/// Find the keyword hits of `text` into `sc.hits`, then `collect` them.
+pub fn Table.prepare(t: Table, text: [u8], mut sc: Scratch) {
+    t.matcher.visit(text, mut sc.hits)
+    let hits = std.mem.take(mut sc.hits)
+    t.collect(text, hits, mut sc)
+    sc.hits = hits
+}
+
+/// The keyword dispatch of one pass (scan/scanner.go:783-815): admit the rules whose guards
+/// accept a hit of one of their keywords, and gather each rule's windows. `hits` must be in
+/// `Matcher.visit` order (by end offset, longer patterns first).
+pub fn Table.collect(t: Table, text: [u8], hits: [Hit], mut sc: Scratch) {
+    sc.reset()
+    for h in hits {
+        let p = h.pattern.to_u64()
+        for ri32 in t.keyword_rules[p] {
+            let ri = ri32.to_u64()
+            sc.touch(ri)
+            let r = t.rules[ri]
+            if r.guard == .Context && r.anchors.is_empty() {
+                if t.context_add(r.context, h.pattern, text, h.start, h.end, mut sc.windows[ri], r.span) {
+                    sc.marked[ri] = true
+                }
+                continue
+            }
+            let possible = match r.guard {
+                .None => true,
+                .Assign => r.assign.possible(text, h.end),
+                .Context => t.context_possible(r.context, text, h.start, h.end),
+            }
+            if possible {
+                sc.marked[ri] = true
+            } else if r.guard == .Assign || r.context.has_plans {
+                // `narrowsWindows`: always for assignment guards, `hasPlans` for context guards.
+                continue
+            }
+            if r.anchors.is_empty() {
+                if r.span is .Some(plan) {
+                    sc.windows[ri].add(text, h.start, h.end, plan)
+                }
+            }
+        }
+        // Additional anchors locate matches but never admit a rule.
+        for ri32 in t.anchor_rules[p] {
+            let ri = ri32.to_u64()
+            sc.touch(ri)
+            let r = t.rules[ri]
+            if !r.anchor_guard.branches.is_empty() {
+                let _ = t.context_add(r.anchor_guard, h.pattern, text, h.start, h.end, mut sc.windows[ri], r.span)
+            } else if r.span is .Some(plan) {
+                sc.windows[ri].add(text, h.start, h.end, plan)
+            }
+        }
+    }
+    for ri32 in t.no_keyword {
+        sc.touch(ri32.to_u64())
+        sc.marked[ri32.to_u64()] = true
+    }
+}
+
+/// The ranges a candidate's regex searches, from `Table.ranges` and `Table.search`.
+pub struct Ranges {
+    pub spans: Vec<Span> = []
+    priv local: Windows = Windows {}
+}
+
+pub fn Ranges.new() -> Ranges { Ranges {} }
+
+/// Where rule `ri`'s regex runs after `collect` (scan/scanner.go:841-851, 1157-1229): into
+/// `out.spans`, merged, clamped and in order. False when the regex does not run: the rule was
+/// not admitted, is path-only, has anchors but no window, or fails its requirements or literal
+/// guard. Path regexes and decoded passes' unchanged windows (`skipUnchanged`) are the
+/// caller's.
+pub fn Table.ranges(t: Table, ri: u64, text: [u8], sc: Scratch, mut out: Ranges) -> bool {
+    out.spans.clear()
+    if !sc.marked[ri] || !t.rules[ri].has_regex {
+        return false
+    }
+    if !t.rules[ri].anchors.is_empty() && sc.windows[ri].spans.is_empty() {
+        return false
+    }
+    t.search(ri, text, sc.windows[ri].spans.view_of(), mut out)
+}
+
+/// The window search of detectFragmentWithRule (scan/scanner.go:1157-1229) for rule `ri`
+/// given its keyword windows; `windows` is empty for the whole fragment, as for component
+/// rules (scan/scanner.go:1539-1543). False when the regex does not run.
+pub fn Table.search(t: Table, ri: u64, text: [u8], windows: [Span], mut out: Ranges) -> bool {
+    out.spans.clear()
+    let r = t.rules[ri]
+    let use_local = false
+    if windows.is_empty() {
+        if !requirements(r, text) {
+            return false
+        }
+        if !r.literal.lit.is_empty() {
+            if r.literal.plan is .Some(plan) {
+                out.local.reset()
+                t.literal_windows(r.literal, text, plan, mut out.local)
+                if out.local.spans.is_empty() {
+                    return false
+                }
+                use_local = true
+            } else if !t.literal_possible(r.literal, text) {
+                return false
+            }
+        }
+        if !use_local {
+            out.spans.push(Span { start: 0, end: text.len() })
+            return true
+        }
+    }
+    if use_local {
+        let local = std.mem.take(mut out.local.spans)
+        keep_satisfied(r, text, local, mut out.spans)
+        out.local.spans = local
+    } else {
+        keep_satisfied(r, text, windows, mut out.spans)
+    }
+    !out.spans.is_empty()
+}
+
+/// The windows whose text meets the rule's requirements (scan/scanner.go:1206-1213).
+priv fn keep_satisfied(r: Rule, text: [u8], windows: [Span], mut out: Vec<Span>) {
+    for s in windows {
+        if requirements(r, text[s.start..s.end]) {
+            out.push(s)
+        }
+    }
+}
+
+/// `hasRequirements` (scan/scanner.go:1158-1173).
+pub fn requirements(r: Rule, text: [u8]) -> bool {
+    let n = text.len()
+    if r.required_byte != 0 && std.bytes.find_byte(text, 0, n, r.required_byte) == n {
+        return false
+    }
+    for lit in r.required_exact {
+        let l: [u8] = lit
+        if l.len() > n || std.bytes.find(text, 0, n, l) == n {
+            return false
+        }
+    }
+    for lit in r.required_folded {
+        if !contains_fold_ascii(text, lit) {
+            return false
+        }
+    }
+    true
+}
+
+/// `contextGuard.possible` (scan/context_guard.go:93-104).
+pub fn Table.context_possible(t: Table, g: ContextGuard, text: [u8], start: u64, end: u64) -> bool {
+    for b in g.branches {
+        if !matches_word(b.words, text, start, end) {
+            continue
+        }
+        if t.backward(b.before, text, start) && t.forward(b.after, text, end) {
+            return true
+        }
+    }
+    false
+}
+
+/// `contextGuard.addWindows` for a bound guard (scan/context_guard.go:109-131): add the
+/// accepting branches' windows, or `fallback`'s when not every branch has a plan.
+pub fn Table.context_add(t: Table, g: ContextGuard, pattern: u32, text: [u8], start: u64, end: u64, mut w: Windows, fallback: Option<Plan>) -> bool {
+    let matched = false
+    for b in g.branches {
+        if !b.patterns.contains(pattern) {
+            continue
+        }
+        if t.backward(b.before, text, start) && t.forward(b.after, text, end) {
+            matched = true
+            if g.has_plans {
+                if b.plan is .Some(plan) {
+                    w.add(text, start, end, plan)
+                }
+            }
+        }
+    }
+    if !g.has_plans {
+        if fallback is .Some(plan) {
+            w.add(text, start, end, plan)
+        }
+    }
+    matched
+}
+
+/// `contextBranch.matchesWord` (scan/context_guard.go:49-70): the hit's text, folded, is one
+/// of `words`. Text that does not fold to at most 64 ASCII bytes is accepted.
+pub fn matches_word(words: [str], text: [u8], start: u64, end: u64) -> bool {
+    if words.is_empty() {
+        return true
+    }
+    let buf = [0u8; 64]
+    let n: u64 = 0
+    let i = start
+    while i < end {
+        let c = text[i]
+        let folded: u8 = 0
+        if c < 128 {
+            folded = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            i += 1
+        } else if c == 0xc5 && i + 1 < end && text[i + 1] == 0xbf {
+            folded = 's'
+            i += 2
+        } else if c == 0xe2 && i + 2 < end && text[i + 1] == 0x84 && text[i + 2] == 0xaa {
+            folded = 'k'
+            i += 3
+        } else {
+            return true
+        }
+        if n >= 64 {
+            return true
+        }
+        buf[n] = folded
+        n += 1
+    }
+    for w in words {
+        let wb: [u8] = w
+        if wb.len() == n && std.bytes.eq(wb, buf[0..n]) {
+            return true
+        }
+    }
+    false
+}
+
+/// `literalGuard.possible` (scan/context_guard.go:458-472).
+pub fn Table.literal_possible(t: Table, g: LiteralGuard, text: [u8]) -> bool {
+    let lit: [u8] = g.lit
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let start = if lit.len() > n - pos { n } else { std.bytes.find(text, pos, n, lit) }
+        if start == n {
+            return false
+        }
+        if t.backward(g.before, text, start) && t.forward(g.after, text, start + lit.len()) {
+            return true
+        }
+        pos = start + 1
+    }
+    false
+}
+
+/// `literalGuard.collectWindows` (scan/context_guard.go:474-487).
+pub fn Table.literal_windows(t: Table, g: LiteralGuard, text: [u8], plan: Plan, mut w: Windows) {
+    let lit: [u8] = g.lit
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let start = if lit.len() > n - pos { n } else { std.bytes.find(text, pos, n, lit) }
+        if start == n {
+            return
+        }
+        if t.backward(g.before, text, start) && t.forward(g.after, text, start + lit.len()) {
+            w.add(text, start, start + lit.len(), plan)
+        }
+        pos = start + 1
+    }
+}
+
+/// `regexspan.ContainsFoldASCII` (internal/regexspan/plan.go:789-858): `text` contains `lower`
+/// ignoring ASCII case. True as well when a non-ASCII byte near a candidate could be the
+/// Unicode fold of an `s` or `k` (U+017F, U+212A).
+pub fn contains_fold_ascii(text: [u8], lower: str) -> bool {
+    let lit: [u8] = lower
+    let m = lit.len()
+    let n = text.len()
+    if m == 0 {
+        return true
+    }
+    if n < m {
+        return false
+    }
+    let has_sk = false
+    let anchor: u64 = m
+    for i in 0..m {
+        let b = lit[i]
+        if b == 's' || b == 'k' {
+            has_sk = true
+        }
+        if anchor == m && !(b >= 'a' && b <= 'z') {
+            anchor = i
+        }
+    }
+    if anchor < m {
+        let a = lit[anchor]
+        let tail = m - 1 - anchor
+        let i: u64 = 0
+        while i < n {
+            let pos = std.bytes.find_byte(text, i, n, a)
+            if pos == n {
+                return false
+            }
+            if pos >= anchor && pos + tail < n
+                && equal_fold(text[pos - anchor..pos], lit[0..anchor])
+                && equal_fold(text[pos + 1..pos + 1 + tail], lit[anchor + 1..m]) {
+                return true
+            }
+            if has_sk {
+                let lo = if pos > 3 * anchor { pos - 3 * anchor } else { 0 }
+                let hi = std.num.min(n, pos + 1 + 3 * tail)
+                for k in lo..hi {
+                    if text[k] >= 128 {
+                        return true
+                    }
+                }
+            }
+            i = pos + 1
+        }
+        return false
+    }
+    let c0 = lit[0]
+    let limit = n - m
+    for i in 0..=limit {
+        let b = text[i]
+        if (b | 0x20) == c0 {
+            if equal_fold(text[i + 1..i + m], lit[1..m]) {
+                return true
+            }
+        } else if has_sk && b >= 128 {
+            return true
+        }
+    }
+    if has_sk {
+        for i in limit + 1..n {
+            if text[i] >= 128 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `equalFoldASCII`: `s` folded to ASCII lowercase equals `lower`.
+priv fn equal_fold(s: [u8], lower: [u8]) -> bool {
+    for i in 0..lower.len() {
+        let b = s[i]
+        if b >= 'A' && b <= 'Z' {
+            b += 32
+        }
+        if b != lower[i] {
+            return false
+        }
+    }
+    true
+}

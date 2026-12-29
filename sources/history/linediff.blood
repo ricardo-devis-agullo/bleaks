@@ -1,0 +1,403 @@
+namespace bleaks.sources.history
+
+// Added-line extraction, a port of betterleaks' sources/gogit/content.go
+// (`lineDiffer.additions`, `commonLinePrefix`, `commonLineSuffix`, `classifyLines`,
+// `searchable`). SPEC §2.6.4.
+
+/// betterleaks scans changes with more lines than this whole (`limits.go:22`).
+pub const MAX_DIFF_LINES: u64 = 1_000_000
+
+/// One added block: `dst[start..end]`, starting on destination line `line` (1-based).
+@derive(Copy, std.Eq, std.Show)
+pub struct Addition {
+    pub start: u64
+    pub end: u64
+    pub line: u64
+}
+
+priv const LINE_ABSENT: u8 = 0
+priv const LINE_MATCHED: u8 = 1
+priv const LINE_COMMON: u8 = 2
+
+/// Per-worker scratch space for line diffs.
+pub struct LineDiffer {
+    priv slots: Vec<u64> = []
+    /// Parent line spans by ID (index 0 is the sentinel).
+    priv line_start: Vec<u64> = []
+    priv line_end: Vec<u64> = []
+    priv blank: Vec<u8> = []
+    priv used: Vec<u64> = []
+    priv mask: u64 = 0
+    priv old: Vec<u32> = []
+    priv current: Vec<u32> = []
+    priv starts: Vec<u64> = []
+    priv positions: Vec<u64> = []
+    priv in_old: Vec<u32> = []
+    priv in_new: Vec<u32> = []
+    priv old_classes: Vec<u8> = []
+    priv new_classes: Vec<u8> = []
+    priv search: EditSearch = EditSearch {}
+    pub timeout_ns: u64 = DIFF_TIMEOUT_NS
+}
+
+pub fn LineDiffer.new() -> LineDiffer { LineDiffer {} }
+
+/// The length of the longest common prefix of `a` and `b` that ends at a line boundary.
+pub fn common_line_prefix(a: [u8], b: [u8]) -> u64 {
+    let i = std.bytes.common_prefix_len(a, b)
+    match std.bytes.rfind_byte(a[..i], '\n') {
+        .Some(p) => p + 1,
+        .None => 0,
+    }
+}
+
+/// The length of the longest common suffix of `a` and `b` that starts a line in both.
+pub fn common_line_suffix(a: [u8], b: [u8]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i + 8 <= n && std.bytes.eq(a[a.len() - i - 8..a.len() - i], b[b.len() - i - 8..b.len() - i]) {
+        i += 8
+    }
+    while i < n && a[a.len() - 1 - i] == b[b.len() - 1 - i] {
+        i += 1
+    }
+    if (i == a.len() || a[a.len() - 1 - i] == '\n') && (i == b.len() || b[b.len() - 1 - i] == '\n') {
+        return i
+    }
+    // Otherwise start after the first newline the suffix shares.
+    let tail = a[a.len() - i..]
+    let k = std.bytes.find_byte(tail, 0, tail.len(), '\n')
+    if k < tail.len() {
+        return i - k - 1
+    }
+    0
+}
+
+/// Whitespace-only lines, Go's `strings.TrimSpace(line) == ""`.
+pub fn blank_flag(line: [u8]) -> u8 {
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == 0x0B || c == 0x0C || c == '\r' {
+            i += 1
+            continue
+        }
+        if c < 0x80 {
+            return 0
+        }
+        // U+0085 and U+00A0 (C2 85, C2 A0); U+1680 (E1 9A 80); U+2000..U+200A, U+2028,
+        // U+2029, U+202F, U+205F (E2 80/81 ..); U+3000 (E3 80 80).
+        if c == 0xC2 && i + 1 < line.len() && (line[i + 1] == 0x85 || line[i + 1] == 0xA0) {
+            i += 2
+            continue
+        }
+        if i + 2 < line.len() {
+            let c1 = line[i + 1]
+            let c2 = line[i + 2]
+            let space3 = (c == 0xE1 && c1 == 0x9A && c2 == 0x80) ||
+                (c == 0xE2 && c1 == 0x80 && ((c2 >= 0x80 && c2 <= 0x8A) || c2 == 0xA8 || c2 == 0xA9 || c2 == 0xAF)) ||
+                (c == 0xE2 && c1 == 0x81 && c2 == 0x9F) ||
+                (c == 0xE3 && c1 == 0x80 && c2 == 0x80)
+            if space3 {
+                i += 3
+                continue
+            }
+        }
+        return 0
+    }
+    1
+}
+
+@overflow(wrap)
+priv fn line_hash(line: [u8]) -> u64 {
+    let h: u64 = 0x9E3779B97F4A7C15 ^ line.len()
+    let i: u64 = 0
+    while i + 8 <= line.len() {
+        let w = std.bytes.load_u64_le(line, i)
+        h = (h ^ w) * 0x100000001B3
+        h = h ^ (h >> 29)
+        i += 8
+    }
+    while i < line.len() {
+        h = (h ^ line[i].to_u64()) * 0x100000001B3
+        i += 1
+    }
+    h = h ^ (h >> 32)
+    h = h * 0xD6E8FEB86659FD93
+    h ^ (h >> 32)
+}
+
+priv const TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000
+
+/// Prepare the table for at most `n` distinct parent lines at a load factor of one half.
+priv fn LineDiffer.reset_table(mut d: LineDiffer, n: u64) {
+    let size: u64 = 16
+    while size < 2 * n {
+        size = size << 1
+    }
+    if d.slots.len() < size {
+        d.slots = Vec.filled(size, 0)
+    }
+    d.mask = d.slots.len() - 1
+    d.line_start.clear()
+    d.line_end.clear()
+    d.blank.clear()
+    d.used.clear()
+    d.line_start.push(0)
+    d.line_end.push(0)
+    d.blank.push(0)
+    d.used.push(0)
+}
+
+priv fn LineDiffer.release_table(mut d: LineDiffer) {
+    if d.slots.len() > (1 << 18) {
+        d.slots = []
+        d.used.clear()
+        return
+    }
+    for i in 1..d.used.len() {
+        d.slots[d.used[i]] = 0
+    }
+    d.used.clear()
+}
+
+/// The ID of the parent line `src[start..end]`, assigning the next one to a new line.
+priv fn LineDiffer.insert(mut d: LineDiffer, src: [u8], start: u64, end: u64) -> u32 {
+    let line = src[start..end]
+    let h = line_hash(line)
+    let tag = h & TAG_MASK
+    let i = h & d.mask
+    loop {
+        let s = d.slots[i]
+        if s == 0 {
+            let id = d.line_start.len()
+            d.slots[i] = tag | id
+            d.line_start.push(start)
+            d.line_end.push(end)
+            d.blank.push(blank_flag(line))
+            d.used.push(i)
+            return id.to_u32()
+        }
+        if (s & TAG_MASK) == tag {
+            let id = s & 0xFFFF_FFFF
+            if std.bytes.eq(src[d.line_start[id]..d.line_end[id]], line) {
+                return id.to_u32()
+            }
+        }
+        i = (i + 1) & d.mask
+    }
+}
+
+/// The ID of `line`, or zero for a line the parent does not contain.
+priv fn LineDiffer.find(d: LineDiffer, src: [u8], line: [u8]) -> u32 {
+    let h = line_hash(line)
+    let tag = h & TAG_MASK
+    let i = h & d.mask
+    loop {
+        let s = d.slots[i]
+        if s == 0 {
+            return 0
+        }
+        if (s & TAG_MASK) == tag {
+            let id = s & 0xFFFF_FFFF
+            if std.bytes.eq(src[d.line_start[id]..d.line_end[id]], line) {
+                return id.to_u32()
+            }
+        }
+        i = (i + 1) & d.mask
+    }
+}
+
+/// Replace each line's blank flag with its class, from its count in the other version and
+/// Git's threshold of about the square root of the line count.
+priv fn classify_lines(mut classes: Vec<u8>, lines: [u32], other: [u32]) {
+    let limit: u64 = 1
+    let n = lines.len()
+    while n > 0 {
+        limit = limit << 1
+        n = n >> 2
+    }
+    limit = std.num.min(limit, 1024)
+    for i in 0..lines.len() {
+        let count = other[lines[i].to_u64()].to_u64()
+        if count == 0 {
+            classes[i] = LINE_ABSENT
+        } else if count >= limit || classes[i] == 1 {
+            classes[i] = LINE_COMMON
+        } else {
+            classes[i] = LINE_MATCHED
+        }
+    }
+}
+
+/// Whether line `i` takes part in the edit search (Git's xdl_clean_mmatch).
+priv fn searchable(classes: [u8], i: u64) -> bool {
+    if classes[i] != LINE_COMMON {
+        return classes[i] == LINE_MATCHED
+    }
+    let before: u64 = 0
+    let common_before: u64 = 1
+    let lo = if i >= 100 { i - 100 } else { 0 }
+    let j = i
+    while j > lo && classes[j - 1] != LINE_MATCHED {
+        if classes[j - 1] == LINE_ABSENT {
+            before += 1
+        } else {
+            common_before += 1
+        }
+        j -= 1
+    }
+    if before == 0 {
+        return true
+    }
+    let after: u64 = 0
+    let common_after: u64 = 1
+    let hi = std.num.min(i + 100, classes.len() - 1)
+    let k = i + 1
+    while k <= hi && classes[k] != LINE_MATCHED {
+        if classes[k] == LINE_ABSENT {
+            after += 1
+        } else {
+            common_after += 1
+        }
+        k += 1
+    }
+    if after == 0 {
+        return true
+    }
+    let common = common_before + common_after
+    common * 4 >= common + before + after
+}
+
+/// The blocks of `dst` that `src` does not contain, with their destination line numbers,
+/// exactly as betterleaks' `lineDiffer.additions` emits them.
+pub fn LineDiffer.additions(mut d: LineDiffer, whole_src: [u8], whole_dst: [u8]) -> Vec<Addition> {
+    let out: Vec<Addition> = []
+    // Each end must stop at a line boundary.
+    let prefix = common_line_prefix(whole_src, whole_dst)
+    let base = std.bytes.count_byte(whole_dst[..prefix], '\n')
+    let src0 = whole_src[prefix..]
+    let dst0 = whole_dst[prefix..]
+    let suffix = common_line_suffix(src0, dst0)
+    let src = src0[..src0.len() - suffix]
+    let dst = dst0[..dst0.len() - suffix]
+    if dst.len() == 0 {
+        return out
+    }
+    if src.len() == 0 {
+        out.push(Addition { start: prefix, end: prefix + dst.len(), line: base + 1 })
+        return out
+    }
+    let old_breaks = std.bytes.count_byte(src, '\n')
+    let new_breaks = std.bytes.count_byte(dst, '\n')
+    if old_breaks + new_breaks + 2 > MAX_DIFF_LINES {
+        out.push(Addition { start: prefix, end: prefix + dst.len(), line: base + 1 })
+        return out
+    }
+    let old_count = if src[src.len() - 1] != '\n' { old_breaks + 1 } else { old_breaks }
+    let new_count = if dst[dst.len() - 1] != '\n' { new_breaks + 1 } else { new_breaks }
+    if old_count == 1 && new_count == 1 {
+        out.push(Addition { start: prefix, end: prefix + dst.len(), line: base + 1 })
+        return out
+    }
+    d.reset_table(old_count)
+    d.old.clear()
+    d.old_classes.clear()
+    let offset: u64 = 0
+    while offset < src.len() {
+        let nl = std.bytes.find_byte(src, offset, src.len(), '\n')
+        let end = if nl < src.len() { nl + 1 } else { src.len() }
+        let id = d.insert(src, offset, end)
+        d.old_classes.push(d.blank[id.to_u64()])
+        d.old.push(id)
+        offset = end
+    }
+    let ids = d.line_start.len()
+    d.in_old.clear()
+    d.in_new.clear()
+    for _ in 0..ids {
+        d.in_old.push(0)
+        d.in_new.push(0)
+    }
+    for id in d.old {
+        d.in_old[id.to_u64()] += 1
+    }
+    d.current.clear()
+    d.starts.clear()
+    d.new_classes.clear()
+    offset = 0
+    while offset < dst.len() {
+        let nl = std.bytes.find_byte(dst, offset, dst.len(), '\n')
+        let end = if nl < dst.len() { nl + 1 } else { dst.len() }
+        d.starts.push(offset)
+        let id = d.find(src, dst[offset..end])
+        d.current.push(id)
+        d.in_new[id.to_u64()] += 1
+        d.new_classes.push(d.blank[id.to_u64()])
+        offset = end
+    }
+    classify_lines(mut d.old_classes, d.old, d.in_new)
+    classify_lines(mut d.new_classes, d.current, d.in_old)
+    let old: Vec<u32> = Vec.with_capacity(old_count)
+    for i in 0..d.old.len() {
+        if searchable(d.old_classes, i) {
+            old.push(d.old[i])
+        }
+    }
+    let current: Vec<u32> = Vec.with_capacity(new_count)
+    d.positions.clear()
+    for pos in 0..d.current.len() {
+        if searchable(d.new_classes, pos) {
+            current.push(d.current[pos])
+            d.positions.push(pos)
+        }
+    }
+    d.release_table()
+    if current.len() == 0 {
+        out.push(Addition { start: prefix, end: prefix + dst.len(), line: base + 1 })
+        return out
+    }
+    let script = d.search.diff(old, current, d.timeout_ns)
+    let .Some(edits) = script else {
+        out.push(Addition { start: prefix, end: prefix + dst.len(), line: base + 1 })
+        return out
+    }
+    // Emit gaps between matched destination lines directly. Pruned lines in those gaps
+    // belong to the same addition as explicit insertions.
+    let at: u64 = 0
+    let next: u64 = 0
+    for e in edits {
+        match e.op {
+            .Equal => {
+                for idx in at..at + e.n {
+                    let pos = d.positions[idx]
+                    if next < pos {
+                        out.push(Addition { start: prefix + d.starts[next], end: prefix + d.starts[pos], line: base + next + 1 })
+                    }
+                    next = pos + 1
+                }
+                at += e.n
+            }
+            .Insert => at += e.n,
+            .Delete => {}
+        }
+    }
+    if next < new_count {
+        out.push(Addition { start: prefix + d.starts[next], end: prefix + dst.len(), line: base + next + 1 })
+    }
+    if old_count > 65536 || new_count > 65536 {
+        d.old = []
+        d.current = []
+        d.starts = []
+        d.positions = []
+        d.in_old = []
+        d.in_new = []
+        d.old_classes = []
+        d.new_classes = []
+        d.line_start = []
+        d.line_end = []
+        d.blank = []
+        d.search = EditSearch {}
+    }
+    out
+}

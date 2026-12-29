@@ -1,0 +1,400 @@
+namespace bleaks.sources.history
+
+// Commit, tag and tree decoding, ports of betterleaks' internal/gitobj/object.go and
+// go-git v5's `Signature.Decode`.
+// The go-git part is Copyright 2018 Sourced Technologies, S.L., Apache License 2.0, translated
+// to Blood and modified for bleaks; see THIRD-PARTY-NOTICES.md.
+
+/// File modes after betterleaks' canonicalization (`object.go:288-302`).
+pub const MODE_DIR: u32 = 0o40000
+pub const MODE_REGULAR: u32 = 0o100644
+pub const MODE_EXECUTABLE: u32 = 0o100755
+pub const MODE_SYMLINK: u32 = 0o120000
+pub const MODE_SUBMODULE: u32 = 0o160000
+
+/// Go's zero `time.Time` as Unix seconds: what a missing or malformed signature time reads as.
+pub const ZERO_TIME: i64 = -62135596800
+
+/// A commit's author or committer.
+pub struct Signature {
+    pub name: str = ""
+    pub email: str = ""
+    /// Unix seconds; `ZERO_TIME` when absent.
+    pub when: i64 = ZERO_TIME
+}
+
+/// A decoded commit.
+pub struct Commit {
+    pub id: Oid
+    pub tree: Oid
+    pub parents: Vec<Oid> = []
+    pub author: Signature = Signature {}
+    pub committer: Signature = Signature {}
+    /// Everything after the header's blank line, raw.
+    pub message: Vec<u8> = []
+}
+
+/// go-git `Signature.Decode`.
+pub fn decode_signature(b: [u8]) -> Signature {
+    let sig = Signature {}
+    let .Some(open) = std.bytes.rfind_byte(b, '<') else { return sig }
+    let .Some(close) = std.bytes.rfind_byte(b, '>') else { return sig }
+    if close < open {
+        return sig
+    }
+    // bytes.Trim(b[:open], " ")
+    let s: u64 = 0
+    let e = open
+    while s < e && b[s] == ' ' {
+        s += 1
+    }
+    while e > s && b[e - 1] == ' ' {
+        e -= 1
+    }
+    sig.name = go_text(b[s..e])
+    sig.email = go_text(b[open + 1..close])
+    if close + 2 < b.len() {
+        let t = b[close + 2..]
+        let sp = std.bytes.find_byte(t, 0, t.len(), ' ')
+        if parse_go_int(t[..sp]) is .Some(ts) {
+            sig.when = ts
+        }
+    }
+    sig
+}
+
+/// Go's `strconv.ParseInt(s, 10, 64)`.
+priv fn parse_go_int(s: [u8]) -> Option<i64> {
+    if s.len() == 0 {
+        return .None
+    }
+    let neg = s[0] == '-'
+    let start: u64 = if s[0] == '-' || s[0] == '+' { 1 } else { 0 }
+    if start == s.len() {
+        return .None
+    }
+    let v: u64 = 0
+    for i in start..s.len() {
+        let c = s[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if v > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        v = v * 10 + d
+    }
+    if neg {
+        if v > (1 << 63) {
+            return .None
+        }
+        if v == (1 << 63) {
+            return .Some(std.i64.MIN)
+        }
+        return .Some(0 - v.to_i64())
+    }
+    if v > std.i64.MAX.to_u64() {
+        return .None
+    }
+    .Some(v.to_i64())
+}
+
+/// Text for attributes: Go strings hold raw bytes and `encoding/json` writes each ill-formed
+/// byte as U+FFFD, so replace them one by one here.
+pub fn go_text(b: [u8]) -> str {
+    if std.bytes.is_valid_utf8(b) {
+        return std.text.from_utf8_slice(b) ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    let i: u64 = 0
+    while i < b.len() {
+        let w = utf8_seq_len(b, i)
+        if w == 0 {
+            out.push_str("\u{FFFD}")
+            i += 1
+        } else {
+            out.push_bytes(b[i..i + w])
+            i += w
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Fragment text: every ill-formed byte becomes one 0x1A byte, so offsets do not move
+/// (`bleaks.sanitize_utf8`).
+pub fn fragment_text(b: [u8]) -> str {
+    if std.bytes.is_valid_utf8(b) {
+        return std.text.from_utf8_slice(b) ?? ""
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let w = utf8_seq_len(b, i)
+        if w == 0 {
+            out.push_byte(0x1A)
+            i += 1
+        } else {
+            out.push_bytes(b[i..i + w])
+            i += w
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The length of the well-formed UTF-8 sequence at `b[i]`, or zero.
+pub fn utf8_seq_len(b: [u8], i: u64) -> u64 {
+    let c0 = b[i]
+    if c0 < 0x80 {
+        return 1
+    }
+    let w: u64 = if c0 >= 0xC2 && c0 <= 0xDF { 2 } else if c0 >= 0xE0 && c0 <= 0xEF { 3 } else if c0 >= 0xF0 && c0 <= 0xF4 { 4 } else { 0 }
+    if w == 0 || i + w > b.len() {
+        return 0
+    }
+    let c1 = b[i + 1]
+    if c1 < 0x80 || c1 > 0xBF {
+        return 0
+    }
+    if (c0 == 0xE0 && c1 < 0xA0) || (c0 == 0xED && c1 > 0x9F) || (c0 == 0xF0 && c1 < 0x90) || (c0 == 0xF4 && c1 > 0x8F) {
+        return 0
+    }
+    for j in 2..w {
+        let c = b[i + j]
+        if c < 0x80 || c > 0xBF {
+            return 0
+        }
+    }
+    w
+}
+
+/// Parse a header ID of exactly `width` bytes in hex.
+priv fn parse_id(v: [u8], width: u64) -> Oid fails { HistoryError } {
+    if !is_hex(v, width * 2) {
+        fail HistoryError.Corrupt { msg: "malformed Git object ID" }
+    }
+    Oid.parse_hex(v) ?? Oid.zero()
+}
+
+/// Split `raw` at its first "\n\n": (header, message).
+priv fn split_header(raw: [u8]) -> (u64, u64) {
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        if raw[i] == '\n' && raw[i + 1] == '\n' {
+            return (i, i + 2)
+        }
+        i += 1
+    }
+    (raw.len(), raw.len())
+}
+
+/// betterleaks' `DecodeCommit`.
+pub fn decode_commit(id: Oid, raw: [u8], width: u64) -> Commit fails { HistoryError } {
+    let (header_end, message_start) = split_header(raw)
+    let c = Commit { id, tree: Oid.zero(), message: raw[message_start..].to_vec() }
+    let header = raw[..header_end]
+    let state: u64 = 0
+    let at: u64 = 0
+    loop {
+        let nl = std.bytes.find_byte(header, at, header.len(), '\n')
+        let line = header[at..nl]
+        let sp = std.bytes.find_byte(line, 0, line.len(), ' ')
+        let key = line[..sp]
+        let value = if sp < line.len() { line[sp + 1..] } else { line[line.len()..] }
+        if state == 0 {
+            if !std.bytes.eq(key, "tree") {
+                fail HistoryError.Corrupt { msg: "malformed Git commit: tree header must be first" }
+            }
+            c.tree = parse_id(value, width)?
+            state = 1
+        } else {
+            let handled = false
+            if state == 1 {
+                if std.bytes.eq(key, "parent") {
+                    c.parents.push(parse_id(value, width)?)
+                    handled = true
+                } else {
+                    state = 2
+                }
+            }
+            if !handled && state == 2 {
+                state = 3
+                if std.bytes.eq(key, "author") {
+                    c.author = decode_signature(value)
+                    handled = true
+                }
+            }
+            if !handled && state == 3 {
+                state = 4
+                if std.bytes.eq(key, "committer") {
+                    c.committer = decode_signature(value)
+                }
+            }
+        }
+        if nl >= header.len() {
+            break
+        }
+        at = nl + 1
+    }
+    c
+}
+
+/// A decoded annotated tag's target.
+@derive(Copy)
+pub struct Tag {
+    pub target: Oid
+}
+
+/// betterleaks' `DecodeTag`, as far as peeling needs it.
+pub fn decode_tag(raw: [u8], width: u64) -> Tag fails { HistoryError } {
+    let (header_end, _) = split_header(raw)
+    let header = raw[..header_end]
+    let state: u64 = 0
+    let target = Oid.zero()
+    let at: u64 = 0
+    loop {
+        let nl = std.bytes.find_byte(header, at, header.len(), '\n')
+        let line = header[at..nl]
+        let sp = std.bytes.find_byte(line, 0, line.len(), ' ')
+        let key = line[..sp]
+        let value = if sp < line.len() { line[sp + 1..] } else { line[line.len()..] }
+        if state == 0 {
+            if !std.bytes.eq(key, "object") {
+                fail HistoryError.Corrupt { msg: "malformed Git tag: object header must be first" }
+            }
+            target = parse_id(value, width)?
+        } else if state == 1 {
+            if !std.bytes.eq(key, "type") || ObjectKind.from_name(value).is_none() {
+                fail HistoryError.Corrupt { msg: "malformed Git tag: type header must follow object" }
+            }
+        } else if state == 2 {
+            if !std.bytes.eq(key, "tag") {
+                fail HistoryError.Corrupt { msg: "malformed Git tag: tag header must follow type" }
+            }
+        }
+        state += 1
+        if nl >= header.len() {
+            break
+        }
+        at = nl + 1
+    }
+    if state < 3 {
+        fail HistoryError.Corrupt { msg: "malformed Git tag: missing header" }
+    }
+    Tag { target }
+}
+
+/// One tree entry; `name` is `tree[name_start..name_end]`.
+@derive(Copy)
+pub struct TreeEntry {
+    pub mode: u32
+    pub name_start: u64
+    pub name_end: u64
+    pub id: Oid
+}
+
+/// Git canonicalizes historical mode bits when interpreting a tree.
+pub fn canonical_mode(mode: u32) -> u32 {
+    let t = mode & 0o170000
+    if t == 0o040000 {
+        MODE_DIR
+    } else if t == 0o100000 {
+        if (mode & 0o111) != 0 { MODE_EXECUTABLE } else { MODE_REGULAR }
+    } else if t == 0o120000 {
+        MODE_SYMLINK
+    } else {
+        MODE_SUBMODULE
+    }
+}
+
+/// Parse the tree entry at `raw[at..]`, returning it and the offset after it
+/// (betterleaks' `Tree.ParseEntry`).
+pub fn parse_tree_entry(raw: [u8], at: u64, width: u64) -> (TreeEntry, u64) fails { HistoryError } {
+    let rest = raw[at..]
+    let mode: u32 = 0
+    let p: u64 = 0
+    if std.bytes.starts_with(rest, "100644 ") {
+        mode = MODE_REGULAR
+        p = 7
+    } else if std.bytes.starts_with(rest, "40000 ") {
+        mode = MODE_DIR
+        p = 6
+    } else if std.bytes.starts_with(rest, "100755 ") {
+        mode = MODE_EXECUTABLE
+        p = 7
+    } else {
+        let sp = std.bytes.find_byte(rest, 0, rest.len(), ' ')
+        if sp >= rest.len() || sp == 0 {
+            fail HistoryError.Corrupt { msg: "malformed Git tree mode" }
+        }
+        let v: u64 = 0
+        for i in 0..sp {
+            let c = rest[i]
+            if c < '0' || c > '7' || v > 0x1FFF_FFFF {
+                fail HistoryError.Corrupt { msg: "malformed Git tree mode" }
+            }
+            v = v * 8 + (c - '0').to_u64()
+        }
+        if v > 0xFFFF_FFFF {
+            fail HistoryError.Corrupt { msg: "malformed Git tree mode" }
+        }
+        mode = canonical_mode(v.to_u32())
+        p = sp + 1
+    }
+    let nul = std.bytes.find_byte(rest, p, rest.len(), 0)
+    if nul >= rest.len() || nul == p || rest.len() - nul - 1 < width {
+        fail HistoryError.Corrupt { msg: "malformed Git tree entry" }
+    }
+    let id = Oid.from_raw(rest, nul + 1, width)
+    (TreeEntry { mode, name_start: at + p, name_end: at + nul, id }, at + nul + 1 + width)
+}
+
+/// Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+priv fn civil_from_days(z0: i64) -> (i64, i64, i64) {
+    let z = z0 + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+priv fn push_padded(mut out: str, v: i64, width: u64) {
+    let s = "$v"
+    let i = s.len()
+    while i < width {
+        out.push("0")
+        i += 1
+    }
+    out.push(s)
+}
+
+/// Go's `t.UTC().Format(time.RFC3339)` for Unix seconds.
+pub fn rfc3339_utc(secs: i64) -> str {
+    let days = if secs >= 0 { secs / 86400 } else { 0 - ((0 - secs + 86399) / 86400) }
+    let rem = secs - days * 86400
+    let (y, m, d) = civil_from_days(days)
+    let out = ""
+    if y < 0 {
+        out.push("-")
+        push_padded(mut out, 0 - y, 4)
+    } else {
+        push_padded(mut out, y, 4)
+    }
+    out.push("-")
+    push_padded(mut out, m, 2)
+    out.push("-")
+    push_padded(mut out, d, 2)
+    out.push("T")
+    push_padded(mut out, rem / 3600, 2)
+    out.push(":")
+    push_padded(mut out, (rem % 3600) / 60, 2)
+    out.push(":")
+    push_padded(mut out, rem % 60, 2)
+    out.push("Z")
+    out
+}

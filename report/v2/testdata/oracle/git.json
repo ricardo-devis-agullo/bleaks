@@ -1,0 +1,118 @@
+{
+ "schema_version": "1",
+ "findings": [
+ {
+  "rule_id": "plain",
+  "rule_hash": "53518d98768a24c32a902fc9f058d74bbf6e617a939cff64236d2b21e994a756",
+  "description": "",
+  "confidence": "",
+  "match": {
+   "full": "plain_GITGITGITG",
+   "value": "plain_GITGITGITG",
+   "entropy": 2.91,
+   "fingerprint": "2d007ecb31e033538306febdcd0c08044db7a4ceba8a8fbe783234df0793c5e0"
+  },
+  "attributes": {
+   "git.author_email": "ann\u0026dev@example.com",
+   "git.author_name": "Ann Dev",
+   "git.blob_sha": "6e7e1004947ace9429ff394cd4581a289c5a5b95",
+   "git.committer_date": "2024-01-02T02:04:05Z",
+   "git.committer_email": "ann\u0026dev@example.com",
+   "git.committer_name": "Ann Dev",
+   "git.date": "2024-01-02T02:04:05Z",
+   "git.message": "first line \u003csubject\u003e...",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/example/repo",
+   "git.sha": "e9a161f22653bec588fa475dbf4729cd39d283b7",
+   "resource": "git.patch_content",
+   "url": "https://github.com/example/repo/blob/e9a161f22653bec588fa475dbf4729cd39d283b7/g.txt#L1"
+  },
+  "location": {
+   "path": "g.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 1,
+   "end_column": 16
+  }
+ },
+ {
+  "rule_id": "tok",
+  "rule_hash": "048a8b6257d402d9f893087447a04f39859ac28f1006da091864aaa2d5d8dd6e",
+  "description": "Token \u003cwith\u003e \u0026 \"quotes\"",
+  "confidence": "high",
+  "match": {
+   "full": "SECRET=gitsecret",
+   "value": "gitsecret",
+   "entropy": 2.73,
+   "fingerprint": "d9b63a98e0ff9be06f8ef8dfb2b2e1245e80c248845bea9057ae5352153458b1",
+   "captures": {
+    "val": "gitsecret"
+   }
+  },
+  "attributes": {
+   "git.author_email": "ann\u0026dev@example.com",
+   "git.author_name": "Ann Dev",
+   "git.blob_sha": "afdcf908a348f9c41808120e6e052374f9c1aeee",
+   "git.committer_date": "2024-02-02T03:04:05Z",
+   "git.committer_email": "ann\u0026dev@example.com",
+   "git.committer_name": "Ann Dev",
+   "git.date": "2024-02-02T03:04:05Z",
+   "git.message": "single",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/example/repo",
+   "git.sha": "a608fe93a539e49bdf30c2f8a6ed3353fab0cb09",
+   "resource": "git.patch_content",
+   "url": "https://github.com/example/repo/blob/a608fe93a539e49bdf30c2f8a6ed3353fab0cb09/g.txt#L2"
+  },
+  "location": {
+   "path": "g.txt",
+   "start_line": 2,
+   "end_line": 2,
+   "start_column": 1,
+   "end_column": 16
+  },
+  "tags": [
+   "alpha",
+   "b\u003c\u003e\u0026"
+  ]
+ }
+]
+,
+ "scan": {
+  "state": "complete",
+  "source": {
+   "type": "git",
+   "targets": [
+    "repo"
+   ]
+  },
+  "started": "2026-12-29T10:00:55.343099Z",
+  "finished": "2026-12-29T10:00:55.346889Z",
+  "betterleaks_version": "2.0.3",
+  "config_hash": "735386971ec8a14874ced81a03ad992075f7d2ea57bb1930eaa4471e20d2772b",
+  "bytes_scanned": 34,
+  "num_findings": 2,
+  "confidence_counts": {
+   "high": 1,
+   "medium": 0,
+   "low": 0,
+   "none": 1,
+   "other": 0
+  },
+  "severity_counts": {
+   "high": 0,
+   "medium": 0,
+   "unknown": 0,
+   "none": 2
+  },
+  "status_counts": {
+   "valid": 0,
+   "invalid": 0,
+   "revoked": 0,
+   "needs_validation": 0,
+   "unknown": 0,
+   "error": 0,
+   "none": 2
+  }
+ }
+}

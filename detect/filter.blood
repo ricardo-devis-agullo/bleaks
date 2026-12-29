@@ -1,0 +1,140 @@
+namespace bleaks.detect
+
+// The filter interface (SPEC §3.6.8, §8): compile a filter or prefilter once, evaluate it per
+// finding or per source attribute set. The scanner only sees `Filter`, `FilterInput`, `Verdict`
+// and `FilterScratch`; the Expr interpreter (package `expr`) and the cl100k token helpers
+// (package `tok`) stay behind them.
+
+/// A filter or prefilter that does not compile (`compiling rule <id> filter: ...`).
+@derive(std.Eq, std.Show)
+pub struct FilterError {
+    pub msg: str
+}
+
+/// A compiled filter (`attributes` + `finding`) or prefilter (`attributes` only).
+pub struct Filter {
+    pub source: str
+    priv program: expr.Program
+}
+
+/// The result of one evaluation.
+@derive(std.Eq, std.Show)
+pub enum Verdict {
+    /// The program returned `false`: keep the finding (or scan the source).
+    Keep
+    /// The program returned `true`: discard the finding (or skip the source).
+    Drop
+    /// The program failed at run time; betterleaks logs a warning and keeps the finding.
+    Failed { msg: str }
+}
+
+/// The `finding` map of a filter (§8.3).
+pub struct FilterInput {
+    pub secret: str = ""
+    pub full: str = ""
+    pub line: str = ""
+    pub rule_id: str = ""
+    pub description: str = ""
+    pub confidence: str = ""
+    pub context: str = ""
+    /// Named captures; `captures_present` false means `nil` (no named groups matched).
+    pub captures: Map<str, str> = Map.new()
+    pub captures_present: bool = false
+    /// `strconv.FormatFloat(shannonEntropy(secret), 'g', -1, 64)`.
+    pub entropy: str = "0"
+    pub match_start: i64 = 0
+    pub match_end: i64 = 0
+    pub match_line_start: i64 = 0
+    pub match_line_end: i64 = 0
+}
+
+/// Per-worker evaluation state, reused across evaluations.
+pub struct FilterScratch {
+    priv env: expr.Env
+    priv sc: expr.Scratch
+    priv host: TokHost = TokHost {}
+}
+
+pub fn FilterScratch.new() -> FilterScratch {
+    FilterScratch { env: expr.Env.new(), sc: expr.Scratch.new() }
+}
+
+/// Compile a rule or global filter.
+pub fn Filter.compile(source: str) -> Filter fails { FilterError } {
+    let program = expr.compile(source, expr.CompileOptions { host_functions: ["crypto.sha256"] }) catch {
+        e => fail FilterError { msg: e.msg }
+    }
+    Filter { source: source.clone(), program }
+}
+
+/// Compile the global source prefilter (it sees `attributes` only).
+pub fn Filter.compile_prefilter(source: str) -> Filter fails { FilterError } {
+    let program = expr.compile_prefilter(source) catch { e => fail FilterError { msg: e.msg } }
+    Filter { source: source.clone(), program }
+}
+
+/// Evaluate a filter for one finding. `attributes` are the finding's attributes plus `path`;
+/// `fragment_raw` is the current pass's text. The second result is the level `setConfidence`
+/// wrote, which the caller promotes to the finding even when the evaluation fails.
+pub fn Filter.eval(f: Filter, input: FilterInput, fragment_raw: str, attributes: Map<str, str>, mut fs: FilterScratch) -> (Verdict, Option<str>) {
+    fs.env.clear()
+    fs.env.set_field_str(expr.F_SECRET, input.secret)
+    fs.env.set_field_str(expr.F_MATCH, input.full)
+    fs.env.set_field_str(expr.F_LINE, input.line)
+    fs.env.set_field_str(expr.F_RULE_ID, input.rule_id)
+    fs.env.set_field_str(expr.F_DESCRIPTION, input.description)
+    fs.env.set_field_str(expr.F_CONFIDENCE, input.confidence)
+    fs.env.set_field_str(expr.F_CONTEXT, input.context)
+    fs.env.set_field_str(expr.F_ENTROPY, input.entropy)
+    fs.env.set_field_str(expr.F_FRAGMENT_RAW, fragment_raw)
+    fs.env.set_int(expr.F_MATCH_START_IDX, input.match_start)
+    fs.env.set_int(expr.F_MATCH_END_IDX, input.match_end)
+    fs.env.set_int(expr.F_MATCH_LINE_START_IDX, input.match_line_start)
+    fs.env.set_int(expr.F_MATCH_LINE_END_IDX, input.match_line_end)
+    if input.captures_present {
+        fs.env.set_captures_present()
+        input.captures.for_each { k, v => fs.env.add_capture(std.bytes.of_str(k), std.bytes.of_str(v)) }
+    }
+    attributes.for_each { k, v => fs.env.set_attr_str(k, v) }
+    let r = try expr.eval_bool(f.program, mut fs.env, mut fs.sc, mut fs.host)
+    // Finding attributes never hold `confidence` (it is promoted on construction), so a value
+    // here was written by `setConfidence`.
+    let written: Option<str> = match fs.env.confidence() {
+        .Some(b) => .Some(std.text.from_utf8_slice(b) ?? ""),
+        .None => .None,
+    }
+    match r {
+        .Ok(true) => (.Drop, written),
+        .Ok(false) => (.Keep, written),
+        .Err(e) => (.Failed { msg: e.msg }, written),
+    }
+}
+
+/// Evaluate the prefilter on a source's attributes: `true` skips it. An evaluation error does
+/// not skip (`sources/prefilter/prefilter.go:56-60`).
+pub fn Filter.skips(f: Filter, attributes: Map<str, str>, mut fs: FilterScratch) -> bool {
+    fs.env.clear()
+    attributes.for_each { k, v => fs.env.set_attr_str(k, v) }
+    let r = try expr.eval_bool(f.program, mut fs.env, mut fs.sc, mut fs.host)
+    match r {
+        .Ok(b) => b,
+        .Err(_) => false,
+    }
+}
+
+/// The token helpers betterleaks registers for filters, and `crypto.sha256`.
+@derive(Copy)
+priv struct TokHost {}
+
+impl expr.Host for TokHost {
+    fn token_ratio(mut h: TokHost, s: [u8]) -> f64 { tok.token_ratio(s) }
+    fn fails_token_efficiency(mut h: TokHost, s: [u8]) -> bool { tok.fails_token_efficiency(s) }
+    fn call(mut h: TokHost, name: str, args: Vec<expr.HostValue>) -> expr.HostValue fails { expr.EvalError } {
+        if name == "crypto.sha256" && args.len() == 1 {
+            if args[0] is .Str(b) {
+                return .Str(std.bytes.of_str(bleaks.config.hex_sha256(b.view_of())))
+            }
+        }
+        fail expr.EvalError { msg: "unknown host function $name" }
+    }
+}

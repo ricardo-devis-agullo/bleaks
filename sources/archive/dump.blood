@@ -1,0 +1,68 @@
+namespace bleaks.sources.archive
+
+/// `blood build bleaks.sources.archive.main`: print what `expand` hands to the scanner for
+/// each file argument, one `path<TAB>bytes<TAB>crc32` line per piece, then the warnings.
+/// `ARCHIVE_DEPTH=N` sets the depth limit. Used to compare with betterleaks' paths.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let depth = DEFAULT_MAX_DEPTH
+    if std.sys.Env.var("ARCHIVE_DEPTH") is .Some(v) {
+        depth = std.num.parse_u64(v) ?? DEFAULT_MAX_DEPTH
+    }
+    let quiet = std.sys.Env.var("ARCHIVE_QUIET") is .Some(_)
+    // ARCHIVE_GREP=TEXT prints a piece's path once per occurrence of TEXT in it.
+    let grep = std.sys.Env.var("ARCHIVE_GREP") ?? ""
+    let status: u8 = 0
+    for path in std.os.args() {
+        let read = try std.sys.Fs.read(path)
+        let .Ok(data) = read else {
+            std.sys.Stdio.eprintln("could not read $path")
+            status = 1
+            continue
+        }
+        let lines = ""
+        let total: u64 = 0
+        let report = expand(data, path, Options { max_depth: depth }, { _ => false }) { p, bytes =>
+            total += bytes.len()
+            if !grep.is_empty() {
+                let hits = count_hits(bytes, grep)
+                for _ in 0..hits {
+                    lines.push("$p\n")
+                }
+            } else if !quiet {
+                lines.push("$p\t${bytes.len()}\t${std.hash.crc32(bytes)}\n")
+            }
+        }
+        if quiet {
+            lines.push("$path\t$total\n")
+        }
+        for w in report.warnings {
+            lines.push("warning: $w\n")
+        }
+        let wrote = try std.sys.Stdio.write_out(std.bytes.of_str(lines))
+        if wrote is .Err(_) {
+            return 1
+        }
+    }
+    status
+}
+
+priv fn count_hits(hay: [u8], needle: str) -> u64 {
+    let n = needle.len()
+    if n == 0 || hay.len() < n {
+        return 0
+    }
+    let hits: u64 = 0
+    for i in 0..hay.len() - n + 1 {
+        let ok = true
+        for j in 0..n {
+            if hay[i + j] != needle.byte(j) {
+                ok = false
+                break
+            }
+        }
+        if ok {
+            hits += 1
+        }
+    }
+    hits
+}

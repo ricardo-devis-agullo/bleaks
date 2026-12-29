@@ -1,0 +1,132 @@
+namespace bleaks.guards
+
+/// More windows than this fall back to the whole fragment (`maxWindows`).
+pub const MAX_WINDOWS: u64 = 256
+
+/// `utf8.UTFMax`: windows are padded by one rune on each side.
+priv const PAD: u64 = 4
+
+/// One rule's merged search windows for one text (`regexspan.Windows`,
+/// internal/regexspan/plan.go:438-537). Hits must arrive in end-offset order. The newline
+/// searches are cached across hits on the same line, as in betterleaks, so that dense keywords
+/// on one long line stay linear.
+pub struct Windows {
+    pub spans: Vec<Span> = []
+    priv first_newline: u64 = 0
+    priv last_newline: u64 = 0
+    priv prev_curr_line_start: u64 = 0
+    priv prev_line_end: u64 = 0
+    priv prev_line_result: u64 = 0
+    priv prev_line_newlines: i64 = 0
+    priv has_prev_line: bool = false
+    priv has_next_line: bool = false
+    priv next_line_newlines: i64 = 0
+}
+
+/// `Windows.Reset`.
+pub fn Windows.reset(mut w: Windows) {
+    w.spans.clear()
+    w.first_newline = 0
+    w.last_newline = 0
+    w.prev_curr_line_start = 0
+    w.prev_line_end = 0
+    w.prev_line_result = 0
+    w.prev_line_newlines = 0
+    w.next_line_newlines = 0
+    w.has_prev_line = false
+    w.has_next_line = false
+}
+
+/// `Windows.Add` (internal/regexspan/plan.go:450-525): the window `plan` gives a hit at
+/// `start..end`, padded, widened to rune boundaries and merged into the previous windows.
+pub fn Windows.add(mut w: Windows, text: [u8], start: u64, end: u64, plan: Plan) {
+    let n = text.len()
+    if w.spans.len() == 1 && w.spans[0].start == 0 && w.spans[0].end == n {
+        return
+    }
+    let lo: u64 = 0
+    if plan.before >= 0 {
+        lo = sub_floor(start, plan.before.to_u64() + PAD)
+    } else {
+        if !w.has_prev_line || start < w.prev_curr_line_start || start > w.prev_line_end || w.prev_line_newlines != plan.before_newlines {
+            // `prev` is one past the newline found, 0 when there is none (Go's index + 1).
+            let prev = last_newline_before(text, start)
+            let curr_line_start = prev
+            w.prev_line_end = std.bytes.find_byte(text, start, n, '\n')
+            let line_start = curr_line_start
+            let k: i64 = 0
+            while k < plan.before_newlines {
+                // Go: `if prev <= 0`, with prev the newline's index (-1 when none).
+                if prev <= 1 {
+                    line_start = 0
+                    break
+                }
+                prev = last_newline_before(text, prev - 1)
+                line_start = prev
+                k += 1
+            }
+            w.prev_curr_line_start = curr_line_start
+            w.prev_line_result = line_start
+            w.prev_line_newlines = plan.before_newlines
+            w.has_prev_line = true
+        }
+        lo = sub_floor(w.prev_line_result, PAD)
+    }
+    let hi: u64 = 0
+    if plan.after >= 0 {
+        hi = std.num.min(n, end + plan.after.to_u64() + PAD)
+    } else {
+        if !w.has_next_line || end > w.first_newline || w.next_line_newlines != plan.newlines {
+            let first = std.bytes.find_byte(text, end, n, '\n')
+            w.first_newline = n
+            w.last_newline = n
+            if first < n {
+                w.first_newline = first
+                w.last_newline = first
+                let k: i64 = 0
+                while k < plan.newlines {
+                    let next = std.bytes.find_byte(text, w.last_newline + 1, n, '\n')
+                    if next == n {
+                        w.last_newline = n
+                        break
+                    }
+                    w.last_newline = next
+                    k += 1
+                }
+            }
+            w.next_line_newlines = plan.newlines
+            w.has_next_line = true
+        }
+        hi = std.num.min(n, w.last_newline + 1 + PAD)
+    }
+    // Padding preserves empty-width assertions and avoids new UTF-8 decoding boundaries.
+    while lo > 0 && (text[lo] & 0xc0) == 0x80 {
+        lo -= 1
+    }
+    while hi < n && (text[hi] & 0xc0) == 0x80 {
+        hi += 1
+    }
+    while w.spans.len() > 0 {
+        let last = w.spans[w.spans.len() - 1]
+        if last.end < lo {
+            break
+        }
+        lo = std.num.min(lo, last.start)
+        hi = std.num.max(hi, last.end)
+        let _ = w.spans.pop() ?? last
+    }
+    w.spans.push(Span { start: lo, end: hi })
+    if w.spans.len() > MAX_WINDOWS {
+        w.spans.clear()
+        w.spans.push(Span { start: 0, end: n })
+    }
+}
+
+/// One past the last `\n` in `text[..at]`, or 0 (Go's `strings.LastIndexByte(text[:at]) + 1`).
+priv fn last_newline_before(text: [u8], at: u64) -> u64 {
+    if std.bytes.rfind_byte(text[0..at], '\n') is .Some(i) { i + 1 } else { 0 }
+}
+
+priv fn sub_floor(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { 0 }
+}

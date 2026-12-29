@@ -1,0 +1,523 @@
+namespace bleaks.cli
+
+// `config check|show [toml|ids]|path|hash` (SPEC §7.2; `cmd/config.go`) and `fingerprint`.
+
+priv fn out_text(s: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch { _ => return false }
+    true
+}
+
+/// `config hash [--rule ID] [path]`.
+pub fn run_config_hash(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let c = ctx.cli
+    let r = try resolve_config(c.config, c.args.get_cloned(0) ?? "")
+    let resolved = match r {
+        .Ok(v) => v,
+        .Err(e) => return fail_run(ctx, e.msg),
+    }
+    if c.rule.is_empty() {
+        let _ = out_text("${resolved.cfg.hash()}\n")
+        return 0
+    }
+    let .Some(ix) = resolved.cfg.rule_index(c.rule) else {
+        return fail_run(ctx, "rule ${quote_go(c.rule)} not found in config")
+    }
+    let _ = out_text("${resolved.cfg.rule_hash(resolved.cfg.rules[ix])}\n")
+    0
+}
+
+/// An error a command's `Run` returns: logged as fatal, exit 1.
+priv fn fail_run(ctx: Ctx, msg: str) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    ctx.log.fatal(msg, "")
+    1
+}
+
+/// `config path`.
+pub fn run_config_path(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let r = try resolve_config(ctx.cli.config, "")
+    match r {
+        .Ok(v) => {
+            let _ = out_text("${v.source}\n")
+            0
+        },
+        .Err(e) => fail_run(ctx, e.msg),
+    }
+}
+
+/// `validateConfig`: every filter and prefilter must compile.
+priv fn check_programs(cfg: bleaks.config.Config) -> str {
+    if !cfg.prefilter.is_empty() {
+        if (try bleaks.detect.Filter.compile_prefilter(cfg.prefilter)) is .Err(e) {
+            return "compiling global prefilter: ${e.msg}"
+        }
+    }
+    if !cfg.filter.is_empty() {
+        if (try bleaks.detect.Filter.compile(cfg.filter)) is .Err(e) {
+            return "compiling global filter: ${e.msg}"
+        }
+    }
+    for r in cfg.rules {
+        if !r.filter_expr.is_empty() {
+            if (try bleaks.detect.Filter.compile(r.filter_expr)) is .Err(e) {
+                return "compiling rule ${r.id} filter: ${e.msg}"
+            }
+        }
+    }
+    ""
+}
+
+/// `config show ids [path]`.
+pub fn run_config_ids(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let r = try resolve_config(ctx.cli.config, ctx.cli.args.get_cloned(0) ?? "")
+    let resolved = match r {
+        .Ok(v) => v,
+        .Err(e) => return fail_run(ctx, e.msg),
+    }
+    let ids: Vec<str> = []
+    for rule in resolved.cfg.rules {
+        ids.push(rule.id.clone())
+    }
+    ids.sort()
+    let out = ""
+    for id in ids {
+        out.push(id)
+        out.push("\n")
+    }
+    let _ = out_text(out)
+    0
+}
+
+/// `config show [toml] [path]`.
+pub fn run_config_show(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let r = try resolve_config(ctx.cli.config, ctx.cli.args.get_cloned(0) ?? "")
+    let resolved = match r {
+        .Ok(v) => v,
+        .Err(e) => return fail_run(ctx, e.msg),
+    }
+    let msg = check_programs(resolved.cfg)
+    if !msg.is_empty() {
+        return fail_run(ctx, msg)
+    }
+    let _ = out_text(render_toml(resolved.cfg))
+    0
+}
+
+/// `config check [path]`: validate, run each rule's tests, print a summary line.
+pub fn run_config_check(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let c = ctx.cli
+    let path = c.args.get_cloned(0) ?? ""
+    if path.is_empty() {
+        path = c.config.clone()
+    }
+    if path.is_empty() {
+        path = std.sys.Env.var("BETTERLEAKS_CONFIG") ?? ""
+    }
+    let paths: Vec<str> = [path.clone()]
+    let directory = false
+    if !path.is_empty() {
+        let st = try std.sys.Fs.lstat(path)
+        let .Ok(info) = st else { return fail_run(ctx, "stat $path: no such file or directory") }
+        if info.kind is .Dir {
+            directory = true
+            paths = []
+            let listed = try std.sys.Fs.list(path)
+            let .Ok(entries) = listed else { return fail_run(ctx, "open $path: permission denied") }
+            for e in entries {
+                if !(e.kind is .Dir) && e.name.ends_with(".toml") {
+                    paths.push(std.path.join(path, e.name))
+                }
+            }
+            if paths.len() == 0 {
+                return fail_run(ctx, "no TOML config files in ${quote_go(path)}")
+            }
+        }
+    }
+    let failures: Vec<str> = []
+    let total: u64 = 0
+    let failed: u64 = 0
+    for p in paths {
+        let r = try resolve_config(c.config, p)
+        let resolved = match r {
+            .Ok(v) => v,
+            .Err(e) => {
+                failures.push("config ${quote_go(p)}: ${e.msg}")
+                continue
+            }
+        }
+        let msg = check_programs(resolved.cfg)
+        if !msg.is_empty() {
+            failures.push("config ${quote_go(p)}: $msg")
+            continue
+        }
+        let (run, bad) = run_rule_tests(resolved)
+        total += run
+        failed += bad
+        if bad != 0 {
+            continue
+        }
+        let with_validation: u64 = 0
+        for rule in resolved.cfg.rules {
+            if !rule.validate_expr.is_empty() {
+                with_validation += 1
+            }
+        }
+        let prefix = if directory { "${resolved.source}: " } else { "" }
+        let _ = out_text("${prefix}OK: ${resolved.cfg.rules.len()} rules ($with_validation with validation, ${resolved.cfg.rules.len() - with_validation} without validation); $run rule tests passed\n")
+    }
+    if failed > 0 {
+        failures.push("$failed of $total rule tests failed")
+    }
+    if failures.len() > 0 {
+        return fail_run(ctx, std.text.join(failures, "\n"))
+    }
+    if directory {
+        let _ = out_text("OK: $total rule tests passed across ${paths.len()} config files\n")
+    }
+    0
+}
+
+/// One finding of a rule test in canonical form (`ruletest.canonical`).
+priv fn canonical(rule: str, secret: str, captures: Map<str, str>, sets: Vec<Map<str, str>>) -> str {
+    let set_texts: Vec<str> = []
+    for s in sets {
+        set_texts.push(json_map(s))
+    }
+    set_texts.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"Rule\":")
+    bleaks.report.v2.push_string(mut out, rule)
+    out.push_str(",\"Secret\":")
+    bleaks.report.v2.push_string(mut out, secret)
+    out.push_str(",\"Captures\":")
+    out.push_str(if captures.len() == 0 { "null" } else { json_map(captures) })
+    out.push_str(",\"Sets\":[")
+    for i in 0..set_texts.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        bleaks.report.v2.push_string(mut out, set_texts[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+priv fn json_map(m: Map<str, str>) -> str {
+    let keys: Vec<str> = []
+    m.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..keys.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        bleaks.report.v2.push_string(mut out, keys[i])
+        out.push_byte(':')
+        bleaks.report.v2.push_string(mut out, m.lookup(keys[i]) ?? "")
+    }
+    out.push_byte('}')
+    out.to_str() ?? ""
+}
+
+/// `runConfigRuleTests`: each rule with tests runs isolated with its components; failures are
+/// printed on stderr. Returns (tests run, tests failed).
+priv fn run_rule_tests(resolved: Resolved) -> (u64, u64) needs { std.sys.Stdio } {
+    let cfg = resolved.cfg
+    let total: u64 = 0
+    let failed: u64 = 0
+    let pre: Option<bleaks.detect.Filter> = if cfg.prefilter.is_empty() { .None } else { (try bleaks.detect.Filter.compile_prefilter(cfg.prefilter)).ok() }
+    for rule in cfg.rules {
+        if rule.tests.len() == 0 {
+            continue
+        }
+        for t in rule.tests {
+            total += 1
+            let err = run_one_test(cfg, rule, t, pre)
+            if !err.is_empty() {
+                failed += 1
+                std.sys.Stdio.write_err_bytes("FAIL: ${resolved.source}: rule ${quote_go(rule.id)} test ${quote_go(t.name)}: $err\n") catch { _ => {} }
+            }
+        }
+    }
+    (total, failed)
+}
+
+priv fn run_one_test(cfg: bleaks.config.Config, rule: bleaks.config.Rule, t: bleaks.config.RuleTest, pre: Option<bleaks.detect.Filter>) -> str {
+    let ids: Vec<str> = [rule.id.clone()]
+    for comp in rule.components {
+        ids.push(comp.rule_id.clone())
+    }
+    // Rebuild the probe from the resolved config: the owner (reporting in `match` mode) and its
+    // components, with the global expressions.
+    let rules: Vec<bleaks.config.Rule> = []
+    for id in ids {
+        let .Some(ix) = cfg.rule_index(id) else { continue }
+        let r = cfg.rules[ix].clone()
+        r.tests = []
+        if t.mode == "match" && id == rule.id {
+            r.skip_report = false
+        }
+        rules.push(r)
+    }
+    let probe_cfg = bleaks.config.Config { prefilter: cfg.prefilter.clone(), filter: cfg.filter.clone(), rules }
+    if pre is .Some(f) {
+        let fs = bleaks.detect.FilterScratch.new()
+        if f.skips(t.attributes, mut fs) {
+            return compare_expect(rule.id, t, [])
+        }
+    }
+    let dr = try bleaks.detect.Detector.new(move probe_cfg, bleaks.detect.Options {})
+    let .Ok(d) = dr else { return "cannot build the test scanner" }
+    let attrs = t.attributes.clone()
+    let path = attrs.lookup(bleaks.ATTR_PATH) ?? ""
+    let _ = attrs.remove(bleaks.ATTR_PATH)
+    let frag = bleaks.Fragment { raw: t.input.clone(), path, attributes: attrs }
+    let sc = d.scratch()
+    let got: Vec<str> = []
+    for f in d.detect(frag, mut sc) {
+        if f.rule_id != rule.id {
+            continue
+        }
+        if f.component_sets_truncated {
+            return "component combinations were truncated"
+        }
+        let sets: Vec<Map<str, str>> = []
+        for s in f.component_sets {
+            let m: Map<str, str> = Map.new()
+            for comp in s.components {
+                m.insert(comp.rule_id.clone(), comp.matched.value.clone())
+            }
+            sets.push(m)
+        }
+        got.push(canonical(f.rule_id, f.matched.value, f.matched.captures, sets))
+    }
+    compare_expect(rule.id, t, got)
+}
+
+priv fn compare_expect(rule_id: str, t: bleaks.config.RuleTest, got_in: Vec<str>) -> str {
+    let want: Vec<str> = []
+    if t.expect is .Some(list) {
+        for e in list {
+            want.push(canonical(rule_id, e.secret, e.captures, e.component_sets))
+        }
+    }
+    let got = got_in.clone()
+    want.sort()
+    got.sort()
+    if want == got {
+        return ""
+    }
+    "findings differ\n  want: [${std.text.join(want, " ")}]\n   got: [${std.text.join(got, " ")}]"
+}
+
+/// `renderConfigTOML`.
+pub fn render_toml(cfg: bleaks.config.Config) -> str {
+    let out = ""
+    write_kv(mut out, "title", cfg.title)
+    write_kv(mut out, "description", cfg.description)
+    write_kv(mut out, "minVersion", cfg.min_version)
+    write_kv(mut out, "prefilter", cfg.prefilter)
+    write_kv(mut out, "filter", cfg.filter)
+    for r in cfg.rules {
+        render_rule(mut out, r, true)
+    }
+    out
+}
+
+priv fn render_rule(mut out: str, r: bleaks.config.Rule, with_tests: bool) {
+    if !out.is_empty() {
+        out.push("\n")
+    }
+    out.push("[[rules]]\n")
+    write_kv(mut out, "id", r.id)
+    write_kv(mut out, "description", r.description)
+    write_kv(mut out, "path", r.path_source)
+    write_kv(mut out, "regex", r.regex_source)
+    if r.value_group != 0 {
+        out.push("valueGroup = ${r.value_group}\n")
+    }
+    write_list(mut out, "keywords", r.keywords)
+    write_list(mut out, "tags", r.tags)
+    if r.specificity != 0 {
+        out.push("specificity = ${r.specificity}\n")
+    }
+    write_kv(mut out, "confidence", r.confidence)
+    write_kv(mut out, "validate", r.validate_expr)
+    write_kv(mut out, "analyze", r.analyze_expr)
+    write_kv(mut out, "revoke", r.revoke_expr)
+    if r.skip_report {
+        out.push("skipReport = true\n")
+    }
+    write_kv(mut out, "filter", r.filter_expr)
+    if r.components.len() > 0 {
+        out.push("components = [\n")
+        for comp in r.components {
+            out.push("  { id = ${toml_string(comp.rule_id)}")
+            if comp.optional {
+                out.push(", optional = true")
+            }
+            if !comp.within.is_empty() {
+                out.push(", within = ${toml_string(comp.within)}")
+            }
+            out.push(" },\n")
+        }
+        out.push("]\n")
+    }
+    if with_tests {
+        for t in r.tests {
+            out.push("\n[[rules.tests]]\n")
+            write_kv(mut out, "name", t.name)
+            write_kv(mut out, "mode", t.mode)
+            out.push("input = ${toml_string(t.input)}\n")
+            if t.attributes.len() > 0 {
+                out.push("attributes = ${toml_map(t.attributes)}\n")
+            }
+            out.push("expect = [")
+            if t.expect is .Some(list) {
+                for i in 0..list.len() {
+                    if i > 0 {
+                        out.push(", ")
+                    }
+                    let e = list[i]
+                    out.push("{ secret = ${toml_string(e.secret)}")
+                    if !e.rule.is_empty() {
+                        out.push(", rule = ${toml_string(e.rule)}")
+                    }
+                    if e.captures.len() > 0 {
+                        out.push(", captures = ${toml_map(e.captures)}")
+                    }
+                    if e.component_sets.len() > 0 {
+                        out.push(", componentSets = [")
+                        for j in 0..e.component_sets.len() {
+                            if j > 0 {
+                                out.push(", ")
+                            }
+                            out.push(toml_map(e.component_sets[j]))
+                        }
+                        out.push("]")
+                    }
+                    out.push(" }")
+                }
+            }
+            out.push("]\n")
+        }
+    }
+}
+
+priv fn toml_map(m: Map<str, str>) -> str {
+    let keys: Vec<str> = []
+    m.for_each { k, _v => keys.push(k.clone()) }
+    keys.sort()
+    let fields: Vec<str> = []
+    for k in keys {
+        fields.push("${toml_string(k)} = ${toml_string(m.lookup(k) ?? "")}")
+    }
+    "{ ${std.text.join(fields, ", ")} }"
+}
+
+priv fn write_kv(mut out: str, key: str, value: str) {
+    if value.is_empty() {
+        return
+    }
+    out.push("$key = ${toml_string(value)}\n")
+}
+
+priv fn write_list(mut out: str, key: str, values: Vec<str>) {
+    if values.len() == 0 {
+        return
+    }
+    out.push("$key = [")
+    for i in 0..values.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(toml_string(values[i]))
+    }
+    out.push("]\n")
+}
+
+priv fn has_control(s: str) -> bool {
+    let b: [u8] = s
+    for c in b {
+        if c < 0x20 || c == 0x7f {
+            return true
+        }
+    }
+    false
+}
+
+/// `tomlString`: literal, multiline literal or basic string, as betterleaks picks.
+pub fn toml_string(s: str) -> str {
+    if s.contains("\n") && !s.contains("'''") {
+        let b: [u8] = s
+        let needs = false
+        for c in b {
+            if (c < 0x20 && c != '\n' && c != '\t') || c == 0x7f {
+                needs = true
+            }
+        }
+        if !needs {
+            return "'''\n$s'''"
+        }
+    }
+    if (s.contains("'") || s.contains("\\")) && !s.contains("'''") && !has_control(s) {
+        return "'''$s'''"
+    }
+    if !s.contains("'") && !has_control(s) {
+        return "'$s'"
+    }
+    let out = "\""
+    for ch in s.chars() {
+        let r: u32 = ch
+        if r == 8 { out.push("\\b") }
+        else if r == 9 { out.push("\\t") }
+        else if r == 10 { out.push("\\n") }
+        else if r == 12 { out.push("\\f") }
+        else if r == 13 { out.push("\\r") }
+        else if r == 34 { out.push("\\\"") }
+        else if r == 92 { out.push("\\\\") }
+        else if r < 0x20 || r == 0x7f {
+            let hex = "0123456789abcdef"
+            out.push("\\u00")
+            out.push(hex[(r >> 4).to_u64()..(r >> 4).to_u64() + 1])
+            out.push(hex[(r & 15).to_u64()..(r & 15).to_u64() + 1])
+        } else {
+            out.push_scalar(ch)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// `fingerprint`: SHA-256 (or HMAC-SHA-256) of stdin, as an ignore-file entry.
+pub fn run_fingerprint(ctx: Ctx) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let kr = try fingerprint_key_of(ctx.cli)
+    let key = match kr {
+        .Ok(k) => k,
+        .Err(e) => return fail_run(ctx, e.msg),
+    }
+    let data = std.sys.Stdio.read_all_bytes(1024 * 1024 + 1) catch { _ => return fail_run(ctx, "read stdin") }
+    if data.len() == 0 {
+        return fail_run(ctx, "secret must not be empty")
+    }
+    if data.len() > 1024 * 1024 {
+        return fail_run(ctx, "secret exceeds maximum size of 1048576 bytes")
+    }
+    let secret = bleaks.sanitize_utf8(data.view_of())
+    let _ = out_text("${bleaks.detect.fingerprint(secret, key)}\n")
+    0
+}
+
+priv fn fingerprint_key_of(c: Cli) -> str needs { std.sys.Env } fails { ScanSetupError } {
+    if c.hmac_key is .Some(k) {
+        if k.is_empty() {
+            fail ScanSetupError { msg: "--hmac-key must not be empty" }
+        }
+        return k.clone()
+    }
+    let .Some(k) = std.sys.Env.var("BETTERLEAKS_FINGERPRINT_HMAC_KEY") else { return "" }
+    if k.is_empty() {
+        fail ScanSetupError { msg: "BETTERLEAKS_FINGERPRINT_HMAC_KEY must not be empty when set" }
+    }
+    k
+}

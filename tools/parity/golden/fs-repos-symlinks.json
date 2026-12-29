@@ -1,0 +1,65 @@
+{
+ "schema_version": "1",
+ "findings": [
+ {
+  "rule_id": "private-key",
+  "rule_hash": "1a92b315ff59bef73668eb614b6d590d79a0589ff42b8bc7a256352faa33e720",
+  "description": "Identified a Private Key, which may compromise cryptographic security and sensitive data encryption.",
+  "confidence": "high",
+  "match": {
+   "full": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACA8YWKYztuuvxUIMomc3zv0OdXCT57Cc2cRYu3TMbX9XAAAAJDiKO3C4ijt\nwgAAAAtzc2gtZWQyNTUxOQAAACA8YWKYztuuvxUIMomc3zv0OdXCT57Cc2cRYu3TMbX9XA\nAAAECzmj8DGxg5YHtBK4AmBttMXDQHsPAaCyYHQjJ4YujRBTxhYpjO266/FQgyiZzfO/Q5\n1cJPnsJzZxFi7dMxtf1cAAAADHJvb3RAZGV2aG9zdAE=\n-----END OPENSSH PRIVATE KEY-----",
+   "value": "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACA8YWKYztuuvxUIMomc3zv0OdXCT57Cc2cRYu3TMbX9XAAAAJDiKO3C4ijt\nwgAAAAtzc2gtZWQyNTUxOQAAACA8YWKYztuuvxUIMomc3zv0OdXCT57Cc2cRYu3TMbX9XA\nAAAECzmj8DGxg5YHtBK4AmBttMXDQHsPAaCyYHQjJ4YujRBTxhYpjO266/FQgyiZzfO/Q5\n1cJPnsJzZxFi7dMxtf1cAAAADHJvb3RAZGV2aG9zdAE=\n-----END OPENSSH PRIVATE KEY-----",
+   "entropy": 5.48,
+   "fingerprint": "a6104b03d5a8ce862e7c209128ab52355e362e962ccca7cfe4ffb3a53f649ec7"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/repos/symlinks/source_file/id_ed25519",
+   "start_line": 1,
+   "end_line": 7,
+   "start_column": 1,
+   "end_column": 33
+  }
+ }
+]
+,
+ "scan": {
+  "state": "complete",
+  "source": {
+   "type": "filesystem",
+   "targets": [
+    "../testdata/repos/symlinks"
+   ]
+  },
+  "started": "2026-12-29T09:16:17.812467Z",
+  "finished": "2026-12-29T09:16:17.932033Z",
+  "betterleaks_version": "2.0.3",
+  "config_hash": "ffcfc54b042bbad8dd2e9022697c6432825590d72229a76c4c337235cd3c7b9e",
+  "bytes_scanned": 399,
+  "num_findings": 1,
+  "confidence_counts": {
+   "high": 1,
+   "medium": 0,
+   "low": 0,
+   "none": 0,
+   "other": 0
+  },
+  "severity_counts": {
+   "high": 0,
+   "medium": 0,
+   "unknown": 0,
+   "none": 1
+  },
+  "status_counts": {
+   "valid": 0,
+   "invalid": 0,
+   "revoked": 0,
+   "needs_validation": 0,
+   "unknown": 0,
+   "error": 0,
+   "none": 1
+  }
+ }
+}

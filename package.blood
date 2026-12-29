@@ -1,0 +1,6 @@
+Package {
+    name: "bleaks"
+    version: "0.1.0"
+    entry: "bleaks.main"
+    deps: [Dep { name: "regex" }, Dep { name: "toml", source: .Blood }, Dep { name: "expr" }, Dep { name: "tok" }]
+}

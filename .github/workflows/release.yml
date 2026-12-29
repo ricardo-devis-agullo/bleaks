@@ -1,0 +1,111 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to build and publish (assets are added to its release if it exists)"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    # GitHub's macOS pool sometimes has no free runner and cancels the job; that must not block
+    # the Linux and Windows release. Re-run this workflow later to add the macOS archive.
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-latest, test: true, optional: false }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, test: true, optional: false }
+          - { target: macos-arm64, runner: macos-latest, test: true, optional: true }
+          - { target: windows-x64, runner: windows-latest, test: true, optional: false }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+      - name: Check the tag matches the version
+        run: |
+          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"/\1/p' cli/scan.blood)
+          [ "v$version" = "$TAG" ] || { echo "tag $TAG does not match version $version"; exit 1; }
+      - name: Install Blood
+        run: .github/actions-install-blood.sh
+      - name: Fetch packages
+        run: blood --version && blood pkg fetch
+      - name: Test
+        if: matrix.test
+        run: blood test --skip-tag corpora
+      - name: Build
+        run: blood build bleaks.main -o "bleaks${{ runner.os == 'Windows' && '.exe' || '' }}"
+      - name: Smoke test
+        run: .github/smoke-test.sh "$PWD/bleaks${{ runner.os == 'Windows' && '.exe' || '' }}"
+      - name: Package
+        run: |
+          name="bleaks-${TAG#v}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp bleaks${{ runner.os == 'Windows' && '.exe' || '' }} README.md LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt "dist/$name/"
+          cd dist
+          if [ "${{ runner.os }}" = Windows ]; then 7z a -tzip "$name.zip" "$name" > /dev/null; else tar -czf "$name.tar.gz" "$name"; fi
+          rm -rf "$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bleaks-${{ matrix.target }}
+          path: dist/*
+
+  release:
+    needs: build
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Require the Linux and Windows archives
+        run: |
+          v="${TAG#v}"
+          for f in "bleaks-$v-linux-x64.tar.gz" "bleaks-$v-linux-arm64.tar.gz" "bleaks-$v-windows-x64.zip"; do
+            [ -f "dist/$f" ] || { echo "missing $f"; exit 1; }
+          done
+      - name: Publish or update the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${TAG#v}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            # keep archives an earlier run published, so the checksums cover everything
+            gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist --pattern 'bleaks-*' --skip-existing
+          fi
+          (cd dist && sha256sum bleaks-* > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            mac="- **macOS (Apple silicon):** \`bleaks-$v-macos-arm64.tar.gz\`"
+            [ -f "dist/bleaks-$v-macos-arm64.tar.gz" ] || mac="- **macOS (Apple silicon):** coming shortly (the build is waiting for a GitHub macOS runner)."
+            cat > notes.md <<EOF
+          betterleaks 2.0.3, ported to Blood: the same 506 default rules, findings, JSON/JSONL reports and
+          command line, faster. See the README for what is not supported and BENCHMARKS.md for the measurements.
+
+          - **Linux:** \`bleaks-$v-linux-x64.tar.gz\`, \`bleaks-$v-linux-arm64.tar.gz\`
+          $mac
+          - **Windows:** \`bleaks-$v-windows-x64.zip\`
+
+          Verify downloads with \`SHA256SUMS.txt\`.
+          EOF
+            gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "bleaks $TAG" --notes-file notes.md
+          fi

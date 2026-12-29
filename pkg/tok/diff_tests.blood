@@ -1,0 +1,57 @@
+namespace tok
+
+// Differential test against betterleaks v2.0.3: FIXTURE (diff_fixture_tests.blood)
+// holds the Go implementation's own results for thousands of inputs.
+
+test "every fixture case equals betterleaks" {
+    let cases: u64 = 0
+    let lines = FIXTURE.split("\n")
+    for line in lines {
+        if line.is_empty() {
+            continue
+        }
+        let f = line.split("\t")
+        assert f.len() == 6
+        let input = unhex(f[0])
+        let want_count = parse_hex_or_dec(f[1], 10)
+        let want_ratio = parse_hex_or_dec(f[2], 16)
+        let want_fails = f[3] == "1"
+        let want_word4 = f[4] == "1"
+        let want_word5 = f[5] == "1"
+        if count_tokens(input) != want_count || token_ratio(input).to_bits() != want_ratio || fails_token_efficiency(input) != want_fails || contains_word(input, 4) != want_word4 || contains_word(input, 5) != want_word5 {
+            let _ = dbg(line.clone())
+            let _ = dbg(count_tokens(input))
+            assert false
+        }
+        cases += 1
+    }
+    assert cases == 6358
+}
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let out = Vec.with_capacity<u8>(b.len() / 2)
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        out.push((hex_digit(b[i]) * 16 + hex_digit(b[i + 1])).to_u8())
+        i += 2
+    }
+    out
+}
+
+priv fn parse_hex_or_dec(s: str, radix: u64) -> u64 {
+    let v: u64 = 0
+    let b: [u8] = s
+    for c in b {
+        v = v * radix + hex_digit(c)
+    }
+    v
+}
+
+priv fn hex_digit(c: u8) -> u64 {
+    if c <= '9' {
+        (c - '0').to_u64()
+    } else {
+        (c - 'a').to_u64() + 10
+    }
+}

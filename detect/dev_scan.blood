@@ -1,0 +1,347 @@
+namespace bleaks.dev
+
+// Developer entry point, detection only (no CLI, report or output): scan directories with the
+// default configuration and print one `path\tline\tcolumn\trule_id\tsecret` line per finding,
+// sorted. Archives are expanded with bleaks.sources.archive; symlinks are not followed.
+//
+//   blood build bleaks.dev.main -o /tmp/devscan && /tmp/devscan DIR...
+
+priv const CHUNK_SIZE: u64 = 100_000
+priv const MAX_PEEK: u64 = 25_000
+priv const BUFIO_SIZE: u64 = 4096
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let cfg = bleaks.config.load_default() catch { e => { std.sys.Stdio.eprintln("config: ${e.msg}"); return 2 } }
+        let prefilter_src = cfg.prefilter.clone()
+        let d = bleaks.detect.Detector.new(cfg, bleaks.detect.Options {}) catch { e => { std.sys.Stdio.eprintln("scanner: ${e.msg}"); return 2 } }
+        let prefilter: Option<bleaks.detect.Filter> = if prefilter_src.is_empty() { .None } else {
+            .Some(bleaks.detect.Filter.compile_prefilter(prefilter_src) catch { e => { std.sys.Stdio.eprintln("prefilter: ${e.msg}"); return 2 } })
+        }
+        let targets: Vec<str> = if args.len() == 0 { ["."] } else { args.clone() }
+        let files = walk(targets, prefilter)
+        // Detector scratches are pooled and reused for the whole scan (they hold the lazy DFA
+        // states), like betterleaks' `sync.Pool`: about one per worker thread. Files run in
+        // parallel, and so do the fragments of a file, as betterleaks hands each chunk to a worker.
+        let pool = std.sync.Mutex.new(Vec.new<bleaks.detect.Scratch>())
+        let per = std.tasks.par_map_dynamic(files, 1, { path => scan_file(d, prefilter, pool, path) })
+        let _ = std.sync.Mutex.into_inner(move pool)
+        let lines: Vec<str> = []
+        for p in per {
+            for l in p {
+                lines.push(l.clone())
+            }
+        }
+        lines.sort()
+        let out = std.bytes.Bytes.new()
+        for l in lines {
+            out.push_str(l)
+            out.push_byte('\n')
+        }
+        std.sys.Stdio.write_out(out.view_of()) catch { _ => return 1 }
+        0
+    }
+}
+
+/// Collect the regular files under `targets` the prefilter keeps, spelled like betterleaks'
+/// walker: the root as typed, descendants `Clean(root)/relative`. Directories are listed in
+/// parallel, one level at a time.
+priv fn walk(targets: Vec<str>, prefilter: Option<bleaks.detect.Filter>) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    let level: Vec<(str, str)> = []
+    let fs = bleaks.detect.FilterScratch.new()
+    for t in targets {
+        if !skipped(prefilter, t, mut fs) {
+            level.push((t.clone(), t.clone()))
+        }
+    }
+    while !level.is_empty() {
+        let per = std.tasks.par_map_dynamic(level, 1, { dir => list_dir(dir.0, dir.1, prefilter) })
+        let next: Vec<(str, str)> = []
+        for p in per {
+            for d in p.0 {
+                next.push(d.clone())
+            }
+            for f in p.1 {
+                files.push(f.clone())
+            }
+        }
+        level = next
+    }
+    files
+}
+
+/// The subdirectories and files of `path` the prefilter keeps; `path` itself as a file when it
+/// cannot be listed.
+priv fn list_dir(path: str, display: str, prefilter: Option<bleaks.detect.Filter>) -> (Vec<(str, str)>, Vec<str>) needs { std.sys.Fs } {
+    let dirs: Vec<(str, str)> = []
+    let files: Vec<str> = []
+    let fs = bleaks.detect.FilterScratch.new()
+    match try std.sys.Fs.list(path) {
+        .Ok(list) => {
+            let base = clean(display)
+            for e in list {
+                let shown = "$base/${e.name}"
+                if e.kind is .Dir {
+                    if !skipped(prefilter, shown, mut fs) {
+                        dirs.push((std.path.join(path, e.name), shown))
+                    }
+                } else if e.kind is .File {
+                    if !skipped(prefilter, shown, mut fs) {
+                        files.push(shown)
+                    }
+                }
+            }
+        },
+        .Err(_) => files.push(display.clone()),
+    }
+    (dirs, files)
+}
+
+priv fn skipped(prefilter: Option<bleaks.detect.Filter>, path: str, mut fs: bleaks.detect.FilterScratch) -> bool {
+    let .Some(p) = prefilter else { return false }
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("path", path.clone())
+    p.skips(attrs, mut fs)
+}
+
+/// `filepath.Clean` for the simple spellings the corpora use.
+priv fn clean(p: str) -> str {
+    let s = p.clone()
+    while s.len() > 1 && s.ends_with("/") {
+        s = bleaks.prefix(s, s.len() - 1)
+    }
+    if s.starts_with("./") && s.len() > 2 {
+        s = bleaks.config.slice_bytes(s, 2, s.len())
+    }
+    s
+}
+
+priv fn scan_file(d: bleaks.detect.Detector, prefilter: Option<bleaks.detect.Filter>, pool: std.sync.Mutex<Vec<bleaks.detect.Scratch>>, path: str) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    let .Ok(data) = try std.sys.Fs.read(path) else { return out }
+    let b: [u8] = data.view_of()
+    let pieces: Vec<(str, Vec<u8>)> = []
+    let _ = bleaks.sources.archive.expand(b, path, bleaks.sources.archive.Options {}, { p => skipped(prefilter, p, mut bleaks.detect.FilterScratch.new()) }, { p, bytes => pieces.push((p.clone(), bytes.to_vec())) })
+    for piece in pieces {
+        let frags = fragments(piece.0, piece.1.view_of())
+        if frags.len() == 1 {
+            detect_pooled(d, pool, frags[0], mut out)
+            continue
+        }
+        let per = std.tasks.par_map_dynamic(frags, 1, { frag =>
+            let found: Vec<str> = []
+            detect_pooled(d, pool, frag, mut found)
+            found
+        })
+        for p in per {
+            for l in p {
+                out.push(l.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Detect `frag` with a scratch from `pool` and append its findings' lines to `out`.
+priv fn detect_pooled(d: bleaks.detect.Detector, pool: std.sync.Mutex<Vec<bleaks.detect.Scratch>>, frag: bleaks.Fragment, mut out: Vec<str>) {
+    let taken: Option<bleaks.detect.Scratch> = pool.with { mut v => (try v.pop()).ok() }
+    let sc = match taken {
+        .Some(s) => s,
+        .None => d.scratch(),
+    }
+    for f in d.detect(frag, mut sc) {
+        out.push("${f.location.path}\t${f.location.start_line}\t${f.location.start_column}\t${f.rule_id}\t${escape(f.matched.value)}")
+    }
+    pool.with { mut v => v.push(move sc) }
+}
+
+/// The fragments of one file's bytes (SPEC §2.3), with their start lines and columns.
+priv fn fragments(path: str, b: [u8]) -> Vec<bleaks.Fragment> {
+    let out: Vec<bleaks.Fragment> = []
+    let (text, invalid) = bleaks.sanitize_utf8_flagged(b)
+    let line: i64 = 1
+    let column: i64 = 0
+    let first = true
+    for r in chunk_ranges(b) {
+        let raw = bleaks.config.slice_bytes(text, r.0, r.1)
+        let attrs: Map<str, str> = Map.new()
+        attrs.insert("resource", "fs.content")
+        attrs.insert("fs.first_fragment", if first { "true" } else { "false" })
+        first = false
+        let rb: [u8] = raw
+        let n = rb.len()
+        let nl: u64 = 0
+        let last: u64 = 0
+        let i = std.bytes.find_byte(rb, 0, n, '\n')
+        while i < n {
+            nl += 1
+            last = i
+            i = std.bytes.find_byte(rb, i + 1, n, '\n')
+        }
+        let next_line = line
+        let next_column = column
+        if nl > 0 {
+            next_line += nl.to_i64()
+            next_column = (rb.len() - last - 1).to_i64()
+        } else {
+            next_column += rb.len().to_i64()
+        }
+        out.push(bleaks.Fragment { raw, start_line: line, start_column: column, path: path.clone(), attributes: attrs, invalid_utf8: invalid })
+        line = next_line
+        column = next_column
+    }
+    out
+}
+
+/// `value` with `\\`, tab, newline and carriage return escaped, one finding per output line.
+pub fn escape(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+}
+
+/// The chunks betterleaks' reader cuts from a regular file (SPEC §2.3): a 100 KB read through a
+/// 4 KB `bufio.Reader`, extended to the end of a blank line or by at most 25 KB. The peek jumps
+/// to the next newline while no newline is pending, and the reader's refills are computed from
+/// where it stopped; `chunk_ranges_bytewise` is the byte-at-a-time original.
+pub fn chunk_ranges(data: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let file_pos: u64 = 0
+    let buf_lo: u64 = 0
+    let buf_hi: u64 = 0
+    let n = data.len()
+    loop {
+        let lo = if buf_lo < buf_hi { buf_lo } else { file_pos }
+        let got: u64 = 0
+        if buf_lo < buf_hi {
+            got = std.num.min(CHUNK_SIZE, buf_hi - buf_lo)
+            buf_lo += got
+        } else {
+            got = std.num.min(CHUNK_SIZE, n - file_pos)
+            file_pos += got
+            buf_lo = file_pos
+            buf_hi = file_pos
+        }
+        if got == 0 {
+            break
+        }
+        let base = lo + got
+        let hi = base
+        if !ends_safely(data, lo, hi) {
+            let count: u64 = 0
+            let limit = std.num.min(n, base + MAX_PEEK)
+            loop {
+                let last = data[hi - 1]
+                if last == '\n' {
+                    count += 1
+                    if count >= 2 { break }
+                } else if !is_space(last) {
+                    count = 0
+                }
+                if hi >= limit { break }
+                if count == 0 {
+                    let q = std.bytes.find_byte(data, hi, limit, '\n')
+                    hi = if q < limit { q + 1 } else { limit }
+                } else {
+                    hi += 1
+                }
+            }
+            // The bytes up to `hi` came through the 4 KB buffer, refilled from `file_pos`.
+            buf_lo = hi
+            if hi > file_pos {
+                file_pos = std.num.min(n, file_pos + (hi - file_pos + BUFIO_SIZE - 1) / BUFIO_SIZE * BUFIO_SIZE)
+                buf_hi = file_pos
+            }
+        }
+        out.push((lo, hi))
+    }
+    out
+}
+
+/// `chunk_ranges`, one byte at a time as `bufio` reads.
+priv fn chunk_ranges_bytewise(data: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let file_pos: u64 = 0
+    let buf_lo: u64 = 0
+    let buf_hi: u64 = 0
+    let n = data.len()
+    loop {
+        let lo = if buf_lo < buf_hi { buf_lo } else { file_pos }
+        let got: u64 = 0
+        if buf_lo < buf_hi {
+            got = std.num.min(CHUNK_SIZE, buf_hi - buf_lo)
+            buf_lo += got
+        } else {
+            got = std.num.min(CHUNK_SIZE, n - file_pos)
+            file_pos += got
+            buf_lo = file_pos
+            buf_hi = file_pos
+        }
+        if got == 0 {
+            break
+        }
+        let hi = lo + got
+        if !ends_safely(data, lo, hi) {
+            let count: u64 = 0
+            loop {
+                let last = data[hi - 1]
+                if last == '\n' {
+                    count += 1
+                    if count >= 2 { break }
+                } else if !is_space(last) {
+                    count = 0
+                }
+                if hi - (lo + got) >= MAX_PEEK { break }
+                if buf_lo >= buf_hi {
+                    let fill = std.num.min(BUFIO_SIZE, n - file_pos)
+                    if fill == 0 { break }
+                    buf_lo = file_pos
+                    buf_hi = file_pos + fill
+                    file_pos += fill
+                }
+                buf_lo += 1
+                hi += 1
+            }
+        }
+        out.push((lo, hi))
+    }
+    out
+}
+
+priv fn ends_safely(data: [u8], lo: u64, hi: u64) -> bool {
+    if !is_space(data[hi - 1]) {
+        return false
+    }
+    let count: u64 = 0
+    let i = hi
+    while i > lo {
+        i -= 1
+        let c = data[i]
+        if c == '\n' {
+            count += 1
+            if count >= 2 { return true }
+        } else if !is_space(c) {
+            return false
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+test "chunk ranges jump to newlines as the byte-at-a-time reader steps" {
+    let seed: u64 = 7
+    for shape in 0..6 {
+        let text = std.bytes.Bytes.new()
+        let size: u64 = 100_000 + shape * 61_337
+        while text.len() < size {
+            seed = (seed * 1103515245 + 12345) % 2147483648
+            let r = (seed >> 8) % 1000
+            let c: u8 = if shape == 0 { 'x' } else if r < shape * 3 { '\n' } else if r < shape * 40 { ' ' } else { 'a' }
+            text.push_byte(c)
+        }
+        let b: [u8] = text.view_of()
+        assert chunk_ranges(b) == chunk_ranges_bytewise(b)
+    }
+}

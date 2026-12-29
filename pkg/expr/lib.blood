@@ -1,0 +1,27 @@
+/// An interpreter for the subset of the Expr language (github.com/expr-lang/expr v1.17.8) that
+/// betterleaks v2.0.3 uses in its `filter` and `prefilter` programs.
+///
+/// ```blood
+/// let prog = expr.compile(src, expr.CompileOptions {})?          // once per rule
+/// let env = expr.Env.new()                                         // per finding
+/// env.set_field_str(expr.F_SECRET, secret)
+/// env.set_attr_str("path", path)
+/// let skip = expr.eval_bool(prog, mut env, mut scratch, mut host)? // true: drop the finding
+/// let level = env.confidence()                                     // set by setConfidence
+/// ```
+namespace expr
+
+/// Check that `src` is syntactically valid Expr, without resolving names.
+pub fn check_syntax(src: str) fails { CompileError } {
+    let _ = parse_program(src)?
+}
+
+/// Compile a rule or global `filter` program.
+pub fn compile_filter(src: str) -> Program fails { CompileError } {
+    compile(src, CompileOptions {})?
+}
+
+/// Compile the global `prefilter` program (it sees only `attributes`).
+pub fn compile_prefilter(src: str) -> Program fails { CompileError } {
+    compile(src, CompileOptions { mode: .Prefilter })?
+}

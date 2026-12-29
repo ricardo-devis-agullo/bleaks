@@ -1,0 +1,387 @@
+namespace bleaks.config
+
+// Decoding the TOML schema of §1.1 as go-toml/v2 does with `DisallowUnknownFields()`: keys match
+// struct fields case-insensitively, the first type mismatch (in document order) is an error, and
+// unknown keys are collected over the whole document and reported together afterwards.
+
+/// Decode one configuration document without following `[extend]`.
+priv fn decode(text: str, path: str) -> Raw fails { ConfigError } {
+    let raw = decode_known(text, path)?
+    let unknown = unknown_fields(text)
+    if unknown.len() > 0 {
+        let list = std.text.join(unknown, ", ")
+        fail ConfigError { msg: in_file(path, "unknown configuration fields: $list: strict mode: fields in the document are missing in the target struct") }
+    }
+    raw
+}
+
+/// `decode` without the unknown-field check, for the embedded default configuration, which has
+/// none (a test checks it): the check parses the document a second time.
+priv fn decode_known(text: str, path: str) -> Raw fails { ConfigError } {
+    let doc = toml.parse(text) catch {
+        e => fail ConfigError { msg: in_file(path, "toml: ${e.msg} (line ${e.line}, column ${e.col})") }
+    }
+    let raw = Raw { config: Config { path: path.clone() } }
+    decode_top(doc, mut raw) catch { e => fail ConfigError { msg: in_file(path, e.msg) } }
+    raw
+}
+
+test "the embedded default configuration has no unknown fields" {
+    assert unknown_fields(DEFAULT_CONFIG).len() == 0
+}
+
+priv fn kind_name(v: toml.Value) -> str {
+    match v {
+        .Str { .. } => "string",
+        .Int { .. } => "integer",
+        .Float { .. } => "float",
+        .Bool { .. } => "boolean",
+        .DateTime { .. } => "datetime",
+        .Array { .. } => "array",
+        .Table { .. } => "table",
+    }
+}
+
+priv fn mismatch(v: toml.Value, owner: str, field: str, go_type: str) -> ConfigError {
+    ConfigError { msg: "toml: cannot decode TOML ${kind_name(v)} into struct field config.$owner.$field of type $go_type" }
+}
+
+priv fn as_str(v: toml.Value, owner: str, field: str) -> str fails { ConfigError } {
+    let .Str { v: s } = v else { fail mismatch(v, owner, field, "string") }
+    s.clone()
+}
+
+priv fn as_bool(v: toml.Value, owner: str, field: str) -> bool fails { ConfigError } {
+    let .Bool { v: b } = v else { fail mismatch(v, owner, field, "bool") }
+    b
+}
+
+priv fn as_int(v: toml.Value, owner: str, field: str) -> i64 fails { ConfigError } {
+    match v {
+        .Int { v: n } => n,
+        .Float { .. } => fail ConfigError { msg: "toml: float cannot be assigned to int" },
+        _ => fail mismatch(v, owner, field, "int"),
+    }
+}
+
+priv fn as_strs(v: toml.Value, owner: str, field: str) -> Vec<str> fails { ConfigError } {
+    let .Array { items } = v else { fail mismatch(v, owner, field, "[]string") }
+    let out: Vec<str> = []
+    for item in items {
+        let .Str { v: s } = item else { fail mismatch(item, owner, field, "[]string") }
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn as_str_map(v: toml.Value, owner: str, field: str) -> Map<str, str> fails { ConfigError } {
+    let .Table { entries } = v else { fail mismatch(v, owner, field, "map[string]string") }
+    let out: Map<str, str> = Map.new()
+    for e in entries {
+        let .Str { v: s } = e.value else { fail ConfigError { msg: "toml: cannot decode TOML ${kind_name(e.value)} into a Go value of type string" } }
+        out.insert(e.key.clone(), s.clone())
+    }
+    out
+}
+
+/// Check that `v` is an array of tables (an array-of-tables field).
+priv fn check_tables(v: toml.Value, owner: str, field: str, go_type: str) fails { ConfigError } {
+    let .Array { items } = v else { fail mismatch(v, owner, field, "[]$go_type") }
+    for item in items {
+        if !(item is .Table { .. }) {
+            fail mismatch(item, owner, field, go_type)
+        }
+    }
+}
+
+priv fn decode_top(doc: toml.Value, mut raw: Raw) fails { ConfigError } {
+    let .Table { entries } = doc else { return }
+    let o = "rawConfig"
+    for e in entries {
+        let k = ascii_lower(e.key)
+        if k == "title" {
+            raw.config.title = as_str(e.value, o, "Title")?
+        } else if k == "description" {
+            raw.config.description = as_str(e.value, o, "Description")?
+        } else if k == "minversion" {
+            raw.config.min_version = as_str(e.value, o, "MinVersion")?
+        } else if k == "prefilter" {
+            raw.config.prefilter = as_str(e.value, o, "PrefilterExpr")?
+        } else if k == "filter" {
+            raw.config.filter = as_str(e.value, o, "FilterExpr")?
+        } else if k == "extend" {
+            let .Table { entries: ext } = e.value else { fail mismatch(e.value, o, "Extend", "config.extendConfig") }
+            for x in ext {
+                let xk = ascii_lower(x.key)
+                if xk == "path" {
+                    raw.extend_path = as_str(x.value, "extendConfig", "Path")?
+                } else if xk == "usedefault" {
+                    raw.use_default = as_bool(x.value, "extendConfig", "UseDefault")?
+                } else if xk == "disabledrules" {
+                    raw.disabled_rules = as_strs(x.value, "extendConfig", "DisabledRules")?
+                }
+            }
+        } else if k == "rules" {
+            check_tables(e.value, o, "Rules", "config.Rule")?
+            let .Array { items } = e.value else { continue }
+            for t in items {
+                let .Table { entries } = t else { continue }
+                raw.config.rules.push(decode_rule(entries)?)
+            }
+        }
+    }
+}
+
+priv fn decode_rule(entries: Vec<toml.Entry>) -> Rule fails { ConfigError } {
+    let r = Rule { id: "" }
+    let o = "Rule"
+    for e in entries {
+        let k = ascii_lower(e.key)
+        if k == "id" {
+            r.id = as_str(e.value, o, "ID")?
+        } else if k == "description" {
+            r.description = as_str(e.value, o, "Description")?
+        } else if k == "valuegroup" {
+            r.value_group = as_int(e.value, o, "ValueGroup")?
+        } else if k == "regex" {
+            r.regex_source = as_str(e.value, o, "Regex")?
+        } else if k == "path" {
+            r.path_source = as_str(e.value, o, "Path")?
+        } else if k == "tags" {
+            r.tags = as_strs(e.value, o, "Tags")?
+        } else if k == "specificity" {
+            r.specificity = as_int(e.value, o, "Specificity")?
+        } else if k == "confidence" {
+            r.confidence = as_str(e.value, o, "Confidence")?
+        } else if k == "keywords" {
+            r.keywords = as_strs(e.value, o, "Keywords")?
+        } else if k == "components" {
+            check_tables(e.value, o, "Components", "config.Component")?
+            let .Array { items } = e.value else { continue }
+            for t in items {
+                let .Table { entries: ce } = t else { continue }
+                r.components.push(decode_component(ce)?)
+            }
+        } else if k == "skipreport" {
+            r.skip_report = as_bool(e.value, o, "SkipReport")?
+        } else if k == "validate" {
+            r.validate_expr = as_str(e.value, o, "ValidateExpr")?
+        } else if k == "analyze" {
+            r.analyze_expr = as_str(e.value, o, "AnalyzeExpr")?
+        } else if k == "revoke" {
+            r.revoke_expr = as_str(e.value, o, "RevokeExpr")?
+        } else if k == "filter" {
+            r.filter_expr = as_str(e.value, o, "FilterExpr")?
+        } else if k == "tests" {
+            check_tables(e.value, o, "Tests", "config.RuleTest")?
+            let .Array { items } = e.value else { continue }
+            for t in items {
+                let .Table { entries: te } = t else { continue }
+                r.tests.push(decode_test(te)?)
+            }
+        }
+    }
+    r
+}
+
+priv fn decode_component(entries: Vec<toml.Entry>) -> Component fails { ConfigError } {
+    let c = Component { rule_id: "" }
+    for e in entries {
+        let k = ascii_lower(e.key)
+        if k == "id" {
+            c.rule_id = as_str(e.value, "Component", "RuleID")?
+        } else if k == "optional" {
+            c.optional = as_bool(e.value, "Component", "Optional")?
+        } else if k == "within" {
+            c.within = as_str(e.value, "Component", "Within")?
+        }
+    }
+    c
+}
+
+priv fn decode_test(entries: Vec<toml.Entry>) -> RuleTest fails { ConfigError } {
+    let t = RuleTest {}
+    let o = "RuleTest"
+    for e in entries {
+        let k = ascii_lower(e.key)
+        if k == "name" {
+            t.name = as_str(e.value, o, "Name")?
+        } else if k == "mode" {
+            t.mode = as_str(e.value, o, "Mode")?
+        } else if k == "input" {
+            t.input = as_str(e.value, o, "Input")?
+        } else if k == "attributes" {
+            t.attributes = as_str_map(e.value, o, "Attributes")?
+        } else if k == "expect" {
+            let list: Vec<ExpectedFinding> = []
+            check_tables(e.value, o, "Expect", "config.ExpectedFinding")?
+            if e.value is .Array { items } {
+                for x in items {
+                    if x is .Table { entries: xe } {
+                        list.push(decode_expected(xe)?)
+                    }
+                }
+            }
+            t.expect = .Some(list)
+        }
+    }
+    t
+}
+
+priv fn decode_expected(entries: Vec<toml.Entry>) -> ExpectedFinding fails { ConfigError } {
+    let x = ExpectedFinding {}
+    let o = "ExpectedFinding"
+    for e in entries {
+        let k = ascii_lower(e.key)
+        if k == "rule" {
+            x.rule = as_str(e.value, o, "Rule")?
+        } else if k == "secret" {
+            x.secret = as_str(e.value, o, "Secret")?
+        } else if k == "captures" {
+            x.captures = as_str_map(e.value, o, "Captures")?
+        } else if k == "componentsets" {
+            let .Array { items } = e.value else { fail mismatch(e.value, o, "ComponentSets", "[]map[string]string") }
+            for item in items {
+                x.component_sets.push(as_str_map(item, o, "ComponentSets")?)
+            }
+        }
+    }
+    x
+}
+
+// ---- unknown fields ---------------------------------------------------------------------------
+
+/// Where a key may appear in the schema.
+@derive(Copy, std.Eq)
+priv enum Node {
+    Top
+    Extend
+    RuleNode
+    ComponentNode
+    TestNode
+    ExpectNode
+    /// A string map (`attributes`, `captures`, `componentSets`): any key is fine.
+    AnyKey
+    /// A scalar field: its contents are a type error, reported while decoding.
+    Leaf
+}
+
+priv fn child(n: Node, key: str) -> Option<Node> {
+    let k = ascii_lower(key)
+    match n {
+        .Top => {
+            if k == "title" || k == "description" || k == "minversion" || k == "prefilter" || k == "filter" { return .Some(.Leaf) }
+            if k == "extend" { return .Some(.Extend) }
+            if k == "rules" { return .Some(.RuleNode) }
+            .None
+        },
+        .Extend => {
+            if k == "path" || k == "usedefault" || k == "disabledrules" { .Some(.Leaf) } else { .None }
+        },
+        .RuleNode => {
+            for f in ["id", "description", "valuegroup", "regex", "path", "tags", "specificity", "confidence", "keywords", "skipreport", "validate", "analyze", "revoke", "filter"] {
+                if k == f { return .Some(.Leaf) }
+            }
+            if k == "components" { return .Some(.ComponentNode) }
+            if k == "tests" { return .Some(.TestNode) }
+            .None
+        },
+        .ComponentNode => {
+            if k == "id" || k == "optional" || k == "within" { .Some(.Leaf) } else { .None }
+        },
+        .TestNode => {
+            if k == "name" || k == "mode" || k == "input" { return .Some(.Leaf) }
+            if k == "attributes" { return .Some(.AnyKey) }
+            if k == "expect" { return .Some(.ExpectNode) }
+            .None
+        },
+        .ExpectNode => {
+            if k == "rule" || k == "secret" { return .Some(.Leaf) }
+            if k == "captures" || k == "componentsets" { return .Some(.AnyKey) }
+            .None
+        },
+        .AnyKey => .Some(.AnyKey),
+        .Leaf => .Some(.Leaf),
+    }
+}
+
+/// Every unknown key of the document as `dotted.path (line L, column C)`, in document order.
+priv fn unknown_fields(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = text
+    let .Ok(doc) = try toml.parse_cst_bytes_with(b, .V1_0) else { return out }
+    for sec in doc.sections {
+        let node = Node.Top
+        let path: Vec<str> = []
+        let skipped = false
+        for seg in sec.header_keys {
+            path.push(seg.name.clone())
+            if child(node, seg.name) is .Some(next) {
+                node = next
+            } else {
+                let at = if sec.header_keys.len() > 0 { sec.header_keys[0].span.start } else { 0 }
+                out.push(describe(text, path, at))
+                skipped = true
+                break
+            }
+        }
+        if skipped {
+            continue
+        }
+        for item in sec.items {
+            if item is .Entry { entry } {
+                check_entry(text, node, path, entry.keys, entry.value, mut out)
+            }
+        }
+    }
+    out
+}
+
+priv fn check_entry(text: str, node: Node, base: Vec<str>, keys: Vec<toml.KeySegment>, value: toml.CstValue, mut out: Vec<str>) {
+    let path = base.clone()
+    let n = node
+    for seg in keys {
+        path.push(seg.name.clone())
+        let .Some(next) = child(n, seg.name) else {
+            let at = if keys.len() > 0 { keys[0].span.start } else { 0 }
+            out.push(describe(text, path, at))
+            return
+        }
+        n = next
+    }
+    check_value(text, n, path, value, mut out)
+}
+
+priv fn check_value(text: str, node: Node, path: Vec<str>, value: toml.CstValue, mut out: Vec<str>) {
+    match value {
+        .InlineTable { table } => {
+            for e in table.entries {
+                check_entry(text, node, path, e.keys, e.value, mut out)
+            }
+        },
+        .Array { arr } => {
+            for item in arr.items {
+                if item.value is .InlineTable { .. } {
+                    check_value(text, node, path, item.value, mut out)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn describe(text: str, path: Vec<str>, at: u64) -> str {
+    let b: [u8] = text
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..std.num.min(at, b.len()) {
+        if b[i] == '\n' {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+    }
+    "${std.text.join(path, ".")} (line $line, column $col)"
+}
+

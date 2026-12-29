@@ -1,0 +1,652 @@
+namespace bleaks.sources.history
+
+// A read-only Git object store: pack indexes (v2) and packs (v2/v3, OFS and REF deltas),
+// loose objects and alternates, read without running `git`, as betterleaks'
+// sources/gogit storage does. Pack contents are loaded once and shared read-only by every
+// worker; each worker resolves objects through its own `ObjectReader` cache.
+
+/// A Git object ID: SHA-1 (20 bytes) or SHA-256 (32 bytes), packed big-endian into four
+/// words so that ordering follows byte order. Unused trailing bytes are zero.
+@derive(Copy, Eq, Hash, Ord, std.Default)
+pub struct Oid {
+    pub w0: u64
+    pub w1: u64
+    pub w2: u64
+    pub w3: u64
+}
+
+pub fn Oid.zero() -> Oid { Oid { w0: 0, w1: 0, w2: 0, w3: 0 } }
+
+pub fn Oid.is_zero(id: Oid) -> bool { id.w0 == 0 && id.w1 == 0 && id.w2 == 0 && id.w3 == 0 }
+
+/// The ID stored as `width` raw bytes at `b[at..]`.
+pub fn Oid.from_raw(b: [u8], at: u64, width: u64) -> Oid {
+    let w0 = std.bytes.load_u64_be(b, at)
+    let w1 = std.bytes.load_u64_be(b, at + 8)
+    if width == 20 {
+        let w2 = std.bytes.load_u32_be(b, at + 16).to_u64() << 32
+        return Oid { w0, w1, w2, w3: 0 }
+    }
+    Oid { w0, w1, w2: std.bytes.load_u64_be(b, at + 16), w3: std.bytes.load_u64_be(b, at + 24) }
+}
+
+priv fn hex_digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' {
+        return (c - '0').to_u64()
+    }
+    if c >= 'a' && c <= 'f' {
+        return (c - 'a' + 10).to_u64()
+    }
+    if c >= 'A' && c <= 'F' {
+        return (c - 'A' + 10).to_u64()
+    }
+    16
+}
+
+/// Whether `s` is `n` hex digits.
+pub fn is_hex(s: [u8], n: u64) -> bool {
+    if s.len() != n {
+        return false
+    }
+    for c in s {
+        if hex_digit(c) > 15 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse up to 64 hex digits (an odd count is padded with a zero nibble); `.None` when a
+/// byte is not a hex digit.
+pub fn Oid.parse_hex(s: [u8]) -> Option<Oid> {
+    if s.len() > 64 {
+        return .None
+    }
+    let words: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..s.len() {
+        let v = hex_digit(s[i])
+        if v > 15 {
+            return .None
+        }
+        let w = i / 16
+        let shift = (15 - (i % 16)) * 4
+        words[w] = words[w] | (v << shift)
+    }
+    .Some(Oid { w0: words[0], w1: words[1], w2: words[2], w3: words[3] })
+}
+
+priv const HEX: str = "0123456789abcdef"
+
+/// The lowercase hex spelling of the first `width` bytes.
+pub fn Oid.hex(id: Oid, width: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(width * 2)
+    let hb: [u8] = HEX
+    let words: [u64; 4] = [id.w0, id.w1, id.w2, id.w3]
+    for i in 0..width * 2 {
+        let w = words[i / 16]
+        let shift = (15 - (i % 16)) * 4
+        out.push_byte(hb[((w >> shift) & 15)])
+    }
+    out.to_str() ?? ""
+}
+
+/// The byte `i` of the ID.
+pub fn Oid.byte(id: Oid, i: u64) -> u8 {
+    let words: [u64; 4] = [id.w0, id.w1, id.w2, id.w3]
+    ((words[i / 8] >> ((7 - (i % 8)) * 8)) & 0xFF).to_u8()
+}
+
+/// Object kinds, numbered as in pack headers.
+@derive(Copy, std.Eq, std.Show)
+pub enum ObjectKind {
+    Commit
+    Tree
+    Blob
+    Tag
+}
+
+pub fn ObjectKind.from_code(code: u64) -> Option<ObjectKind> {
+    if code == 1 {
+        .Some(.Commit)
+    } else if code == 2 {
+        .Some(.Tree)
+    } else if code == 3 {
+        .Some(.Blob)
+    } else if code == 4 {
+        .Some(.Tag)
+    } else {
+        .None
+    }
+}
+
+pub fn ObjectKind.from_name(name: [u8]) -> Option<ObjectKind> {
+    if std.bytes.eq(name, "commit") {
+        .Some(.Commit)
+    } else if std.bytes.eq(name, "tree") {
+        .Some(.Tree)
+    } else if std.bytes.eq(name, "blob") {
+        .Some(.Blob)
+    } else if std.bytes.eq(name, "tag") {
+        .Some(.Tag)
+    } else {
+        .None
+    }
+}
+
+/// Why history could not be read.
+@derive(std.Eq, std.Show)
+pub enum HistoryError {
+    /// A file could not be read.
+    Io { msg: str }
+    /// The repository data is malformed.
+    Corrupt { msg: str }
+    /// An object, reference or revision does not exist.
+    Missing { msg: str }
+    /// Content over a configured limit (betterleaks' `limitError`): skipped with a warning.
+    Limit { msg: str }
+    /// Invalid options.
+    Invalid { msg: str }
+}
+
+pub fn HistoryError.message(e: HistoryError) -> str {
+    match e {
+        .Io { msg } => msg.clone(),
+        .Corrupt { msg } => msg.clone(),
+        .Missing { msg } => msg.clone(),
+        .Limit { msg } => msg.clone(),
+        .Invalid { msg } => msg.clone(),
+    }
+}
+
+/// One `.idx`/`.pack` pair, fully loaded.
+pub struct Pack {
+    priv idx: Vec<u8>
+    priv data: Vec<u8>
+    priv count: u64
+    /// Offsets of the sorted hash, CRC and offset tables in `idx`.
+    priv hashes_at: u64
+    priv offsets_at: u64
+    priv large_at: u64
+}
+
+/// The object directories of a repository.
+pub struct Store {
+    priv width: u64
+    priv packs: Vec<Pack> = []
+    /// Object directories for loose objects: the repository's own, then alternates.
+    priv loose_dirs: Vec<str> = []
+}
+
+pub fn Store.width(s: Store) -> u64 { s.width }
+
+priv fn io_error(what: str) -> HistoryError { HistoryError.Io { msg: what.clone() } }
+
+priv fn corrupt(what: str) -> HistoryError { HistoryError.Corrupt { msg: what.clone() } }
+
+/// Parse a v2 pack index.
+priv fn Pack.open(move idx: Vec<u8>, move data: Vec<u8>, width: u64, name: str) -> Pack fails { HistoryError } {
+    if idx.len() < 8 + 1024 || idx[0] != 0xFF || idx[1] != 't' || idx[2] != 'O' || idx[3] != 'c' {
+        fail corrupt("unsupported pack index $name")
+    }
+    if std.bytes.load_u32_be(idx, 4) != 2 {
+        fail corrupt("unsupported pack index version in $name")
+    }
+    let count = std.bytes.load_u32_be(idx, 8 + 255 * 4).to_u64()
+    let hashes_at: u64 = 8 + 1024
+    let crc_at = hashes_at + count * width
+    let offsets_at = crc_at + count * 4
+    let large_at = offsets_at + count * 4
+    if large_at > idx.len() {
+        fail corrupt("truncated pack index $name")
+    }
+    if data.len() < 12 || data[0] != 'P' || data[1] != 'A' || data[2] != 'C' || data[3] != 'K' {
+        fail corrupt("bad pack header in $name")
+    }
+    Pack { idx, data, count, hashes_at, offsets_at, large_at }
+}
+
+priv fn Pack.oid_at(p: Pack, i: u64, width: u64) -> Oid { Oid.from_raw(p.idx, p.hashes_at + i * width, width) }
+
+/// The pack offset of entry `i`.
+priv fn Pack.offset_at(p: Pack, i: u64) -> u64 {
+    let v = std.bytes.load_u32_be(p.idx, p.offsets_at + i * 4).to_u64()
+    if (v & 0x8000_0000) == 0 {
+        return v
+    }
+    std.bytes.load_u64_be(p.idx, p.large_at + (v & 0x7FFF_FFFF) * 8)
+}
+
+/// The pack offset of `id`, if this pack has it.
+priv fn Pack.find(p: Pack, id: Oid, width: u64) -> Option<u64> {
+    let first = id.byte(0).to_u64()
+    let lo = if first == 0 { 0 } else { std.bytes.load_u32_be(p.idx, 8 + (first - 1) * 4).to_u64() }
+    let hi = std.bytes.load_u32_be(p.idx, 8 + first * 4).to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = p.oid_at(mid, width)
+        if c == id {
+            return .Some(p.offset_at(mid))
+        }
+        if c < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// Open the object store under `objects_dir` (packs, loose objects and alternates).
+pub fn Store.open(objects_dir: str, width: u64) -> Store needs { std.sys.Fs } fails { HistoryError } {
+    let s = Store { width }
+    let seen: Set<str> = Set.new()
+    let pending: Vec<str> = [objects_dir.clone()]
+    while pending.len() > 0 {
+        let dir = pending.pop() ?? ""
+        if seen.contains(dir) {
+            continue
+        }
+        seen.insert(dir.clone())
+        s.add_dir(dir)?
+        let alt_path = std.path.join(dir, "info/alternates")
+        if (std.sys.Fs.exists(alt_path) ?? false) {
+            let text = std.sys.Fs.read_text(alt_path) catch { _ => "" }
+            let alts: Vec<str> = []
+            for line in text.lines() {
+                let l = line.trim()
+                if l.is_empty() || l.starts_with("#") {
+                    continue
+                }
+                alts.push(if std.path.is_abs(l) { l.clone() } else { std.path.normalize(std.path.join(dir, l)) })
+            }
+            let i = alts.len()
+            while i > 0 {
+                i -= 1
+                pending.push(alts[i].clone())
+            }
+        }
+    }
+    s
+}
+
+priv fn Store.add_dir(mut s: Store, dir: str) needs { std.sys.Fs } fails { HistoryError } {
+    s.loose_dirs.push(dir.clone())
+    let pack_dir = std.path.join(dir, "pack")
+    if !(std.sys.Fs.exists(pack_dir) ?? false) {
+        return
+    }
+    let entries = std.sys.Fs.list(pack_dir) catch { _ => fail io_error("cannot list $pack_dir") }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".idx") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    for name in names {
+        let base = name[..name.len() - 4]
+        let pack_path = std.path.join(pack_dir, "${base}.pack")
+        if !(std.sys.Fs.exists(pack_path) ?? false) {
+            continue
+        }
+        let idx_path = std.path.join(pack_dir, name)
+        let idx = std.sys.Fs.read(idx_path) catch { _ => fail io_error("cannot read $idx_path") }
+        let data = std.sys.Fs.read(pack_path) catch { _ => fail io_error("cannot read $pack_path") }
+        s.packs.push(Pack.open(move idx, move data, s.width, idx_path)?)
+    }
+}
+
+/// Where an object lives.
+@derive(Copy)
+priv enum Location {
+    Packed { pack: u64, offset: u64 }
+    Loose { dir: u64 }
+}
+
+priv fn loose_path(dir: str, id: Oid, width: u64) -> str {
+    let h = id.hex(width)
+    std.path.join(dir, "${h[..2]}/${h[2..]}")
+}
+
+priv fn Store.locate(s: Store, id: Oid) -> Option<Location> needs { std.sys.Fs } {
+    for i in 0..s.packs.len() {
+        if s.packs[i].find(id, s.width) is .Some(off) {
+            return .Some(.Packed { pack: i, offset: off })
+        }
+    }
+    for i in 0..s.loose_dirs.len() {
+        if std.sys.Fs.exists(loose_path(s.loose_dirs[i], id, s.width)) ?? false {
+            return .Some(.Loose { dir: i })
+        }
+    }
+    .None
+}
+
+/// Every object ID whose hex spelling starts with `prefix` (lowercase), packed and loose.
+pub fn Store.ids_with_prefix(s: Store, prefix: str) -> Vec<Oid> needs { std.sys.Fs } {
+    let out: Vec<Oid> = []
+    let seen: Set<Oid> = Set.new()
+    let pb: [u8] = prefix
+    for p in s.packs {
+        for i in 0..p.count {
+            let id = p.oid_at(i, s.width)
+            if id.hex(s.width).starts_with(prefix) && seen.insert(id) {
+                out.push(id)
+            }
+        }
+    }
+    if pb.len() >= 2 {
+        for dir in s.loose_dirs {
+            let first2 = prefix[..2].clone()
+            let sub = std.path.join(dir, first2)
+            let entries = std.sys.Fs.list(sub) catch { _ => [] }
+            for e in entries {
+                let full = "${prefix[..2]}${e.name}"
+                if full.starts_with(prefix) && is_hex(full, s.width * 2) {
+                    if Oid.parse_hex(full) is .Some(id) {
+                        if seen.insert(id) {
+                            out.push(id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// An object's kind and content.
+pub struct Object {
+    pub kind: ObjectKind
+    pub data: Vec<u8>
+}
+
+/// A cached resolved object.
+priv struct CacheSlot {
+    priv key: u64 = std.u64.MAX
+    priv kind: ObjectKind = .Blob
+    priv data: Vec<u8> = []
+}
+
+priv const CACHE_SLOTS: u64 = 4096
+
+/// Bytes of resolved objects each worker keeps cached.
+pub const READER_BUDGET: u64 = 48 << 20
+
+/// A worker's object reader: inflate scratch and a direct-mapped cache of resolved pack
+/// entries (delta bases and recently read objects), bounded in bytes.
+pub struct ObjectReader {
+    priv slots: Vec<CacheSlot> = []
+    priv bytes: u64 = 0
+    pub budget: u64 = READER_BUDGET
+    priv scratch: std.compress.deflate.InflateScratch
+}
+
+pub fn ObjectReader.new() -> ObjectReader { ObjectReader { scratch: std.compress.deflate.InflateScratch.new() } }
+
+priv fn cache_key(pack: u64, offset: u64) -> u64 { (pack << 48) | offset }
+
+@overflow(wrap)
+priv fn slot_of(key: u64) -> u64 { ((key * 0x9E3779B97F4A7C15) >> 52) % CACHE_SLOTS }
+
+priv fn ObjectReader.cached(r: ObjectReader, key: u64) -> bool {
+    if r.slots.len() == 0 {
+        return false
+    }
+    r.slots[slot_of(key)].key == key
+}
+
+priv fn ObjectReader.put(mut r: ObjectReader, key: u64, kind: ObjectKind, data: [u8]) {
+    if data.len() > r.budget / 4 {
+        return
+    }
+    if r.slots.len() == 0 {
+        for _ in 0..CACHE_SLOTS {
+            r.slots.push(CacheSlot {})
+        }
+    }
+    let i = slot_of(key)
+    r.bytes -= r.slots[i].data.len()
+    if r.bytes + data.len() > r.budget {
+        // Evict everything; resolution restarts from the packs.
+        for j in 0..r.slots.len() {
+            r.slots[j].key = std.u64.MAX
+            r.slots[j].data = []
+        }
+        r.bytes = 0
+    }
+    r.slots[i].key = key
+    r.slots[i].kind = kind
+    r.slots[i].data = data.to_vec()
+    r.bytes += data.len()
+}
+
+/// A parsed pack entry header.
+@derive(Copy)
+priv struct Entry {
+    code: u64
+    size: u64
+    body: u64
+    base_offset: u64
+    base_id: Oid
+}
+
+priv fn Pack.entry(p: Pack, offset: u64, width: u64) -> Entry fails { HistoryError } {
+    let d = p.data
+    let at = offset
+    if at >= d.len() {
+        fail corrupt("pack offset out of range")
+    }
+    let c = d[at]
+    at += 1
+    let code = ((c >> 4) & 7).to_u64()
+    let size = (c & 15).to_u64()
+    let shift: u64 = 4
+    while (c & 0x80) != 0 {
+        if at >= d.len() || shift > 60 {
+            fail corrupt("bad pack entry header")
+        }
+        c = d[at]
+        at += 1
+        size = size | ((c & 0x7F).to_u64() << shift)
+        shift += 7
+    }
+    if code == 6 {
+        if at >= d.len() {
+            fail corrupt("bad pack delta offset")
+        }
+        let b = d[at]
+        at += 1
+        let neg = (b & 0x7F).to_u64()
+        while (b & 0x80) != 0 {
+            if at >= d.len() || neg > (1 << 56) {
+                fail corrupt("bad pack delta offset")
+            }
+            b = d[at]
+            at += 1
+            neg = ((neg + 1) << 7) | (b & 0x7F).to_u64()
+        }
+        if neg == 0 || neg > offset {
+            fail corrupt("bad pack delta offset")
+        }
+        return Entry { code, size, body: at, base_offset: offset - neg, base_id: Oid.zero() }
+    }
+    if code == 7 {
+        if at + width > d.len() {
+            fail corrupt("bad pack delta base")
+        }
+        return Entry { code, size, body: at + width, base_offset: 0, base_id: Oid.from_raw(d, at, width) }
+    }
+    if code < 1 || code > 4 {
+        fail corrupt("bad pack entry type")
+    }
+    Entry { code, size, body: at, base_offset: 0, base_id: Oid.zero() }
+}
+
+priv fn ObjectReader.inflate(mut r: ObjectReader, input: [u8], size: u64, mut out: Vec<u8>) fails { HistoryError } {
+    out.clear()
+    let options = std.compress.deflate.Options { max_out: size, max_blocks: std.u64.MAX, size_hint: size }
+    std.compress.deflate.inflate_zlib_consumed_with_scratch_into(input, options, mut r.scratch, mut out) catch {
+        e => fail corrupt("bad zlib stream: ${std.text.show(e)}")
+    }
+    if out.len() != size {
+        fail corrupt("inflated size mismatch")
+    }
+}
+
+priv fn read_varint(d: [u8], mut at: u64) -> u64 fails { HistoryError } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if at >= d.len() || shift > 63 {
+            fail corrupt("bad delta header")
+        }
+        let b = d[at]
+        at += 1
+        v = v | ((b & 0x7F).to_u64() << shift)
+        if (b & 0x80) == 0 {
+            return v
+        }
+        shift += 7
+    }
+}
+
+/// Apply a Git delta to `base`.
+pub fn apply_delta(base: [u8], delta: [u8], mut out: Vec<u8>) fails { HistoryError } {
+    out.clear()
+    let at: u64 = 0
+    let src_len = read_varint(delta, mut at)?
+    if src_len != base.len() {
+        fail corrupt("delta base size mismatch")
+    }
+    let dst_len = read_varint(delta, mut at)?
+    out.reserve(dst_len)
+    while at < delta.len() {
+        let cmd = delta[at]
+        at += 1
+        if (cmd & 0x80) != 0 {
+            let off: u64 = 0
+            let size: u64 = 0
+            if (cmd & 1) != 0 && at < delta.len() {
+                off = off | delta[at].to_u64()
+                at += 1
+            }
+            if (cmd & 2) != 0 && at < delta.len() {
+                off = off | (delta[at].to_u64() << 8)
+                at += 1
+            }
+            if (cmd & 4) != 0 && at < delta.len() {
+                off = off | (delta[at].to_u64() << 16)
+                at += 1
+            }
+            if (cmd & 8) != 0 && at < delta.len() {
+                off = off | (delta[at].to_u64() << 24)
+                at += 1
+            }
+            if (cmd & 16) != 0 && at < delta.len() {
+                size = size | delta[at].to_u64()
+                at += 1
+            }
+            if (cmd & 32) != 0 && at < delta.len() {
+                size = size | (delta[at].to_u64() << 8)
+                at += 1
+            }
+            if (cmd & 64) != 0 && at < delta.len() {
+                size = size | (delta[at].to_u64() << 16)
+                at += 1
+            }
+            if size == 0 {
+                size = 0x10000
+            }
+            if off > base.len() || size > base.len() - off {
+                fail corrupt("delta copy out of range")
+            }
+            out.push_bytes(base[off..off + size])
+        } else if cmd != 0 {
+            let n = cmd.to_u64()
+            if n > delta.len() - at {
+                fail corrupt("delta insert out of range")
+            }
+            out.push_bytes(delta[at..at + n])
+            at += n
+        } else {
+            fail corrupt("bad delta opcode")
+        }
+    }
+    if out.len() != dst_len {
+        fail corrupt("delta result size mismatch")
+    }
+}
+
+/// Read the pack entry at `offset`, resolving deltas through the cache.
+priv fn ObjectReader.read_packed(mut r: ObjectReader, s: Store, pack: u64, offset: u64, depth: u64) -> Object needs { std.sys.Fs } fails { HistoryError } {
+    if depth > 10_000 {
+        fail corrupt("delta chain too long")
+    }
+    let key = cache_key(pack, offset)
+    if r.cached(key) {
+        let slot = r.slots[slot_of(key)]
+        return Object { kind: slot.kind, data: slot.data.clone() }
+    }
+    let p = s.packs[pack]
+    let e = p.entry(offset, s.width)?
+    if e.code >= 1 && e.code <= 4 {
+        let out: Vec<u8> = []
+        r.inflate(p.data[e.body..], e.size, mut out)?
+        let kind = ObjectKind.from_code(e.code) ?? .Blob
+        r.put(key, kind, out)
+        return Object { kind, data: out }
+    }
+    let delta: Vec<u8> = []
+    r.inflate(p.data[e.body..], e.size, mut delta)?
+    let base = if e.code == 6 {
+        r.read_packed(s, pack, e.base_offset, depth + 1)?
+    } else {
+        r.read_id(s, e.base_id, depth + 1)?
+    }
+    let out: Vec<u8> = []
+    apply_delta(base.data, delta, mut out)?
+    r.put(key, base.kind, out)
+    Object { kind: base.kind, data: out }
+}
+
+priv fn ObjectReader.read_loose(mut r: ObjectReader, s: Store, dir: u64, id: Oid) -> Object needs { std.sys.Fs } fails { HistoryError } {
+    let path = loose_path(s.loose_dirs[dir], id, s.width)
+    let raw = std.sys.Fs.read(path) catch { _ => fail io_error("cannot read $path") }
+    let out: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: std.u64.MAX, max_blocks: std.u64.MAX, size_hint: raw.len() * 4 }
+    std.compress.deflate.inflate_zlib_with_scratch_into(raw, options, mut r.scratch, mut out) catch {
+        _ => fail corrupt("bad loose object $path")
+    }
+    let sp = std.bytes.find_byte(out, 0, out.len(), ' ')
+    let nul = std.bytes.find_byte(out, 0, out.len(), 0)
+    if sp >= nul || nul >= out.len() {
+        fail corrupt("bad loose object header $path")
+    }
+    let .Some(kind) = ObjectKind.from_name(out[..sp]) else { fail corrupt("bad loose object type $path") }
+    let size_at = sp + 1
+    let size = std.bytes.parse_u64(out[..nul], 10, mut size_at) catch { _ => fail corrupt("bad loose object size $path") }
+    if size != out.len() - nul - 1 {
+        fail corrupt("loose object size mismatch $path")
+    }
+    Object { kind, data: out[nul + 1..].to_vec() }
+}
+
+priv fn ObjectReader.read_id(mut r: ObjectReader, s: Store, id: Oid, depth: u64) -> Object needs { std.sys.Fs } fails { HistoryError } {
+    match s.locate(id) {
+        .Some(.Packed { pack, offset }) => r.read_packed(s, pack, offset, depth)?,
+        .Some(.Loose { dir }) => r.read_loose(s, dir, id)?,
+        .None => fail HistoryError.Missing { msg: "object not found: ${id.hex(s.width)}" },
+    }
+}
+
+/// Read object `id`.
+pub fn ObjectReader.read(mut r: ObjectReader, s: Store, id: Oid) -> Object needs { std.sys.Fs } fails { HistoryError } {
+    r.read_id(s, id, 0)?
+}
+
+/// The kind and size of object `id` without resolving deltas fully when it is packed whole.
+pub fn ObjectReader.kind_of(mut r: ObjectReader, s: Store, id: Oid) -> ObjectKind needs { std.sys.Fs } fails { HistoryError } {
+    let o = r.read(s, id)?
+    o.kind
+}

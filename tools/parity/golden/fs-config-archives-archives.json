@@ -1,0 +1,823 @@
+{
+ "schema_version": "1",
+ "findings": [
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files.tar.xz!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files.tar!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files.tar!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files/main.go.gz",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files.zip!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files.tar.xz!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files.zip!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files/main.go.zst",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files.7z!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files.7z!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files.tar!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files.tar!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files.tar.zst!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files.tar.zst!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files.zip!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/files/main.go.xz",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files.zip!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files.7z!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files.7z!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files.tar.zst!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files.tar.zst!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files/main.go.xz",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files/main.go.zst",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files/main.go.gz",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files.tar.xz!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ },
+ {
+  "rule_id": "aws-access-key",
+  "rule_hash": "dcb7a37f852743fd280eebcdbfb0a043dbbe53080d52c09ec62845db49563cc1",
+  "description": "AWS Access Key",
+  "confidence": "",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "../testdata/archives/nested.tar.gz!archives/files.tar.xz!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  },
+  "tags": [
+   "key",
+   "AWS"
+  ]
+ }
+]
+,
+ "scan": {
+  "state": "complete",
+  "source": {
+   "type": "filesystem",
+   "targets": [
+    "../testdata/archives"
+   ]
+  },
+  "started": "2026-12-29T09:16:21.611236Z",
+  "finished": "2026-12-29T09:16:21.627089Z",
+  "betterleaks_version": "2.0.3",
+  "config_hash": "2f68f2f40b47187f28044df9080797ae0db4dec67837ea80f7c5efc6a631fed3",
+  "bytes_scanned": 9138,
+  "num_findings": 30,
+  "confidence_counts": {
+   "high": 0,
+   "medium": 0,
+   "low": 0,
+   "none": 30,
+   "other": 0
+  },
+  "severity_counts": {
+   "high": 0,
+   "medium": 0,
+   "unknown": 0,
+   "none": 30
+  },
+  "status_counts": {
+   "valid": 0,
+   "invalid": 0,
+   "revoked": 0,
+   "needs_validation": 0,
+   "unknown": 0,
+   "error": 0,
+   "none": 30
+  }
+ }
+}

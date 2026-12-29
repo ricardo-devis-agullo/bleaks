@@ -1,0 +1,423 @@
+namespace bleaks.codec
+
+// Ported from betterleaks internal/codec/decoder_test.go.
+
+priv fn full_decode(data: str) -> str {
+    let chain = Chain.new()
+    let current = data.clone()
+    loop {
+        let .Some(next) = chain.decode(current) else { return current }
+        current = next
+    }
+}
+
+/// Go `url.PathEscape`.
+priv fn path_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits: [u8] = "0123456789ABCDEF"
+    let b: [u8] = s
+    for c in b {
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~' || c == '$' || c == '&' || c == '+' || c == ':' || c == '=' || c == '@'
+        if keep {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits[(c >> 4).to_u64()])
+            out.push_byte(digits[(c & 15).to_u64()])
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits: [u8] = "0123456789abcdef"
+    let b: [u8] = s
+    for c in b {
+        out.push_byte(digits[(c >> 4).to_u64()])
+        out.push_byte(digits[(c & 15).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+test "decode" {
+    let cases: Vec<(str, str)> = [
+        ("bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q=", "longer-encoded-secret-test"),
+        ("token: bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q=", "token: longer-encoded-secret-test"),
+        ("", ""),
+        ("some-encoded-secret=dGVzdC1zZWNyZXQtdmFsdWU=", "some-encoded-secret=test-secret-value"),
+        ("some-encoded-secret=\"bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q=\"", "some-encoded-secret=\"longer-encoded-secret-test\""),
+        ("Many substrings in this slack message could be base64 decoded\n\t\t\t\tbut only dGhpcyBlbmNhcHN1bGF0ZWQgc2VjcmV0 should be decoded.", "Many substrings in this slack message could be base64 decoded\n\t\t\t\tbut only this encapsulated secret should be decoded."),
+        ("bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q", "longer-encoded-secret-test"),
+        ("token: bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q", "token: longer-encoded-secret-test"),
+        ("some-encoded-secret=\"bG9uZ2VyLWVuY29kZWQtc2VjcmV0LXRlc3Q\"", "some-encoded-secret=\"longer-encoded-secret-test\""),
+        ("Z2l0bGVha3M-PmZpbmRzLXNlY3JldHM", "gitleaks>>finds-secrets"),
+        ("YjY0dXJsc2FmZS10ZXN0LXNlY3JldC11bmRlcnNjb3Jlcz8_", "b64urlsafe-test-secret-underscores??"),
+        ("YmV0dGVybGVha3M-PmZpbmRzLXNlY3JldHM=", "betterleaks>>finds-secrets"),
+        ("YmV0dGVybGVha3M+PmZpbmRzLXNlY3JldHM", "betterleaks>>finds-secrets"),
+        ("a3d3fa7c2bb99e469ba55e5834ce79ee4853a8a3", "a3d3fa7c2bb99e469ba55e5834ce79ee4853a8a3"),
+        ("secret%3D%22q%24%21%40%23%24%25%5E%26%2A%28%20asdf%22", "secret=\"q$!@#$%^&*( asdf\""),
+        ("secret=\"466973684D617048756E6B79212121363334\"", "secret=\"FishMapHunky!!!634\""),
+        ("secret=U+0061 U+0062 U+0063 U+0064 U+0065 U+0066", "secret=abcdef"),
+        ("secret=\\\\u0068\\\\u0065\\\\u006c\\\\u006c\\\\u006f\\\\u0020\\\\u0077\\\\u006f\\\\u0072\\\\u006c\\\\u0064\\\\u0020\\\\u0064\\\\u0075\\\\u0064\\\\u0065", "secret=hello world dude"),
+        ("secret=\\u0068\\u0065\\u006c\\u006c\\u006f\\u0020\\u0077\\u006f\\u0072\\u006c\\u0064 6C6F76656C792070656F706C65206F66206561727468", "secret=hello world lovely people of earth"),
+    ]
+    for c in cases {
+        assert full_decode(c.0) == c.1
+        assert full_decode(path_escape(c.0)) == c.1
+        assert full_decode(hex_encode(c.0)) == c.1
+    }
+}
+
+priv fn spans(input: str) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for m in encoding_matches(input) {
+        out.push((m.kind, m.start, m.end))
+    }
+    out
+}
+
+test "encoding match boundaries" {
+    let prefixes: Vec<str> = [""]
+    for offset in 0..32 {
+        let p = ""
+        for _k in 0..4 { p.push("abc!def\u{1a}") }
+        for _k in 0..offset { p.push("!") }
+        prefixes.push(p)
+    }
+    let cases: Vec<(str, Vec<(u64, u64, u64)>)> = [
+        ("", []),
+        ("plain text", []),
+        ("YWJjZGVmZ2hpamts%41", [(PERCENT_KIND, 16, 19)]),
+        ("%41YWJjZGVmZ2hpamts", [(PERCENT_KIND, 0, 3)]),
+        ("%41!YWJjZGVmZ2hpamts", [(PERCENT_KIND, 0, 3), (BASE64_KIND, 4, 20)]),
+        ("YWJjZGVmZ2hpamts=cXJzdHV2d3h5ekFC=", [(BASE64_KIND, 0, 17), (BASE64_KIND, 17, 34)]),
+        ("abcU+0041 ", []),
+        ("YWJjZGVmZ2hpamt", []),
+        ("YWJjZGVmZ2hpamts", [(BASE64_KIND, 0, 16)]),
+        ("41414141414141414141414141414141", [(HEX_KIND, 0, 32)]),
+        ("\\u0041\\u0042 ", [(UNICODE_KIND, 0, 12)]),
+        ("%41YWJjZGVmZ2hpamts=cXJzdHV2d3h5ekFC=!U+0041", [(PERCENT_KIND, 0, 3), (BASE64_KIND, 20, 37), (UNICODE_KIND, 38, 44)]),
+    ]
+    for c in cases {
+        for p in prefixes {
+            let got = spans("$p${c.0}")
+            assert got.len() == c.1.len()
+            for i in 0..got.len() {
+                let w = c.1[i]
+                assert got[i] == (w.0, w.1 + p.len(), w.2 + p.len())
+            }
+        }
+    }
+}
+
+/// The tokenizer without skipping: SPEC §4.2's semantic model, one byte at a time.
+priv fn reference_matches(data: str) -> Vec<Candidate> {
+    let b: [u8] = data
+    let n = b.len()
+    let all: Vec<Candidate> = []
+    let i: u64 = 0
+    while i < n {
+        let c = b[i]
+        if c == '%' && i + 2 < n && is_hex(b[i + 1]) && is_hex(b[i + 2]) {
+            let last = i + 3
+            let j = i + 3
+            while j < n && b[j] != '\n' {
+                if b[j] == '%' && j + 2 < n && is_hex(b[j + 1]) && is_hex(b[j + 2]) {
+                    last = j + 3
+                }
+                j += 1
+            }
+            all.push(Candidate { kind: PERCENT_KIND, start: i, end: last })
+            i = last
+            continue
+        }
+        if c == 'U' && i + 5 < n && b[i + 1] == '+' && hex4(b, i + 2) {
+            let after = i + 6
+            if after >= n || is_space(b[after]) {
+                let end = after
+                let j = after
+                while j < n && is_space(b[j]) {
+                    let ws = j
+                    while ws < n && is_space(b[ws]) { ws += 1 }
+                    if ws + 5 < n && b[ws] == 'U' && b[ws + 1] == '+' && hex4(b, ws + 2) {
+                        let next = ws + 6
+                        if next >= n || is_space(b[next]) {
+                            end = next
+                            j = next
+                            continue
+                        }
+                    }
+                    break
+                }
+                all.push(Candidate { kind: UNICODE_KIND, start: i, end })
+                i = end
+                continue
+            }
+        }
+        if c == '\\' {
+            let end: u64 = 0
+            if i + 7 < n && b[i + 1] == '\\' && (b[i + 2] == 'u' || b[i + 2] == 'U') && hex4(b, i + 3) {
+                end = escapes_end(b, i + 7)
+            } else if i + 5 < n && (b[i + 1] == 'u' || b[i + 1] == 'U') && hex4(b, i + 2) {
+                end = escapes_end(b, i + 6)
+            }
+            if end > 0 {
+                all.push(Candidate { kind: UNICODE_KIND, start: i, end })
+                i = end
+                continue
+            }
+        }
+        if is_b64(c) {
+            let start = i
+            let all_hex = is_hex(c)
+            i += 1
+            if all_hex {
+                while i < n && is_hex(b[i]) { i += 1 }
+            }
+            if i < n && is_b64(b[i]) {
+                all_hex = false
+                while i < n && is_b64(b[i]) { i += 1 }
+            }
+            let run = i - start
+            let end = i
+            let eq: u64 = 0
+            while eq < 2 && end < n && b[end] == '=' {
+                eq += 1
+                end += 1
+            }
+            if all_hex && run >= 32 {
+                all.push(Candidate { kind: HEX_KIND, start, end: start + run })
+            } else if run >= 16 && possible_base64_prefix(b[start..end]) {
+                all.push(Candidate { kind: BASE64_KIND, start, end })
+            }
+            continue
+        }
+        i += 1
+    }
+    let out: Vec<Candidate> = []
+    for k in 0..all.len() {
+        let m = all[k]
+        if k > 0 && touches(m, all[k - 1]) && precedence(all[k - 1].kind) > precedence(m.kind) {
+            continue
+        }
+        if k + 1 < all.len() && touches(m, all[k + 1]) && precedence(all[k + 1].kind) > precedence(m.kind) {
+            continue
+        }
+        out.push(m)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn xorshift(x: u64) -> u64 {
+    let s = x ^ (x << 13)
+    let t = s ^ (s >> 7)
+    t ^ (t << 17)
+}
+
+test "skipping tokenizer agrees with the byte-at-a-time model" {
+    let pieces: Vec<str> = [
+        "a", "Z", "0", "f", "9", "+", "/", "-", "_", "=", " ", "\t", "\n", "%", "%4", "%41", "%0A", "\\", "\\u", "\\u0041",
+        "\\\\u0062", "U+", "U+0041", "U+0041 ", "!", ".", "\u{0}", "é", "YWJjZGVmZ2hpamts", "41414141414141414141414141414141",
+        "abcdefghijklmnop", "aGVsbG8gd29ybGQh", "deadbeef", "ſ", "\"",
+    ]
+    let seed: u64 = 0x9E3779B97F4A7C15
+    for round in 0..3000 {
+        let text = ""
+        let len = 1 + (round % 97)
+        for _k in 0..len {
+            seed = xorshift(seed)
+            // Long plain stretches exercise the 16-byte skip.
+            let r = seed % (pieces.len() + 8)
+            if r < pieces.len() { text.push(pieces[r]) } else if r % 2 == 0 { text.push("xyzw") } else { text.push(" , ; ") }
+        }
+        assert encoding_matches(text) == reference_matches(text)
+    }
+}
+
+test "the SIMD Base64 mask agrees with the byte classes" {
+    let all = std.bytes.Bytes.new()
+    for c in 0..256 {
+        all.push_byte(c.to_u8())
+    }
+    let b = all.view_of()
+    for at in [0u64, 64, 128, 192, 200, 230, 255, 256] {
+        let m = base64_mask64(b, at)
+        for k in 0..64 {
+            assert ((m >> k) & 1 == 1) == (at + k < b.len() && is_b64(b[at + k]))
+        }
+    }
+}
+
+test "the skip stops where betterleaks' step-by-step walk stops" {
+    let seed: u64 = 12345
+    for round in 0..3000 {
+        let text = std.bytes.Bytes.new()
+        let len = 16 + round % 300
+        let density = 1 + round % 23
+        for _k in 0..len {
+            seed = xorshift(seed)
+            text.push_byte(if seed % density == 0 { ' ' } else if seed % 7 == 1 { '%' } else { 'q' })
+        }
+        let b = text.view_of()
+        let marker = (seed >> 7) % (len + 1)
+        if marker < 16 {
+            continue
+        }
+        // The walk, one window at a time.
+        let i: u64 = 0
+        while i + 16 <= marker {
+            let k = i + 15
+            if !is_b64(b[k]) {
+                i = k + 1
+                continue
+            }
+            while k > i && is_b64(b[k - 1]) { k -= 1 }
+            if k == i { break }
+            i = k
+        }
+        let jumps = marker == b.len() || b[marker] == '%' || b[marker] == '\\'
+        if jumps && marker - i < 16 {
+            i = marker
+        }
+        assert skip_short_runs(b, 0, marker) == i
+    }
+}
+
+test "a failed higher-precedence candidate still suppresses base64" {
+    for value in ["%00YWJjZGVmZ2hpamts", "YWJjZGVmZ2hpamts%00"] {
+        let chain = Chain.new()
+        assert chain.decode(value).is_none()
+        assert chain.depth() == 0
+    }
+}
+
+test "base64 prefix accepts printable input" {
+    for code in 9..127 {
+        let c: u8 = code.to_u8()
+        for pos in 0..12 {
+            let base: [u8] = "printable123"
+            let data = std.bytes.Bytes.new()
+            for k in 0..12 {
+                data.push_byte(if k == pos { c } else { base[k] })
+            }
+            let raw = data.to_str() ?? ""
+            for padded in [true, false] {
+                let enc = b64_encode(raw, padded)
+                let eb: [u8] = enc
+                assert possible_base64_prefix(eb)
+            }
+        }
+    }
+}
+
+/// Standard base64, padded or not.
+priv fn b64_encode(s: str, padded: bool) -> str {
+    let alphabet: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let n = std.num.min(3, b.len() - i)
+        let v: u32 = b[i].to_u32() << 16
+        if n > 1 { v = v | (b[i + 1].to_u32() << 8) }
+        if n > 2 { v = v | b[i + 2].to_u32() }
+        out.push_byte(alphabet[((v >> 18) & 63).to_u64()])
+        out.push_byte(alphabet[((v >> 12) & 63).to_u64()])
+        if n > 1 { out.push_byte(alphabet[((v >> 6) & 63).to_u64()]) } else if padded { out.push_byte('=') }
+        if n > 2 { out.push_byte(alphabet[(v & 63).to_u64()]) } else if padded { out.push_byte('=') }
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+test "base64 alphabets follow Go" {
+    assert decode_base64("YWJjZGVmZ2hpamts") == "abcdefghijkl"
+    assert decode_base64("YWJjZGVmZ2hpams=") == "abcdefghijk"
+    assert decode_base64("YWJjZGVmZ2hpams") == "abcdefghijk"
+    assert decode_base64("YWJjZGVmZ2hpamt=") == "abcdefghijk"
+    assert decode_base64("YWJjZGVmZ2hpa==") == ""
+    assert decode_base64("YWJjZGVmZ2hpamts=") == ""
+    assert decode_base64("YWJjZGVmZ2hpam") == "abcdefghij"
+    assert decode_base64("abcdefghijklmnop") == ""
+    assert decode_base64("Pz8_Pz8_Pz8_Pz8_") == "????????????"
+    assert decode_base64("Pz8/Pz8/Pz8/Pz8/") == "????????????"
+    assert decode_base64("Pz8_Pz8/Pz8/Pz8/") == ""
+}
+
+test "decode dirty lines and nested base64" {
+    let plain = "nested-secret-value"
+    let inner = b64_encode(plain, true)
+    let outer = b64_encode(inner, true)
+    let cases: Vec<(str, str, u64)> = [
+        ("$outer %0A$inner\n", "$plain \n$plain\n", 2),
+        ("$outer\nclean\n$outer", "$plain\nclean\n$plain", 2),
+    ]
+    for c in cases {
+        let chain = Chain.new()
+        let first = chain.decode(c.0) ?? ""
+        assert chain.current().len() == c.2
+        let second = chain.decode(first) ?? ""
+        assert second == c.1
+        assert chain.depth() == 2
+    }
+}
+
+test "original range maps decoded offsets back" {
+    let prefix = "x = "
+    let value = "longer-encoded-secret-test"
+    let token = b64_encode(value, true)
+    let neighbor = "fixture 1234~~~~"
+    let next = b64_encode(neighbor, true)
+    let raw = "$prefix$token!$next"
+    let chain = Chain.new()
+    let decoded = chain.decode(raw) ?? ""
+    assert decoded == "$prefix$value!$neighbor"
+    assert chain.original_range(prefix.len(), prefix.len() + value.len()) == (prefix.len(), prefix.len() + token.len())
+    let start = prefix.len() + value.len() + 1
+    assert chain.original_range(start, start + neighbor.len()) == (prefix.len() + token.len() + 1, raw.len())
+    assert chain.original_range(prefix.len() + 3, prefix.len() + 5) == (prefix.len(), prefix.len() + token.len())
+    assert chain.original_range(0, 2) == (0, 2)
+    let (names, depth) = decoding(chain.current())
+    assert names == ["base64"]
+    assert depth == 1
+}
+
+test "nested kinds accumulate and depth counts passes" {
+    let inner = b64_encode("ghp_0123456789abcdefghij0123456789ABCD", true)
+    let outer = hex_encode(inner)
+    let chain = Chain.new()
+    let first = chain.decode("k=$outer") ?? ""
+    assert first == "k=$inner"
+    let second = chain.decode(first) ?? ""
+    assert second == "k=ghp_0123456789abcdefghij0123456789ABCD"
+    let segs = chain.current()
+    let (names, depth) = decoding(segs)
+    assert names == ["hex", "base64"]
+    assert depth == 2
+    assert chain.original_range(2, second.len()) == (2, outer.len() + 2)
+    assert chain.earlier_segments(0, 1).is_none()
+    assert chain.earlier_segments(2, 6) == .Some((2, 0, 1))
+}
+
+test "unicode decoding" {
+    assert decode_unicode("U+0041 U+0042") == "AB"
+    assert decode_unicode("U+0041  U+0042") == "A  B"
+    assert decode_unicode("U+0041\tU+0042") == "AB"
+    assert decode_unicode("\\u0041\\\\u0042") == "AB"
+    assert decode_unicode("\\uD800") == "\u{fffd}"
+    assert decode_unicode("\\u00e9") == "é"
+    assert spans("U+0041 \n U+0042 x") == [(UNICODE_KIND, 0, 15)]
+    assert spans("x\\\\u0041") == [(UNICODE_KIND, 2, 8)]
+    assert spans("x\\\\u0041 ") == [(UNICODE_KIND, 1, 8)]
+}
+
+test "current line includes the leading newline" {
+    let chain = Chain.new()
+    let text = "a\nk=YWJjZGVmZ2hpamts\nz"
+    let decoded = chain.decode(text) ?? ""
+    assert decoded == "a\nk=abcdefghijkl\nz"
+    assert current_line(chain.current(), decoded) == "\nk=abcdefghijkl"
+}

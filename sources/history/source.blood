@@ -1,0 +1,448 @@
+namespace bleaks.sources.history
+
+// The git history source: a port of betterleaks' sources/gogit/source.go and content.go
+// (`Source.commits`, `worker.commit`, `worker.change`). It walks commits, diffs each one
+// against its first parent with betterleaks' own tree diff, rename pairing and line diff,
+// and yields one fragment per added block. SPEC §2.6.
+
+/// betterleaks' default `--git-max-blob-mib 64`.
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = 64 << 20
+/// A NUL in this prefix marks a binary blob (`limits.go:31`).
+pub const BINARY_SNIFF_BYTES: u64 = 8000
+/// betterleaks' `maxWorkers`.
+pub const MAX_WORKERS: u64 = 16
+
+/// History scan settings (`cmd/git.go`, `sources/gogit/source.go:40-103`).
+pub struct HistoryOptions {
+    /// `--revision`: one revision, or "A..B". Empty: HEAD and every non-note ref.
+    pub revision: str = ""
+    /// `--commit-list-file`: only these full commit IDs, parents not walked.
+    pub commits: Option<Vec<str>> = .None
+    /// `--since` / `--until` as Unix seconds of committer time, inclusive.
+    pub since: Option<i64> = .None
+    pub until: Option<i64> = .None
+    /// `--max-commits`; zero is unlimited.
+    pub max_count: u64 = 0
+    /// `--include` / `--exclude` resource names.
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    /// `--git-max-blob-mib` in bytes; zero means the default.
+    pub max_blob_bytes: u64 = 0
+    /// `--max-archive-depth`: when positive, binary blobs are returned for archive expansion.
+    pub max_archive_depth: u64 = 8
+    /// Parallel workers; zero means the pool width, at most 16.
+    pub workers: u64 = 0
+}
+
+/// The resolved resource selection (`source.go:153-197`). Only history, merges and
+/// commit-messages are produced here.
+@derive(Copy)
+pub struct Selection {
+    pub history: bool = true
+    pub merges: bool = false
+    pub messages: bool = false
+    pub reflogs: bool = false
+    pub notes: bool = false
+    pub tags: bool = false
+    pub objects: bool = false
+    pub unreachable: bool = false
+}
+
+priv fn Selection.flag(mut s: Selection, name: str, on: bool) {
+    if name == "history" {
+        s.history = on
+    } else if name == "merges" {
+        s.merges = on
+    } else if name == "commit-messages" {
+        s.messages = on
+    } else if name == "reflogs" {
+        s.reflogs = on
+    } else if name == "notes" {
+        s.notes = on
+    } else if name == "tag-messages" {
+        s.tags = on
+    } else if name == "objects" {
+        s.objects = on
+    } else if name == "unreachable-objects" {
+        s.unreachable = on
+    }
+}
+
+priv fn is_resource(name: str) -> bool {
+    name == "history" || name == "merges" || name == "objects" || name == "unreachable-objects" || name == "commit-messages" || name == "notes" || name == "tag-messages" || name == "reflogs"
+}
+
+priv fn contains_str(xs: [str], x: str) -> bool {
+    for s in xs {
+        if s == x {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate and resolve `--include` / `--exclude`.
+pub fn selection(include: [str], exclude: [str]) -> Selection fails { HistoryError } {
+    for name in include {
+        if !is_resource(name) {
+            fail HistoryError.Invalid { msg: "unsupported Git resource \"$name\"; supported: history, merges, objects, unreachable-objects, commit-messages, notes, tag-messages, reflogs" }
+        }
+    }
+    for name in exclude {
+        if !is_resource(name) {
+            fail HistoryError.Invalid { msg: "unsupported Git resource \"$name\"; supported: history, merges, objects, unreachable-objects, commit-messages, notes, tag-messages, reflogs" }
+        }
+    }
+    let s = Selection {}
+    for name in include {
+        if contains_str(exclude, name) {
+            fail HistoryError.Invalid { msg: "git resource \"$name\" cannot be both included and excluded" }
+        }
+        s.flag(name, true)
+    }
+    for name in exclude {
+        s.flag(name, false)
+    }
+    if s.merges && !s.history {
+        fail HistoryError.Invalid { msg: "including merges requires history" }
+    }
+    if !s.history && !s.merges && !s.messages && !s.reflogs && !s.notes && !s.tags && !s.objects && !s.unreachable {
+        fail HistoryError.Invalid { msg: "git resource selection leaves nothing to scan" }
+    }
+    s
+}
+
+/// What a fragment holds.
+@derive(Copy, std.Eq, std.Show)
+pub enum Resource {
+    /// Added lines of a changed path (`git.patch_content`).
+    Patch
+    /// A commit message (`git.commit_message`).
+    CommitMessage
+}
+
+pub fn Resource.attribute(r: Resource) -> str {
+    match r {
+        .Patch => "git.patch_content",
+        .CommitMessage => "git.commit_message",
+    }
+}
+
+/// The attributes betterleaks puts on every fragment of a commit (`source.go:358-365`).
+pub struct CommitMeta {
+    pub sha: str
+    pub author_name: str
+    pub author_email: str
+    /// Author time, RFC 3339 UTC.
+    pub date: str
+    /// The full message (JSON reports cut it to its first line).
+    pub message: str
+    pub committer_name: str
+    pub committer_email: str
+    pub committer_date: str
+}
+
+/// One fragment of history.
+pub struct GitFragment {
+    /// The added text (ill-formed UTF-8 bytes replaced one for one by 0x1A).
+    pub raw: str
+    /// The 1-based line `raw` starts on.
+    pub start_line: u64 = 1
+    /// Index into `HistoryScan.commits`.
+    pub commit: u64
+    pub resource: Resource = .Patch
+    /// The destination path (empty for commit messages).
+    pub path: str = ""
+    /// The source path when the change is a rename, else empty. Not a betterleaks attribute.
+    pub old_path: str = ""
+    /// `git.blob_sha`: the destination blob (empty for commit messages).
+    pub blob_sha: str = ""
+    /// For a binary destination when archives are enabled: its bytes, for archive expansion
+    /// with the fragment's attributes (`content.go:522-539`). `raw` is then empty.
+    pub archive: Vec<u8> = []
+}
+
+/// A path skipped because it exceeded a limit (betterleaks logs a warning).
+pub struct HistoryWarning {
+    pub msg: str
+}
+
+/// A worker's caches and output.
+priv struct Worker {
+    reader: ObjectReader
+    differ: LineDiffer = LineDiffer {}
+    out: Vec<GitFragment> = []
+    warnings: Vec<str> = []
+    error: Option<HistoryError> = .None
+}
+
+/// A history scan: the selected commits, and fragments produced in batches of commits.
+pub struct HistoryScan {
+    pub repo: Repo
+    pub commits: Vec<CommitMeta> = []
+    priv decoded: Vec<Commit> = []
+    /// The tree of every commit the walk visited, so diffs need not re-read parents.
+    priv trees: Map<Oid, Oid> = Map.new()
+    priv selection: Selection = Selection {}
+    priv max_blob: u64 = DEFAULT_MAX_BLOB_BYTES
+    priv archives: bool = true
+    priv next_commit: u64 = 0
+    priv workers: Vec<Worker> = []
+    priv main_reader: ObjectReader
+}
+
+/// The text betterleaks matches `--author` and `--committer` against.
+pub fn identity(s: Signature) -> str { "${s.name} <${s.email}>" }
+
+pub fn commit_meta(c: Commit, width: u64) -> CommitMeta {
+    CommitMeta {
+        sha: c.id.hex(width),
+        author_name: c.author.name.clone(),
+        author_email: c.author.email.clone(),
+        date: rfc3339_utc(c.author.when),
+        message: go_text(c.message),
+        committer_name: c.committer.name.clone(),
+        committer_email: c.committer.email.clone(),
+        committer_date: rfc3339_utc(c.committer.when),
+    }
+}
+
+/// Open the repository at `path` and select its commits (`source.go:218-346`).
+pub fn HistoryScan.open(path: str, options: HistoryOptions) -> HistoryScan needs { std.sys.Fs, std.tasks.Tasks } fails { HistoryError } {
+    HistoryScan.open_filtered(path, options, { _a, _c => true })?
+}
+
+/// `open` with the `--author` / `--committer` filters: `accept(author, committer)` decides
+/// whether a commit is selected, after `since`/`until` (`source.go:348-356`). betterleaks
+/// matches Go regexes against `"Name <email>"` (`identity`).
+pub fn HistoryScan.open_filtered(path: str, options: HistoryOptions, accept: (Signature, Signature) -> bool) -> HistoryScan needs { std.sys.Fs, std.tasks.Tasks } fails { HistoryError } {
+    if options.revision.contains("...") {
+        fail HistoryError.Invalid { msg: "symmetric revision ranges (A...B) are not supported; use A..B" }
+    }
+    if options.commits.is_some() && !options.revision.is_empty() {
+        fail HistoryError.Invalid { msg: "commit list and revision are mutually exclusive" }
+    }
+    if options.since is .Some(s) {
+        if options.until is .Some(u) {
+            if u < s {
+                fail HistoryError.Invalid { msg: "until must not precede since" }
+            }
+        }
+    }
+    let sel = selection(options.include, options.exclude)?
+    let repo = Repo.open(path)?
+    let scan = HistoryScan {
+        repo,
+        selection: sel,
+        max_blob: if options.max_blob_bytes == 0 { DEFAULT_MAX_BLOB_BYTES } else { options.max_blob_bytes },
+        archives: options.max_archive_depth > 0,
+        main_reader: ObjectReader.new(),
+    }
+    if sel.history || sel.messages {
+        let reader = ObjectReader.new()
+        let walk = Walk.start(scan.repo, mut reader, options.revision, options.commits)?
+        let selected: u64 = 0
+        while options.max_count == 0 || selected < options.max_count {
+            let .Some(c) = walk.next(scan.repo, mut reader)? else { break }
+            scan.trees.insert(c.id, c.tree)
+            if options.since is .Some(s) {
+                if c.committer.when < s {
+                    continue
+                }
+            }
+            if options.until is .Some(u) {
+                if c.committer.when > u {
+                    continue
+                }
+            }
+            if !accept(c.author, c.committer) {
+                continue
+            }
+            selected += 1
+            // Merges still count toward the limit (`source.go:329-331`).
+            if !sel.merges && !sel.messages && scan.repo.parents(c).len() > 1 {
+                continue
+            }
+            scan.commits.push(commit_meta(c, scan.repo.width))
+            scan.decoded.push(c)
+        }
+        scan.main_reader = reader
+    }
+    let width = std.tasks.Tasks.width()
+    let n = if options.workers > 0 { options.workers } else { std.num.min(std.num.max(width, 1), MAX_WORKERS) }
+    for _ in 0..n {
+        scan.workers.push(Worker { reader: ObjectReader.new() })
+    }
+    scan
+}
+
+/// Whether every selected commit has been diffed.
+pub fn HistoryScan.done(s: HistoryScan) -> bool { s.next_commit >= s.decoded.len() }
+
+/// The fragments of the next `max_commits` commits, computed in parallel, in commit order.
+/// Paths over a limit are skipped and reported in `warnings`. Fails on corrupt data.
+pub fn HistoryScan.next_batch(mut s: HistoryScan, max_commits: u64, mut warnings: Vec<HistoryWarning>) -> Vec<GitFragment> needs { std.sys.Fs, std.tasks.Tasks } fails { HistoryError } {
+    let start = s.next_commit
+    let end = std.num.min(s.decoded.len(), start + std.num.max(max_commits, 1))
+    s.next_commit = end
+    let counter = std.sync.Atomic.new(start)
+    let repo = s.repo
+    let decoded = s.decoded
+    let trees = s.trees
+    let sel = s.selection
+    let max_blob = s.max_blob
+    let archives = s.archives
+    std.tasks.par_for_chunks_mut(mut s.workers, 1, { _i, ws =>
+        loop {
+            let idx = counter.fetch_add(1, .Relaxed)
+            if idx >= end {
+                break
+            }
+            if ws[0].error.is_some() {
+                continue
+            }
+            let r = try commit_fragments(repo, trees, decoded[idx], idx, sel, max_blob, archives, mut ws[0].reader, mut ws[0].differ, mut ws[0].out, mut ws[0].warnings)
+            if r is .Err(e) {
+                ws[0].error = .Some(e)
+            }
+        }
+    })
+    let out: Vec<GitFragment> = []
+    let failure: Option<HistoryError> = .None
+    for wi in 0..s.workers.len() {
+        if s.workers[wi].error is .Some(e) {
+            failure = .Some(e.clone())
+        }
+        s.workers[wi].error = .None
+        out.append_move(std.mem.take(mut s.workers[wi].out))
+        for k in 0..s.workers[wi].warnings.len() {
+            warnings.push(HistoryWarning { msg: s.workers[wi].warnings[k].clone() })
+        }
+        s.workers[wi].warnings.clear()
+    }
+    if failure is .Some(e) {
+        fail e.clone()
+    }
+    out.sort_by { a, b => a.commit.cmp(b.commit) }
+    out
+}
+
+/// A worker's object reader and line differ for `diff_commit`.
+pub struct DiffState {
+    priv reader: ObjectReader
+    priv differ: LineDiffer = LineDiffer {}
+}
+
+pub fn DiffState.new() -> DiffState { DiffState { reader: ObjectReader.new() } }
+
+/// How many commits were selected (`diff_commit` takes indexes below it).
+pub fn HistoryScan.commit_count(s: HistoryScan) -> u64 { s.decoded.len() }
+
+/// The fragments of selected commit `index`, appended to `out`, for a caller that diffs commits
+/// on its own workers (each with its own `DiffState`). Paths over a limit are skipped and
+/// reported in `warnings`. Fails on corrupt data.
+pub fn HistoryScan.diff_commit(s: HistoryScan, index: u64, mut st: DiffState, mut out: Vec<GitFragment>, mut warnings: Vec<str>) needs { std.sys.Fs } fails { HistoryError } {
+    commit_fragments(s.repo, s.trees, s.decoded[index], index, s.selection, s.max_blob, s.archives, mut st.reader, mut st.differ, mut out, mut warnings)?
+}
+
+/// A blob's content for diffing (`content.go:502-520`): (bytes, binary).
+priv fn content(repo: Repo, mut reader: ObjectReader, e: ChangeEntry, max_blob: u64) -> (Vec<u8>, bool) needs { std.sys.Fs } fails { HistoryError } {
+    if e.mode == MODE_SUBMODULE {
+        let text = "Subproject commit ${e.id.hex(repo.width)}\n"
+        return (std.bytes.of_str(text), false)
+    }
+    let o = reader.read(repo.store, e.id)?
+    if o.kind != .Blob {
+        fail HistoryError.Missing { msg: "object not found: ${e.id.hex(repo.width)}" }
+    }
+    if o.data.len() > max_blob {
+        fail HistoryError.Limit { msg: "blob ${e.id.hex(repo.width)} size ${o.data.len()} exceeds limit $max_blob" }
+    }
+    let sniff = std.num.min(o.data.len(), BINARY_SNIFF_BYTES)
+    let binary = std.bytes.find_byte(o.data, 0, sniff, 0) < sniff
+    (o.data, binary)
+}
+
+/// Diff one commit against its first parent and append its fragments
+/// (`source.go:397-463`).
+pub fn commit_fragments(repo: Repo, trees: Map<Oid, Oid>, c: Commit, index: u64, sel: Selection, max_blob: u64, archives: bool, mut reader: ObjectReader, mut differ: LineDiffer, mut out: Vec<GitFragment>, mut warnings: Vec<str>) needs { std.sys.Fs } fails { HistoryError } {
+    if sel.messages {
+        out.push(GitFragment { raw: fragment_text(c.message), commit: index, resource: .CommitMessage })
+    }
+    let parents = repo.parents(c)
+    if !sel.history || (parents.len() > 1 && !sel.merges) {
+        return
+    }
+    let parent_tree: Option<Oid> = .None
+    if parents.len() > 0 {
+        if trees.lookup(parents[0]) is .Some(t) {
+            parent_tree = .Some(t)
+        } else {
+            let p = repo.commit(mut reader, parents[0])?
+            parent_tree = .Some(p.tree)
+        }
+    }
+    let changes_r = try tree_changes(repo, mut reader, parent_tree, c.tree)
+    let changes = match changes_r {
+        .Ok(v) => v,
+        .Err(e) => {
+            if e is .Limit { msg } {
+                warnings.push("skipped Git content over a limit: commit ${c.id.hex(repo.width)}: $msg")
+                return
+            }
+            fail e
+        }
+    }
+    for ch in changes {
+        if !ch.to.exists() {
+            continue
+        }
+        let r = try change_fragments(repo, ch, index, max_blob, archives, mut reader, mut differ, mut out)
+        if r is .Err(e) {
+            if e is .Limit { msg } {
+                warnings.push("skipped Git content over a limit: commit ${c.id.hex(repo.width)} path \"${go_text(ch.to.name)}\": $msg")
+                continue
+            }
+            fail e
+        }
+    }
+}
+
+/// The fragments of one changed path (`content.go:15-82`).
+priv fn change_fragments(repo: Repo, ch: Change, index: u64, max_blob: u64, archives: bool, mut reader: ObjectReader, mut differ: LineDiffer, mut out: Vec<GitFragment>) needs { std.sys.Fs } fails { HistoryError } {
+    let from_exists = ch.from.exists()
+    let kind_changed = from_exists && (ch.from.mode & 0o170000) != (ch.to.mode & 0o170000)
+    if from_exists && ch.from.id == ch.to.id && !kind_changed {
+        return
+    }
+    let path = go_text(ch.to.name)
+    let old_path = if from_exists && !std.bytes.eq(ch.from.name, ch.to.name) { go_text(ch.from.name) } else { "" }
+    let blob_sha = ch.to.id.hex(repo.width)
+    let (dst, binary) = content(repo, mut reader, ch.to, max_blob)?
+    if binary {
+        if archives {
+            out.push(GitFragment { raw: "", commit: index, path, old_path, blob_sha, archive: dst })
+        }
+        return
+    }
+    if !from_exists || kind_changed {
+        out.push(GitFragment { raw: fragment_text(dst), commit: index, path, old_path, blob_sha })
+        return
+    }
+    let (src, src_binary) = content(repo, mut reader, ch.from, max_blob)?
+    if src_binary {
+        // Nothing in a binary predecessor matches a text line.
+        out.push(GitFragment { raw: fragment_text(dst), commit: index, path, old_path, blob_sha })
+        return
+    }
+    for a in differ.additions(src, dst) {
+        out.push(GitFragment {
+            raw: fragment_text(dst[a.start..a.end]),
+            start_line: a.line,
+            commit: index,
+            path: path.clone(),
+            old_path: old_path.clone(),
+            blob_sha: blob_sha.clone(),
+        })
+    }
+}

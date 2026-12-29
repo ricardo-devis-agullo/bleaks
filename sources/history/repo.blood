@@ -1,0 +1,428 @@
+namespace bleaks.sources.history
+
+// Repository discovery, references and revision resolution: ports of betterleaks'
+// sources/gogit/layout.go, storage.go (refs) and revisions.go.
+
+/// An opened repository.
+pub struct Repo {
+    /// Per-worktree state (HEAD).
+    pub git_dir: str
+    /// Objects, refs, config.
+    pub common_dir: str
+    pub width: u64
+    pub store: Store
+    /// Shallow boundary commits have no parents (`objects.go:139-146`).
+    priv shallow: Set<Oid> = Set.new()
+}
+
+priv fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    match st {
+        .Ok(s) => {
+            if s.kind is .Dir {
+                return true
+            }
+            if s.kind is .Symlink {
+                let r = try std.sys.Fs.resolve(path)
+                if r is .Ok(real) {
+                    let st2 = try std.sys.Fs.lstat(real)
+                    if st2 is .Ok(s2) {
+                        return s2.kind is .Dir
+                    }
+                }
+            }
+            false
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    match st {
+        .Ok(s) => s.kind is .File,
+        .Err(_) => false,
+    }
+}
+
+priv fn resolve_from(dir: str, path: str) -> str {
+    if std.path.is_abs(path) { std.path.normalize(path) } else { std.path.normalize(std.path.join(dir, path)) }
+}
+
+priv fn is_git_dir(dir: str) -> bool needs { std.sys.Fs } {
+    if !is_file(std.path.join(dir, "HEAD")) {
+        return false
+    }
+    if (std.sys.Fs.exists(std.path.join(dir, "commondir")) ?? false) {
+        return true
+    }
+    is_dir(std.path.join(dir, "objects")) && is_dir(std.path.join(dir, "refs"))
+}
+
+priv fn absolute(path: str) -> str needs { std.sys.Fs } {
+    if std.path.is_abs(path) {
+        return std.path.normalize(path)
+    }
+    let cwd = std.sys.Fs.resolve(".") catch { _ => "." }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+/// Find the repository containing `path` the way Git does (`layout.go:32-70`) and open it.
+pub fn Repo.open(path: str) -> Repo needs { std.sys.Fs } fails { HistoryError } {
+    let dir = absolute(path)
+    if !(std.sys.Fs.exists(dir) ?? false) {
+        fail HistoryError.Missing { msg: "repository does not exist: $path" }
+    }
+    if !is_dir(dir) {
+        dir = std.path.parent(dir) catch { _ => dir.clone() }
+    }
+    loop {
+        let dot_git = std.path.join(dir, ".git")
+        if is_dir(dot_git) {
+            return open_layout(dot_git)?
+        }
+        if is_file(dot_git) {
+            let text = std.sys.Fs.read_text(dot_git) catch { _ => "" }
+            let first = text.lines().get_cloned(0) ?? ""
+            let line = first.trim()
+            if !line.starts_with("gitdir: ") {
+                fail HistoryError.Corrupt { msg: "$dot_git has no gitdir line" }
+            }
+            return open_layout(resolve_from(dir, line["gitdir: ".len()..].trim()))?
+        }
+        if is_git_dir(dir) {
+            return open_layout(dir)?
+        }
+        let parent = std.path.parent(dir) catch { _ => dir.clone() }
+        if parent == dir || parent.is_empty() {
+            fail HistoryError.Missing { msg: "repository does not exist: $path" }
+        }
+        dir = parent
+    }
+}
+
+/// The object ID width from `extensions.objectformat` (SHA-1 unless it says sha256).
+priv fn object_width(config: str) -> u64 {
+    let section = ""
+    for raw in config.lines() {
+        let line = raw.trim()
+        if line.starts_with("[") {
+            section = bleaks_ascii_lower(line)
+            continue
+        }
+        if section.starts_with("[extensions") {
+            let l = bleaks_ascii_lower(line)
+            if l.starts_with("objectformat") && l.contains("sha256") {
+                return 32
+            }
+        }
+    }
+    20
+}
+
+priv fn bleaks_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for c in b {
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+priv fn open_layout(git_dir: str) -> Repo needs { std.sys.Fs } fails { HistoryError } {
+    let common = git_dir.clone()
+    let commondir = std.path.join(git_dir, "commondir")
+    if (std.sys.Fs.exists(commondir) ?? false) {
+        let text = std.sys.Fs.read_text(commondir) catch { _ => "" }
+        common = resolve_from(git_dir, text.trim())
+    }
+    if !is_dir(git_dir) || !is_dir(common) {
+        fail HistoryError.Missing { msg: "repository does not exist: $git_dir" }
+    }
+    let config = std.sys.Fs.read_text(std.path.join(common, "config")) catch { _ => "" }
+    let width = object_width(config)
+    let store = Store.open(std.path.join(common, "objects"), width)?
+    let repo = Repo { git_dir: git_dir.clone(), common_dir: common.clone(), width, store }
+    let shallow_text = std.sys.Fs.read_text(std.path.join(common, "shallow")) catch { _ => "" }
+    for line in shallow_text.lines() {
+        let l = line.trim()
+        if is_hex(l, width * 2) {
+            if Oid.parse_hex(l) is .Some(id) {
+                repo.shallow.insert(id)
+            }
+        }
+    }
+    repo
+}
+
+/// A commit's parents, none for a shallow boundary commit.
+pub fn Repo.parents(r: Repo, c: Commit) -> Vec<Oid> {
+    if r.shallow.contains(c.id) {
+        return []
+    }
+    c.parents.clone()
+}
+
+/// A reference: a hash or a symbolic target.
+pub struct Reference {
+    pub name: str
+    pub target: str = ""
+    pub id: Oid = Oid.zero()
+}
+
+/// The directory a reference name lives in (`storage.go:31-49`): per-worktree names in the
+/// Git directory, the rest in the common directory.
+priv fn Repo.ref_dir(r: Repo, name: str) -> str {
+    let per_worktree = !name.starts_with("refs/") || name.starts_with("refs/worktree/") || name.starts_with("refs/bisect/") || name.starts_with("refs/rewritten/")
+    if per_worktree { r.git_dir.clone() } else { r.common_dir.clone() }
+}
+
+priv fn Repo.parse_ref(r: Repo, name: str, value: str) -> Option<Reference> {
+    if value.starts_with("ref: ") {
+        return .Some(Reference { name: name.clone(), target: value["ref: ".len()..].clone() })
+    }
+    if !is_hex(value, r.width * 2) {
+        return .None
+    }
+    let .Some(id) = Oid.parse_hex(value) else { return .None }
+    .Some(Reference { name: name.clone(), id })
+}
+
+priv fn Repo.packed_refs(r: Repo) -> Vec<Reference> needs { std.sys.Fs } {
+    let out: Vec<Reference> = []
+    let text = std.sys.Fs.read_text(std.path.join(r.common_dir, "packed-refs")) catch { _ => "" }
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") || line.starts_with("^") {
+            continue
+        }
+        let parts = line.split(" ")
+        if parts.len() < 2 {
+            continue
+        }
+        let name = line[parts[0].len() + 1..].clone()
+        if r.parse_ref(name, parts[0]) is .Some(ref) {
+            out.push(ref)
+        }
+    }
+    out
+}
+
+/// One reference by name (`storage.go:479-508`): the loose file first, then packed-refs.
+pub fn Repo.reference(r: Repo, name: str) -> Option<Reference> needs { std.sys.Fs } {
+    if name.is_empty() || name.contains("..") || name.starts_with("/") {
+        return .None
+    }
+    let path = std.path.join(r.ref_dir(name), name)
+    if is_file(path) {
+        let text = std.sys.Fs.read_text(path) catch { _ => "" }
+        if !text.is_empty() {
+            return r.parse_ref(name, text.trim())
+        }
+    }
+    for ref in r.packed_refs() {
+        if ref.name == name {
+            return .Some(ref.clone())
+        }
+    }
+    .None
+}
+
+/// Follow symbolic references to a hash (`reference.go:66-78`).
+pub fn Repo.resolve_reference(r: Repo, name: str) -> Option<Oid> needs { std.sys.Fs } {
+    let n = name.clone()
+    for _ in 0..64 {
+        let .Some(ref) = r.reference(n) else { return .None }
+        if ref.target.is_empty() {
+            return .Some(ref.id)
+        }
+        n = ref.target.clone()
+    }
+    .None
+}
+
+priv fn Repo.walk_refs(r: Repo, dir: str, prefix: str, depth: u64, mut out: Map<str, Reference>) needs { std.sys.Fs } {
+    if depth > 128 {
+        return
+    }
+    let entries = std.sys.Fs.list(dir) catch { _ => [] }
+    for e in entries {
+        let name = "$prefix/${e.name}"
+        let path = std.path.join(dir, e.name)
+        if e.kind is .Dir {
+            r.walk_refs(path, name, depth + 1, mut out)
+            continue
+        }
+        let text = std.sys.Fs.read_text(path) catch { _ => "" }
+        if r.parse_ref(name, text.trim()) is .Some(ref) {
+            out.insert(name, ref)
+        }
+    }
+}
+
+/// Every reference, sorted by name, HEAD included (`storage.go:403-458, 510-520`).
+pub fn Repo.references(r: Repo) -> Vec<Reference> needs { std.sys.Fs } {
+    let all: Map<str, Reference> = Map.new()
+    for ref in r.packed_refs() {
+        all.insert(ref.name.clone(), ref.clone())
+    }
+    r.walk_refs(std.path.join(r.common_dir, "refs"), "refs", 0, mut all)
+    if r.git_dir != r.common_dir {
+        r.walk_refs(std.path.join(r.git_dir, "refs"), "refs", 0, mut all)
+    }
+    let head = std.sys.Fs.read_text(std.path.join(r.git_dir, "HEAD")) catch { _ => "" }
+    if r.parse_ref("HEAD", head.trim()) is .Some(ref) {
+        all.insert("HEAD", ref)
+    }
+    let names: Vec<str> = []
+    for k in all.keys_view() {
+        names.push(k.clone())
+    }
+    names.sort()
+    let out: Vec<Reference> = []
+    for n in names {
+        if all.lookup(n) is .Some(ref) {
+            out.push(ref)
+        }
+    }
+    out
+}
+
+/// Peel `id` through annotated tags to a commit; `.None` for a tree or blob
+/// (`history.go:191-216`).
+pub fn Repo.peel(r: Repo, mut reader: ObjectReader, id: Oid) -> Option<Commit> needs { std.sys.Fs } fails { HistoryError } {
+    let cur = id
+    for _ in 0..32 {
+        let o = reader.read(r.store, cur)?
+        match o.kind {
+            .Commit => return .Some(decode_commit(cur, o.data, r.width)?),
+            .Tag => cur = decode_tag(o.data, r.width)?.target,
+            .Tree | .Blob => return .None,
+        }
+    }
+    fail HistoryError.Corrupt { msg: "annotated tag nesting exceeds 32 levels" }
+}
+
+pub fn Repo.commit(r: Repo, mut reader: ObjectReader, id: Oid) -> Commit needs { std.sys.Fs } fails { HistoryError } {
+    let o = reader.read(r.store, id)?
+    if o.kind != .Commit {
+        fail HistoryError.Missing { msg: "object not found: ${id.hex(r.width)}" }
+    }
+    decode_commit(id, o.data, r.width)?
+}
+
+priv fn missing_ref() -> HistoryError { HistoryError.Missing { msg: "reference not found" } }
+
+/// The base of a revision (`revisions.go:116-179`).
+priv fn Repo.revision_base(r: Repo, mut reader: ObjectReader, name: str) -> Commit needs { std.sys.Fs } fails { HistoryError } {
+    let size = r.width * 2
+    if name.len() == size && is_hex(name, size) {
+        let .Some(id) = Oid.parse_hex(name) else { fail missing_ref() }
+        let .Some(c) = r.peel(mut reader, id)? else { fail HistoryError.Missing { msg: "object not found" } }
+        return c
+    }
+    if name.len() > 0 && name.len() < size && is_hex(name, name.len()) {
+        let prefix = bleaks_ascii_lower(name)
+        let found: Option<Commit> = .None
+        let found_id = Oid.zero()
+        for id in r.store.ids_with_prefix(prefix) {
+            if found.is_some() && id == found_id {
+                continue
+            }
+            let peeled = try r.peel(mut reader, id)
+            match peeled {
+                .Ok(.Some(c)) => {
+                    if found.is_some() {
+                        fail HistoryError.Invalid { msg: "ambiguous revision \"$name\"" }
+                    }
+                    found = .Some(c)
+                    found_id = id
+                }
+                .Ok(.None) => {}
+                .Err(e) => {
+                    if !(e is .Missing { .. }) {
+                        fail e
+                    }
+                }
+            }
+        }
+        if found is .Some(c) {
+            return c
+        }
+    }
+    for pattern in ["%s", "refs/%s", "refs/tags/%s", "refs/heads/%s", "refs/remotes/%s", "refs/remotes/%s/HEAD"] {
+        let ref_name = pattern.replace("%s", name)
+        if r.resolve_reference(ref_name) is .Some(id) {
+            let peeled = r.peel(mut reader, id) catch { _ => .None }
+            let .Some(c) = peeled else { fail missing_ref() }
+            return c
+        }
+    }
+    fail missing_ref()
+}
+
+/// Resolve a revision to a commit (`revisions.go:181-293`): a base name with `^N`, `~N`,
+/// `^{}` and `^{commit}` suffixes. `^{/regex}` message search is not supported.
+pub fn Repo.resolve_revision(r: Repo, mut reader: ObjectReader, rev: str) -> Oid needs { std.sys.Fs } fails { HistoryError } {
+    let b: [u8] = rev
+    let cut = b.len()
+    for i in 0..b.len() {
+        if b[i] == '^' || b[i] == '~' {
+            cut = i
+            break
+        }
+    }
+    let base = rev[..cut].clone()
+    if base == "@" {
+        base = "HEAD"
+    }
+    if base.is_empty() {
+        fail missing_ref()
+    }
+    let c = r.revision_base(mut reader, base)?
+    let at = cut
+    while at < b.len() {
+        let op = b[at]
+        at += 1
+        if op == '^' && at < b.len() && b[at] == '{' {
+            let end = std.bytes.find_byte(b, at, b.len(), '}')
+            if end >= b.len() {
+                fail HistoryError.Invalid { msg: "unterminated Git revision suffix" }
+            }
+            let selector = rev[at + 1..end]
+            at = end + 1
+            if selector.is_empty() || selector == "commit" {
+                continue
+            }
+            if !selector.starts_with("/") {
+                fail HistoryError.Invalid { msg: "revision must resolve to a commit" }
+            }
+            fail HistoryError.Invalid { msg: "unsupported Git revision suffix" }
+        }
+        let n = at
+        while n < b.len() && b[n] >= '0' && b[n] <= '9' {
+            n += 1
+        }
+        let depth: u64 = 1
+        if n > at {
+            depth = std.num.parse_u64(rev[at..n]) catch { _ => fail HistoryError.Invalid { msg: "bad revision" } }
+        }
+        at = n
+        if op == '^' {
+            if depth == 0 {
+                continue
+            }
+            if depth > c.parents.len() {
+                fail missing_ref()
+            }
+            c = r.commit(mut reader, c.parents[depth - 1])?
+        } else {
+            for _ in 0..depth {
+                if c.parents.len() == 0 {
+                    fail missing_ref()
+                }
+                c = r.commit(mut reader, c.parents[0])?
+            }
+        }
+    }
+    c.id
+}

@@ -1,0 +1,727 @@
+namespace bleaks.sources.history
+
+// Tree comparison and rename pairing: ports of betterleaks' sources/gogit/tree.go,
+// internal/gitobj/rename.go and go-git v5.19.3's plumbing/object/rename.go
+// (`DetectRenames`, exact and content renames, `similarityIndex`). SPEC §2.6.3.
+// The go-git parts are Copyright 2018 Sourced Technologies, S.L., Apache License 2.0, translated
+// to Blood and modified for bleaks; see THIRD-PARTY-NOTICES.md.
+
+/// Bounds on one commit's tree comparison (`limits.go:18-21`).
+pub const MAX_TREE_ENTRIES: u64 = 1_000_000
+pub const MAX_TREE_CHANGES: u64 = 100_000
+pub const MAX_TREE_PATH_BYTES: u64 = 16 << 20
+pub const MAX_TREE_DEPTH: u64 = 256
+
+/// One side of a change; an empty `name` means the side does not exist.
+@derive(std.Default)
+pub struct ChangeEntry {
+    pub name: Vec<u8> = []
+    pub mode: u32 = 0
+    pub id: Oid = Oid.zero()
+}
+
+pub fn ChangeEntry.exists(e: ChangeEntry) -> bool { e.name.len() > 0 }
+
+/// A changed path: an addition (no `from`), a deletion (no `to`) or a modification.
+@derive(std.Default)
+pub struct Change {
+    pub from: ChangeEntry = ChangeEntry {}
+    pub to: ChangeEntry = ChangeEntry {}
+}
+
+priv struct TreeDiff {
+    changes: Vec<Change> = []
+    entries: u64 = 0
+    path_bytes: u64 = 0
+}
+
+priv fn limit(msg: str) -> HistoryError { HistoryError.Limit { msg: msg.clone() } }
+
+priv fn TreeDiff.charge(mut d: TreeDiff, name_bytes: u64) fails { HistoryError } {
+    d.entries += 1
+    d.path_bytes += name_bytes
+    if d.entries > MAX_TREE_ENTRIES || d.changes.len() >= MAX_TREE_CHANGES || d.path_bytes > MAX_TREE_PATH_BYTES {
+        fail limit("tree comparison exceeds $MAX_TREE_ENTRIES entries, $MAX_TREE_CHANGES changes, or $MAX_TREE_PATH_BYTES path bytes")
+    }
+}
+
+/// A tree's raw bytes and a cursor over its entries.
+priv struct Cursor {
+    raw: Vec<u8> = []
+    at: u64 = 0
+    has: bool = false
+    entry: TreeEntry = TreeEntry { mode: 0, name_start: 0, name_end: 0, id: Oid { w0: 0, w1: 0, w2: 0, w3: 0 } }
+}
+
+priv fn Cursor.next(mut c: Cursor, width: u64) fails { HistoryError } {
+    if c.at >= c.raw.len() {
+        c.has = false
+        return
+    }
+    let (e, next) = parse_tree_entry(c.raw, c.at, width)?
+    c.entry = e
+    c.at = next
+    c.has = true
+}
+
+priv fn Cursor.name(c: Cursor) -> [u8] { c.raw[c.entry.name_start..c.entry.name_end] }
+
+priv fn open_cursor(repo: Repo, mut reader: ObjectReader, id: Option<Oid>) -> Cursor needs { std.sys.Fs } fails { HistoryError } {
+    let c = Cursor {}
+    let .Some(tid) = id else { return c }
+    let o = reader.read(repo.store, tid)?
+    if o.kind != .Tree {
+        fail HistoryError.Missing { msg: "object not found: ${tid.hex(repo.width)}" }
+    }
+    c.raw = o.data
+    c.next(repo.width)?
+    c
+}
+
+/// Git orders a directory as if its name ended in '/'; identical names match.
+priv fn compare_entries(a: [u8], a_dir: bool, b: [u8], b_dir: bool) -> i64 {
+    if std.bytes.eq(a, b) {
+        return 0
+    }
+    let n = std.num.min(a.len(), b.len())
+    let p = std.bytes.common_prefix_len(a, b)
+    if p < n {
+        return if a[p] < b[p] { -1 } else { 1 }
+    }
+    // One name is a prefix of the other; compare the next byte, with '/' for directories.
+    let slash: i64 = 47
+    let ca: i64 = if a.len() > n { a[n].to_i64() } else if a_dir { slash } else { -1 }
+    let cb: i64 = if b.len() > n { b[n].to_i64() } else if b_dir { slash } else { -1 }
+    if ca < cb {
+        return -1
+    }
+    if ca > cb {
+        return 1
+    }
+    // Same next byte: the shorter one ended with '/', the other continues with '/'.
+    if a.len() < b.len() { -1 } else { 1 }
+}
+
+priv fn join_path(prefix: [u8], name: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(prefix.len() + name.len())
+    out.push_bytes(prefix)
+    out.push_bytes(name)
+    out
+}
+
+priv fn count_slashes(p: [u8]) -> u64 { std.bytes.count_byte(p, '/') }
+
+priv fn TreeDiff.walk(mut d: TreeDiff, repo: Repo, mut reader: ObjectReader, from_id: Option<Oid>, to_id: Option<Oid>, prefix: [u8]) needs { std.sys.Fs } fails { HistoryError } {
+    if count_slashes(prefix) > MAX_TREE_DEPTH {
+        fail limit("tree nesting exceeds $MAX_TREE_DEPTH levels")
+    }
+    if from_id is .Some(f) {
+        if to_id is .Some(t) {
+            if f == t {
+                return
+            }
+        }
+    }
+    let from = open_cursor(repo, mut reader, from_id)?
+    let to = open_cursor(repo, mut reader, to_id)?
+    while from.has || to.has {
+        let order: i64 = if !from.has {
+            1
+        } else if !to.has {
+            -1
+        } else {
+            compare_entries(from.name(), from.entry.mode == MODE_DIR, to.name(), to.entry.mode == MODE_DIR)
+        }
+        if order < 0 {
+            d.expand(repo, mut reader, from.entry, from.name(), prefix, false)?
+        } else if order > 0 {
+            d.expand(repo, mut reader, to.entry, to.name(), prefix, true)?
+        } else {
+            d.compare(repo, mut reader, from.entry, to.entry, from.name(), prefix)?
+        }
+        if order <= 0 {
+            from.next(repo.width)?
+        }
+        if order >= 0 {
+            to.next(repo.width)?
+        }
+    }
+}
+
+priv fn TreeDiff.compare(mut d: TreeDiff, repo: Repo, mut reader: ObjectReader, left: TreeEntry, right: TreeEntry, name: [u8], prefix: [u8]) needs { std.sys.Fs } fails { HistoryError } {
+    d.charge(2 * (prefix.len() + name.len()))?
+    if left.mode == right.mode && left.id == right.id {
+        return
+    }
+    if left.mode == MODE_DIR && right.mode == MODE_DIR {
+        let child = join_path(prefix, name)
+        child.push('/')
+        d.walk(repo, mut reader, .Some(left.id), .Some(right.id), child)?
+        return
+    }
+    if left.mode == MODE_DIR || right.mode == MODE_DIR {
+        d.expand(repo, mut reader, left, name, prefix, false)?
+        d.expand(repo, mut reader, right, name, prefix, true)?
+        return
+    }
+    let path = join_path(prefix, name)
+    d.changes.push(Change {
+        from: ChangeEntry { name: path.clone(), mode: left.mode, id: left.id },
+        to: ChangeEntry { name: path, mode: right.mode, id: right.id },
+    })
+}
+
+priv fn TreeDiff.expand(mut d: TreeDiff, repo: Repo, mut reader: ObjectReader, entry: TreeEntry, name: [u8], prefix: [u8], added: bool) needs { std.sys.Fs } fails { HistoryError } {
+    d.charge(prefix.len() + name.len())?
+    if entry.mode == MODE_DIR {
+        let child = join_path(prefix, name)
+        child.push('/')
+        if added {
+            d.walk(repo, mut reader, .None, .Some(entry.id), child)?
+        } else {
+            d.walk(repo, mut reader, .Some(entry.id), .None, child)?
+        }
+        return
+    }
+    let value = ChangeEntry { name: join_path(prefix, name), mode: entry.mode, id: entry.id }
+    if added {
+        d.changes.push(Change { to: value })
+    } else {
+        d.changes.push(Change { from: value })
+    }
+}
+
+/// The changes between `parent_tree` (or the empty tree) and `tree`, renames paired
+/// (`tree.go:13-26`). A limit while scoring renames keeps the changes unpaired.
+pub fn tree_changes(repo: Repo, mut reader: ObjectReader, parent_tree: Option<Oid>, tree: Oid) -> Vec<Change> needs { std.sys.Fs } fails { HistoryError } {
+    let d = TreeDiff {}
+    let empty: Vec<u8> = []
+    d.walk(repo, mut reader, parent_tree, .Some(tree), empty)?
+    let changes = d.changes
+    let added = false
+    let deleted = false
+    for c in changes {
+        added = added || !c.from.exists()
+        deleted = deleted || !c.to.exists()
+    }
+    if !added || !deleted {
+        return changes
+    }
+    let paired = try detect_renames(repo, mut reader, changes.clone())
+    match paired {
+        .Ok(p) => p,
+        .Err(e) => {
+            if e is .Limit { .. } {
+                return changes
+            }
+            fail e
+        }
+    }
+}
+
+// ---- go-git v5 rename detection ----
+
+priv const RENAME_SCORE: u64 = 50
+priv const RENAME_LIMIT: u64 = 1000
+
+priv fn change_name(c: Change) -> [u8] { if c.to.exists() { c.to.name } else { c.from.name } }
+
+priv fn change_id(c: Change) -> Oid { if c.to.exists() { c.to.id } else { c.from.id } }
+
+priv fn change_mode(c: Change) -> u32 { if c.to.exists() { c.to.mode } else { c.from.mode } }
+
+/// go-git's `nameSimilarityScore`.
+pub fn name_similarity_score(a: [u8], b: [u8]) -> u64 {
+    let a_dir = match std.bytes.rfind_byte(a, '/') {
+        .Some(i) => i + 1,
+        .None => 0,
+    }
+    let b_dir = match std.bytes.rfind_byte(b, '/') {
+        .Some(i) => i + 1,
+        .None => 0,
+    }
+    let dir_min = std.num.min(a_dir, b_dir)
+    let dir_max = std.num.max(a_dir, b_dir)
+    let ltr: u64 = 100
+    let rtl: u64 = 100
+    if dir_max != 0 {
+        let sim: u64 = 0
+        while sim < dir_min && a[sim] == b[sim] {
+            sim += 1
+        }
+        ltr = sim * 100 / dir_max
+        if ltr == 100 {
+            rtl = 100
+        } else {
+            sim = 0
+            while sim < dir_min && a[a_dir - 1 - sim] == b[b_dir - 1 - sim] {
+                sim += 1
+            }
+            rtl = sim * 100 / dir_max
+        }
+    }
+    let file_min = std.num.min(a.len() - a_dir, b.len() - b_dir)
+    let file_max = std.num.max(a.len() - a_dir, b.len() - b_dir)
+    let fsim: u64 = 0
+    while fsim < file_min && a[a.len() - 1 - fsim] == b[b.len() - 1 - fsim] {
+        fsim += 1
+    }
+    // Go divides by zero here only for empty names, which trees never contain.
+    let file_score = if file_max == 0 { 0 } else { fsim * 100 / file_max }
+    (((ltr + rtl) * 25) + (file_score * 50)) / 100
+}
+
+/// The change in `cs` (by index) whose name is most similar to `name`; ties keep the first,
+/// and a best score of zero matches nothing.
+priv fn best_name_match(name: [u8], all: [Change], cs: [u64]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let best_score: u64 = 0
+    for i in cs {
+        let score = name_similarity_score(name, change_name(all[i]))
+        if score > best_score {
+            best_score = score
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// A scored candidate pair, sorted by score, then added index, then deleted index.
+@derive(Copy)
+priv struct Pair {
+    added: u64
+    deleted: u64
+    score: u64
+}
+
+priv fn sort_pairs(mut m: Vec<Pair>) {
+    m.sort_by { a, b =>
+        if a.score != b.score {
+            return a.score.cmp(b.score)
+        }
+        if a.added != b.added {
+            return a.added.cmp(b.added)
+        }
+        a.deleted.cmp(b.deleted)
+    }
+}
+
+priv fn take_change(mut all: Vec<Change>, i: u64) -> Change { std.mem.take(mut all[i]) }
+
+priv fn paired(mut all: Vec<Change>, del: u64, add: u64) -> Change {
+    let from = std.mem.take(mut all[del].from)
+    let to = std.mem.take(mut all[add].to)
+    Change { from, to }
+}
+
+/// betterleaks' `gitobj.DetectRenames` over go-git's `DetectRenames` with `RenameScore 50`,
+/// `RenameLimit 1000` and inexact renames.
+pub fn detect_renames(repo: Repo, mut reader: ObjectReader, move input: Vec<Change>) -> Vec<Change> needs { std.sys.Fs } fails { HistoryError } {
+    let all = input
+    let out: Vec<Change> = []
+    let added: Vec<u64> = []
+    let deleted: Vec<u64> = []
+    for i in 0..all.len() {
+        if all[i].from.exists() && all[i].to.exists() {
+            out.push(take_change(mut all, i))
+        } else if !all[i].from.exists() {
+            added.push(i)
+        } else {
+            deleted.push(i)
+        }
+    }
+    if added.len() == 0 || deleted.len() == 0 {
+        for i in added {
+            out.push(take_change(mut all, i))
+        }
+        for i in deleted {
+            out.push(take_change(mut all, i))
+        }
+        return out
+    }
+    // Exact renames: group by blob ID, in first-seen order (go-git iterates a map here).
+    let add_keys: Vec<Oid> = []
+    let add_groups: Map<Oid, Vec<u64>> = Map.new()
+    for i in added {
+        let id = change_id(all[i])
+        if !add_groups.contains(id) {
+            add_keys.push(id)
+            add_groups.insert(id, [])
+        }
+        let g = add_groups.get(id) ?? []
+        g.push(i)
+        add_groups.insert(id, g)
+    }
+    let del_keys: Vec<Oid> = []
+    let del_groups: Map<Oid, Vec<u64>> = Map.new()
+    for i in deleted {
+        let id = change_id(all[i])
+        if !del_groups.contains(id) {
+            del_keys.push(id)
+            del_groups.insert(id, [])
+        }
+        let g = del_groups.get(id) ?? []
+        g.push(i)
+        del_groups.insert(id, g)
+    }
+    let added_left: Vec<u64> = []
+    let renames: Vec<(u64, u64)> = []
+    // Unique additions first, then additions sharing an ID.
+    for id in add_keys {
+        let adds = add_groups.get(id) ?? []
+        if adds.len() != 1 {
+            continue
+        }
+        let c = adds[0]
+        let dels = del_groups.get(id) ?? []
+        if dels.len() == 1 {
+            if change_mode(all[c]) == change_mode(all[dels[0]]) {
+                renames.push((dels[0], c))
+                del_groups.insert(id, [])
+            } else {
+                added_left.push(c)
+            }
+        } else if dels.len() > 1 {
+            if best_name_match(change_name(all[c]), all, dels) is .Some(best) {
+                if change_mode(all[c]) == change_mode(all[best]) {
+                    renames.push((best, c))
+                    let rest: Vec<u64> = []
+                    for d in dels {
+                        if d != best {
+                            rest.push(d)
+                        }
+                    }
+                    del_groups.insert(id, rest)
+                }
+            }
+            // go-git drops the addition when no deletion matches its mode.
+        } else {
+            added_left.push(c)
+        }
+    }
+    for id in add_keys {
+        let adds = add_groups.get(id) ?? []
+        if adds.len() < 2 {
+            continue
+        }
+        let dels = del_groups.get(id) ?? []
+        if dels.len() == 1 {
+            let del = dels[0]
+            let matched = false
+            if best_name_match(change_name(all[del]), all, adds) is .Some(best) {
+                if change_mode(all[del]) == change_mode(all[best]) {
+                    matched = true
+                    renames.push((del, best))
+                    del_groups.insert(id, [])
+                    for a in adds {
+                        if a != best {
+                            added_left.push(a)
+                        }
+                    }
+                }
+            }
+            if !matched {
+                for a in adds {
+                    added_left.push(a)
+                }
+            }
+        } else if dels.len() > 1 {
+            let max_size = std.num.min(dels.len() * adds.len(), RENAME_LIMIT)
+            let matrix: Vec<Pair> = []
+            let full = false
+            for di in 0..dels.len() {
+                for ai in 0..adds.len() {
+                    let score = name_similarity_score(change_name(all[adds[ai]]), change_name(all[dels[di]]))
+                    matrix.push(Pair { added: ai, deleted: di, score })
+                    if matrix.len() >= max_size {
+                        full = true
+                        break
+                    }
+                }
+                if full {
+                    break
+                }
+            }
+            sort_pairs(mut matrix)
+            let used_add: Vec<bool> = Vec.filled(adds.len(), false)
+            let used_del: Vec<bool> = Vec.filled(dels.len(), false)
+            let i = matrix.len()
+            while i > 0 {
+                i -= 1
+                let p = matrix[i]
+                if used_add[p.added] || used_del[p.deleted] {
+                    continue
+                }
+                used_add[p.added] = true
+                used_del[p.deleted] = true
+                renames.push((dels[p.deleted], adds[p.added]))
+            }
+            for ai in 0..adds.len() {
+                if !used_add[ai] {
+                    added_left.push(adds[ai])
+                }
+            }
+            let rest: Vec<u64> = []
+            for di in 0..dels.len() {
+                if !used_del[di] {
+                    rest.push(dels[di])
+                }
+            }
+            del_groups.insert(id, rest)
+        } else {
+            for a in adds {
+                added_left.push(a)
+            }
+        }
+    }
+    let deleted_left: Vec<u64> = []
+    for id in del_keys {
+        for d in del_groups.get(id) ?? [] {
+            deleted_left.push(d)
+        }
+    }
+    // Content renames.
+    let content: Vec<(u64, u64)> = []
+    let cnt = std.num.max(added_left.len(), deleted_left.len())
+    let dsts_used: Vec<bool> = Vec.filled(added_left.len(), false)
+    let srcs_used: Vec<bool> = Vec.filled(deleted_left.len(), false)
+    if added_left.len() > 0 && deleted_left.len() > 0 && cnt <= RENAME_LIMIT {
+        let matrix = similarity_matrix(repo, mut reader, all, deleted_left, added_left)?
+        let i = matrix.len()
+        while i > 0 {
+            i -= 1
+            let p = matrix[i]
+            if dsts_used[p.added] || srcs_used[p.deleted] {
+                continue
+            }
+            dsts_used[p.added] = true
+            srcs_used[p.deleted] = true
+            content.push((deleted_left[p.deleted], added_left[p.added]))
+        }
+    }
+    for ai in 0..added_left.len() {
+        if !dsts_used[ai] {
+            out.push(take_change(mut all, added_left[ai]))
+        }
+    }
+    for di in 0..deleted_left.len() {
+        if !srcs_used[di] {
+            out.push(take_change(mut all, deleted_left[di]))
+        }
+    }
+    for (d, a) in renames {
+        out.push(paired(mut all, d, a))
+    }
+    for (d, a) in content {
+        out.push(paired(mut all, d, a))
+    }
+    out
+}
+
+/// go-git's `buildSimilarityMatrix`: pairs of regular files whose similarity reaches the
+/// rename score, sorted ascending.
+priv fn similarity_matrix(repo: Repo, mut reader: ObjectReader, all: [Change], srcs: [u64], dsts: [u64]) -> Vec<Pair> needs { std.sys.Fs } fails { HistoryError } {
+    let matrix: Vec<Pair> = []
+    let src_sizes: Vec<u64> = Vec.filled(srcs.len(), 0)
+    let dst_sizes: Vec<u64> = Vec.filled(dsts.len(), 0)
+    let dst_index: Vec<Option<SimIndex>> = []
+    for _ in 0..dsts.len() {
+        dst_index.push(.None)
+    }
+    for si in 0..srcs.len() {
+        let src = all[srcs[si]]
+        if src.from.mode != MODE_REGULAR {
+            continue
+        }
+        let from_data: Vec<u8> = []
+        let s_index: Option<SimIndex> = .None
+        for di in 0..dsts.len() {
+            let dst = all[dsts[di]]
+            if dst.to.mode != MODE_REGULAR {
+                continue
+            }
+            if src_sizes[si] == 0 {
+                from_data = read_blob_for_rename(repo, mut reader, src.from.id)?
+                src_sizes[si] = from_data.len() + 1
+            }
+            if dst_sizes[di] == 0 {
+                let to_data = read_blob_for_rename(repo, mut reader, dst.to.id)?
+                dst_sizes[di] = to_data.len() + 1
+                dst_index[di] = .Some(SimIndex.of(to_data))
+            }
+            let lo = std.num.min(src_sizes[si], dst_sizes[di])
+            let hi = std.num.max(src_sizes[si], dst_sizes[di])
+            if lo * 100 / hi < RENAME_SCORE {
+                continue
+            }
+            if s_index.is_none() {
+                s_index = .Some(SimIndex.of(from_data))
+            }
+            let content_score = match (s_index, dst_index[di]) {
+                (.Some(a), .Some(b)) => a.score(b, 10000),
+                _ => 0,
+            }
+            let name_score = name_similarity_score(src.from.name, dst.to.name) * 100
+            let score = (content_score * 99 + name_score) / 10000
+            if score < RENAME_SCORE {
+                continue
+            }
+            matrix.push(Pair { added: di, deleted: si, score })
+        }
+    }
+    sort_pairs(mut matrix)
+    matrix
+}
+
+priv fn read_blob_for_rename(repo: Repo, mut reader: ObjectReader, id: Oid) -> Vec<u8> needs { std.sys.Fs } fails { HistoryError } {
+    let o = reader.read(repo.store, id)?
+    o.data
+}
+
+/// go-git's `similarityIndex`: line or 64-byte block hashes with counts, in a table that is
+/// sorted whole (empty slots included) once hashing is done.
+pub struct SimIndex {
+    priv hashed: u64 = 0
+    priv num_hashes: u64 = 0
+    priv grow_at: u64 = 0
+    priv hashes: Vec<u64> = []
+    priv hash_bits: u64 = 8
+}
+
+priv fn should_grow_at(bits: u64) -> u64 { (1 << bits) * (bits - 3) / bits }
+
+/// The sorted index of `data` (`fileSimilarityIndex`).
+pub fn SimIndex.of(data: [u8]) -> SimIndex {
+    let idx = SimIndex { hashes: Vec.filled(256, 0), grow_at: should_grow_at(8) }
+    let sniff = std.num.min(data.len(), 8000)
+    let binary = std.bytes.find_byte(data, 0, sniff, 0) < sniff
+    idx.hash_content(data, binary)
+    idx.hashes.sort()
+    idx
+}
+
+@overflow(wrap)
+priv fn SimIndex.hash_content(mut idx: SimIndex, data: [u8], binary: bool) {
+    let size = data.len()
+    let remaining = size
+    let p: u64 = 0
+    while remaining > 0 {
+        let hash: i64 = 5381
+        let block: u64 = 0
+        let n: u64 = 0
+        loop {
+            n += 1
+            let c = data[p]
+            p += 1
+            // A CR before LF is ignored in text, unless it ends one of go-git's 4096-byte reads.
+            if !binary && c == '\r' && p % 4096 != 0 && p < size && data[p] == '\n' {
+                continue
+            }
+            block += 1
+            if c == '\n' {
+                break
+            }
+            hash = (hash << 5) + hash + c.to_i64()
+            if n >= 64 || n >= remaining {
+                break
+            }
+        }
+        idx.hashed += block
+        idx.add(hash, block)
+        remaining -= n
+    }
+}
+
+@overflow(wrap)
+priv fn SimIndex.add(mut idx: SimIndex, raw_key: i64, cnt: u64) {
+    let k32: u32 = raw_key.to_u32() * 0x9e370001
+    let key = (k32 >> 1).to_u64()
+    let j = idx.slot(key)
+    loop {
+        let v = idx.hashes[j]
+        if v == 0 {
+            if idx.grow_at <= idx.num_hashes {
+                idx.grow()
+                j = idx.slot(key)
+                continue
+            }
+            idx.hashes[j] = (key << 32) | cnt
+            idx.num_hashes += 1
+            return
+        }
+        if (v >> 32) == key {
+            idx.hashes[j] = (key << 32) | ((v & 0xFFFF_FFFF) + cnt)
+            return
+        }
+        j = if j + 1 >= idx.hashes.len() { 0 } else { j + 1 }
+    }
+}
+
+priv fn SimIndex.slot(idx: SimIndex, key: u64) -> u64 { (key & 0xFFFF_FFFF) >> (31 - idx.hash_bits) }
+
+priv fn SimIndex.grow(mut idx: SimIndex) {
+    let old = std.mem.take(mut idx.hashes)
+    idx.hash_bits += 1
+    idx.grow_at = should_grow_at(idx.hash_bits)
+    idx.hashes = Vec.filled(1 << idx.hash_bits, 0)
+    for v in old {
+        if v != 0 {
+            let j = idx.slot(v >> 32)
+            while idx.hashes[j] != 0 {
+                j += 1
+                if j >= idx.hashes.len() {
+                    j = 0
+                }
+            }
+            idx.hashes[j] = v
+        }
+    }
+}
+
+/// The similarity score between two indexes, in `[0, max_score]`.
+pub fn SimIndex.score(a: SimIndex, b: SimIndex, max_score: u64) -> u64 {
+    let max_hashed = std.num.max(a.hashed, b.hashed)
+    if max_hashed == 0 {
+        return max_score
+    }
+    a.common(b) * max_score / max_hashed
+}
+
+priv fn SimIndex.common(a: SimIndex, b: SimIndex) -> u64 {
+    if a.num_hashes == 0 || b.num_hashes == 0 {
+        return 0
+    }
+    let si: u64 = 0
+    let di: u64 = 0
+    let common: u64 = 0
+    let sk = a.hashes[0] >> 32
+    let dk = b.hashes[0] >> 32
+    loop {
+        if sk == dk {
+            common += std.num.min(a.hashes[si] & 0xFFFF_FFFF, b.hashes[di] & 0xFFFF_FFFF)
+            si += 1
+            if si == a.hashes.len() {
+                break
+            }
+            sk = a.hashes[si] >> 32
+            di += 1
+            if di == b.hashes.len() {
+                break
+            }
+            dk = b.hashes[di] >> 32
+        } else if sk < dk {
+            si += 1
+            if si == a.hashes.len() {
+                break
+            }
+            sk = a.hashes[si] >> 32
+        } else {
+            di += 1
+            if di == b.hashes.len() {
+                break
+            }
+            dk = b.hashes[di] >> 32
+        }
+    }
+    common
+}

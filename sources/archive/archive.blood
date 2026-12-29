@@ -1,0 +1,676 @@
+namespace bleaks.sources.archive
+
+// Archive expansion for the fs source, ported from betterleaks v2.0.3
+// `sources/filesystem/file.go:96-404` and `archive_probe.go` (SPEC §5) with the
+// `mholt/archives` Identify and Extract behaviour they rely on.
+//
+// `expand` takes one file's bytes and calls `sink(path, bytes)` for every piece of
+// content betterleaks would chunk and scan: the file itself when it is not an archive,
+// a decompressed stream under the same path (`c.txt.gz`), or each regular archive member
+// under `outer!inner` paths (`a.zip!b.zip!c.txt`), recursively up to the depth limit.
+
+pub const DEFAULT_MAX_DEPTH: u64 = 8
+priv const PROBE_MIN: u64 = 512
+
+@derive(Copy, Eq, Show)
+pub enum Compression { Gz, Zstd, Zlib, Bz2, Xz, Lz4, Lzip, MinLz, Snappy, Brotli }
+
+@derive(Copy, Eq, Show)
+pub enum Container { Zip, Tar, Rar, SevenZip }
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    None
+    Compressed(Compression)
+    Archive(Container)
+    CompressedArchive { comp: Compression, container: Container }
+}
+
+/// How a decoder or member read ended. `Truncated` is Go's io.ErrUnexpectedEOF (the
+/// bytes so far are still scanned and probed); `Corrupt` is any other read error (the
+/// bytes so far are scanned as plain text); `Unsupported` means bleaks has no decoder.
+@derive(Copy, Eq, Show)
+pub enum Status { Ok, Truncated, Corrupt, Unsupported }
+
+pub struct Content {
+    pub data: Vec<u8>
+    pub status: Status
+}
+
+/// `--max-archive-depth` and the git source's archive-only mode (§2.6.5: plain blobs
+/// yield nothing).
+@derive(Copy)
+pub struct Options {
+    pub max_depth: u64 = DEFAULT_MAX_DEPTH
+    pub archive_only: bool = false
+}
+
+/// Warnings betterleaks would log while expanding (skipped archives, read errors,
+/// formats bleaks cannot decode).
+pub struct Report {
+    pub warnings: Vec<str> = []
+}
+
+@derive(Copy, Eq)
+priv enum ProbeErr { None, NoMatch, Error }
+
+priv struct Probe {
+    format: Format
+    err: ProbeErr
+    decoded: Option<Content>
+}
+
+/// Expand one file. `path` is the fragment path the walker would report for the file
+/// itself. `skip(path)` is the walker's prefilter; it is asked about each member's inner
+/// path and its full `!` path (`file.go:100, 328-333`); the walker has already checked
+/// `path`. `sink(path, bytes)` receives the content to chunk, in archive order; it is
+/// never called with empty bytes.
+pub fn expand(data: [u8], path: str, options: Options, skip: str -> bool, sink: (str, [u8]) -> ()) -> Report {
+    let report = Report {}
+    let outer: Vec<str> = []
+    process(data, .Ok, path, outer, 0, false, options, mut report, skip, sink)
+    report
+}
+
+/// `MaybeBuiltinArchive`: whether a blob could be a built-in archive by content or name.
+pub fn maybe_archive(name: str, data: [u8]) -> bool {
+    if data.len() > 0 {
+        let h = data[0..std.num.min(data.len(), PROBE_MIN)]
+        if !(match_compression(h) is .None) || !(match_archive_header(h) is .None) || could_be_tar(h) {
+            return true
+        }
+    }
+    has_builtin_archive_name_or_tgz(name)
+}
+
+priv fn full_path(outer: Vec<str>, name: str) -> str {
+    if outer.len() == 0 {
+        return name.clone()
+    }
+    let out = std.text.join(outer, "!")
+    out.push("!")
+    out.push(name)
+    out
+}
+
+priv fn process(
+    data: [u8],
+    status: Status,
+    name: str,
+    outer: Vec<str>,
+    depth: u64,
+    decompressed: bool,
+    options: Options,
+    mut report: Report,
+    skip: str -> bool,
+    sink: (str, [u8]) -> (),
+) {
+    let full = full_path(outer, name)
+    let archive_name = tgz_name(name)
+    let format = Format.None
+    let decoded: Option<Content> = .None
+    if options.max_depth > 0 || decompressed {
+        let probe = if status is .Corrupt {
+            Probe { format: .None, err: .Error, decoded: .None }
+        } else {
+            probe_content(data)
+        }
+        format = probe.format
+        decoded = probe.decoded
+        let plain_gzip = probe.err == .NoMatch && has_gzip_extension(archive_name)
+        if probe.err != .None && !decompressed && !plain_gzip && has_builtin_archive_name(archive_name) {
+            format = identify_by_name(archive_name)
+            decoded = .None
+        }
+        // Brotli has no magic bytes: it is matched only with a `.br` name (file.go:139-153).
+        // bleaks has no Brotli decoder, so such a file is reported and skipped.
+    } else if has_builtin_archive_name(archive_name) {
+        format = identify_by_name(archive_name)
+    }
+
+    if !(format is .None) {
+        if depth + 1 > options.max_depth {
+            if options.max_depth != 0 {
+                report.warnings.push("skipping archive: exceeds max archive depth: $full")
+            }
+            return
+        }
+        match format {
+            .Archive(c) => extract(c, data, name, outer, depth, options, mut report, skip, sink),
+            .Compressed(comp) => {
+                let content = decoded ?? decompress(comp, data)
+                if content.status is .Unsupported {
+                    report.warnings.push("skipping compressed file: unsupported format ${std.text.show(comp)}: $full")
+                    return
+                }
+                if !(content.status is .Ok) {
+                    report.warnings.push("error reading compressed file: $full")
+                }
+                process(content.data, content.status, name, outer, depth + 1, true, options, mut report, skip, sink)
+            }
+            .CompressedArchive { comp, container } => {
+                let content = decoded ?? decompress(comp, data)
+                if content.status is .Unsupported {
+                    report.warnings.push("skipping archive: unsupported format ${std.text.show(comp)}: $full")
+                    return
+                }
+                // Zip and 7z need a seekable copy of the decoded stream; a failed copy
+                // skips the archive (file.go:289-311).
+                if !(content.status is .Ok) && (container is .Zip | .SevenZip) {
+                    report.warnings.push("could not copy archive file: $full")
+                    return
+                }
+                extract(container, content.data, name, outer, depth, options, mut report, skip, sink)
+            }
+            .None => {}
+        }
+        return
+    }
+    // Only the file itself is dropped in archive-only mode; members and decoded streams
+    // are scanned (file.go:223, 350, 394).
+    if (options.archive_only && depth == 0) || data.len() == 0 {
+        return
+    }
+    sink(full, data)
+}
+
+/// Visit each regular member at depth + 1 (`extractorFragmentsOwned`).
+priv fn extract(
+    container: Container,
+    data: [u8],
+    name: str,
+    outer: Vec<str>,
+    depth: u64,
+    options: Options,
+    mut report: Report,
+    skip: str -> bool,
+    sink: (str, [u8]) -> (),
+) {
+    let full = full_path(outer, name)
+    let child_outer = outer.clone()
+    child_outer.push(name.clone())
+    match container {
+        .Zip => {
+            let .Some(files) = zip_files(data) else {
+                report.warnings.push("error reading archive: $full")
+                return
+            }
+            for f in files {
+                let inner = clean_path(f.name)
+                let kind = zip_mode_kind(f)
+                if kind == 2 {
+                    // getLinkTarget opens symlinks; a failed open ends the extraction.
+                    if zip_body(data, f) is .None {
+                        report.warnings.push("error reading archive: $full")
+                        return
+                    }
+                    continue
+                }
+                if kind != 0 {
+                    continue
+                }
+                let .Some(body) = zip_body(data, f) else {
+                    report.warnings.push("could not open archive inner file: $full")
+                    continue
+                }
+                if skip(inner) {
+                    continue
+                }
+                let child_full = full_path(child_outer, inner)
+                if skip(child_full) {
+                    continue
+                }
+                let content = zip_read(data, f, body)
+                member(content.data, content.status, inner, child_outer, depth, options, mut report, skip, sink)
+            }
+        }
+        .Tar => {
+            let pos: u64 = 0
+            loop {
+                let step = tar_next(data, pos)
+                let .Entry(e) = step else { break }
+                pos = e.next
+                if e.typeflag == 'g' {
+                    continue
+                }
+                let inner = clean_path(e.name)
+                if !tar_is_regular(e) {
+                    continue
+                }
+                if skip(inner) {
+                    if e.truncated {
+                        break
+                    }
+                    continue
+                }
+                let child_full = full_path(child_outer, inner)
+                if !skip(child_full) {
+                    let status = if e.truncated { Status.Truncated } else { Status.Ok }
+                    process(data[e.data_start..e.data_end], status, inner, child_outer, depth + 1, false, options, mut report, skip, sink)
+                }
+                if e.truncated {
+                    break
+                }
+            }
+        }
+        .Rar => report.warnings.push("skipping archive: unsupported format rar: $full"),
+        .SevenZip => {
+            let .Some(entries) = sevenzip_entries(data) else {
+                report.warnings.push("error reading archive: $full")
+                return
+            }
+            for e in entries {
+                let inner = clean_path(e.name)
+                if e.content.status is .Unsupported {
+                    report.warnings.push("skipping archive entry: unsupported 7z coder: ${full_path(child_outer, inner)}")
+                    continue
+                }
+                if skip(inner) || skip(full_path(child_outer, inner)) {
+                    continue
+                }
+                member(e.content.data, e.content.status, inner, child_outer, depth, options, mut report, skip, sink)
+            }
+        }
+    }
+}
+
+priv fn member(
+    bytes: Vec<u8>,
+    status: Status,
+    inner: str,
+    outer: Vec<str>,
+    depth: u64,
+    options: Options,
+    mut report: Report,
+    skip: str -> bool,
+    sink: (str, [u8]) -> (),
+) {
+    if !(status is .Ok) {
+        report.warnings.push("could not read archive content: ${full_path(outer, inner)}")
+    }
+    process(bytes, status, inner, outer, depth + 1, false, options, mut report, skip, sink)
+}
+
+/// `probeBuiltinContent` for a whole in-memory file.
+priv fn probe_content(data: [u8]) -> Probe {
+    let comp = match_compression(data)
+    if comp is .Some(c) {
+        return identify_compressed(c, data)
+    }
+    if match_archive_header(data) is .Some(c) {
+        return Probe { format: .Archive(c), err: .None, decoded: .None }
+    }
+    if could_be_tar(data) {
+        if tar_first_ok(data) {
+            return Probe { format: .Archive(.Tar), err: .None, decoded: .None }
+        }
+    }
+    Probe { format: .None, err: .NoMatch, decoded: .None }
+}
+
+/// `identifyCompressedBuiltin`: open the decoder, read up to 512 decoded bytes and look
+/// for a tar, zip, RAR or 7z inside.
+priv fn identify_compressed(comp: Compression, data: [u8]) -> Probe {
+    if comp is .MinLz | .Brotli {
+        return Probe { format: .Compressed(comp), err: .None, decoded: .None }
+    }
+    if !decoder_opens(comp, data) {
+        return Probe { format: .None, err: .Error, decoded: .None }
+    }
+    let content = decompress(comp, data)
+    if content.status is .Unsupported {
+        return Probe { format: .Compressed(comp), err: .None, decoded: .Some(content) }
+    }
+    if content.status is .Corrupt && content.data.len() < PROBE_MIN {
+        return Probe { format: .None, err: .Error, decoded: .None }
+    }
+    let head = content.data[0..std.num.min(content.data.len(), PROBE_MIN)]
+    let format = Format.Compressed(comp)
+    if match_archive_header(head) is .Some(c) {
+        format = .CompressedArchive { comp, container: c }
+    } else if head.len() == PROBE_MIN && could_be_tar(head) && tar_first_ok(content.data) {
+        format = .CompressedArchive { comp, container: .Tar }
+    }
+    Probe { format, err: .None, decoded: .Some(content) }
+}
+
+/// `matchBuiltinCompression` (archive_probe.go:302-349).
+pub fn match_compression(h: [u8]) -> Option<Compression> {
+    if h.len() < 2 {
+        return .None
+    }
+    let b0 = h[0]
+    let b1 = h[1]
+    if b0 == 0x1F && b1 == 0x8B {
+        return .Some(.Gz)
+    }
+    if b0 == 0x28 {
+        if h.len() >= 4 && b1 == 0xB5 && h[2] == 0x2F && h[3] == 0xFD {
+            return .Some(.Zstd)
+        }
+        if valid_zlib_header(b0, b1) {
+            return .Some(.Zlib)
+        }
+        return .None
+    }
+    if b0 == 'B' && h.len() >= 3 && b1 == 'Z' && h[2] == 'h' {
+        return .Some(.Bz2)
+    }
+    if b0 == 0xFD && h.len() >= 6 && b1 == '7' && h[2] == 'z' && h[3] == 'X' && h[4] == 'Z' && h[5] == 0 {
+        return .Some(.Xz)
+    }
+    if b0 == 0x04 && h.len() >= 4 && b1 == 0x22 && h[2] == 0x4D && h[3] == 0x18 {
+        return .Some(.Lz4)
+    }
+    if b0 == 'L' && h.len() >= 4 && b1 == 'Z' && h[2] == 'I' && h[3] == 'P' {
+        return .Some(.Lzip)
+    }
+    if b0 == 0xFF && h.len() >= 9 && b1 == 0x06 && h[2] == 0 && h[3] == 0 {
+        if h[4] == 'M' && h[5] == 'i' && h[6] == 'n' && h[7] == 'L' && h[8] == 'z' {
+            return .Some(.MinLz)
+        }
+        if h.len() >= 10 && h[4] == 's' && h[5] == 'N' && h[6] == 'a' && h[7] == 'P' && h[8] == 'p' && h[9] == 'Y' {
+            return .Some(.Snappy)
+        }
+        return .None
+    }
+    if b0 == 0x08 || b0 == 0x18 || b0 == 0x38 || b0 == 0x48 || b0 == 0x58 || b0 == 0x68 || b0 == 0x78 {
+        if valid_zlib_header(b0, b1) {
+            return .Some(.Zlib)
+        }
+    }
+    .None
+}
+
+/// The 32 RFC 1950 non-FDICT headers `archives.Zlib.Match` accepts.
+priv fn valid_zlib_header(first: u8, second: u8) -> bool {
+    first & 0x0F == 8 && first <= 0x78 && second & 0x20 == 0 && ((first.to_u64() << 8) | second.to_u64()) % 31 == 0
+}
+
+/// `matchBuiltinArchiveHeader`: zip, RAR 4/5 and 7z magic.
+pub fn match_archive_header(h: [u8]) -> Option<Container> {
+    if h.len() < 4 {
+        return .None
+    }
+    if h[0] == 'P' && h[1] == 'K' && ((h[2] == 3 && h[3] == 4) || (h[2] == 5 && h[3] == 6)) {
+        return .Some(.Zip)
+    }
+    if h[0] == 'R' && h.len() >= 7 && h[1] == 'a' && h[2] == 'r' && h[3] == '!' && h[4] == 0x1A && h[5] == 0x07 {
+        if h[6] == 0 || (h.len() >= 8 && h[6] == 1 && h[7] == 0) {
+            return .Some(.Rar)
+        }
+    }
+    if h[0] == '7' && h.len() >= 6 && h[1] == 'z' && h[2] == 0xBC && h[3] == 0xAF && h[4] == 0x27 && h[5] == 0x1C {
+        return .Some(.SevenZip)
+    }
+    .None
+}
+
+/// `couldBeTar`: a non-zero first block whose octal checksum matches its byte sum.
+pub fn could_be_tar(h: [u8]) -> bool {
+    if h.len() < PROBE_MIN {
+        return false
+    }
+    let start: u64 = 148
+    while start < 156 && (h[start] == ' ' || h[start] == 0) {
+        start += 1
+    }
+    let end: u64 = 156
+    while end > start && (h[end - 1] == ' ' || h[end - 1] == 0) {
+        end -= 1
+    }
+    let want: i64 = 0
+    for i in start..end {
+        let c = h[i]
+        if c == 0 {
+            break
+        }
+        if c < '0' || c > '7' {
+            return false
+        }
+        want = (want << 3) | (c - '0').to_i64()
+    }
+    let unsigned: i64 = 0
+    let signed: i64 = 0
+    let non_zero = false
+    for i in 0..PROBE_MIN {
+        let c = h[i]
+        if c != 0 {
+            non_zero = true
+        }
+        if i >= 148 && i < 156 {
+            c = ' '
+        }
+        unsigned += c.to_i64()
+        signed += if c >= 0x80 { c.to_i64() - 256 } else { c.to_i64() }
+    }
+    non_zero && (want == unsigned || want == signed)
+}
+
+/// The name archives.Identify sees: a `.tgz` extension becomes `.tar.gz` (file.go:131-135).
+priv fn tgz_name(name: str) -> str {
+    let ext = go_ext(name)
+    if eq_fold(ext, ".tgz") {
+        let out = name[0..name.len() - ext.len()].clone()
+        out.push(".tar.gz")
+        return out
+    }
+    name.clone()
+}
+
+/// Go's `filepath.Ext`: from the last dot of the last element.
+priv fn go_ext(name: str) -> view str {
+    let i = name.len()
+    while i > 0 {
+        let c = name.byte(i - 1)
+        if c == '/' {
+            break
+        }
+        if c == '.' {
+            return name[i - 1..name.len()]
+        }
+        i -= 1
+    }
+    name[name.len()..name.len()]
+}
+
+priv fn eq_fold(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if lower(a.byte(i)) != lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// `baseName`: the last element, ignoring trailing slashes.
+priv fn base_name(name: str) -> view str {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 {
+        return name[0..0]
+    }
+    let start = end
+    while start > 0 && name.byte(start - 1) != '/' {
+        start -= 1
+    }
+    name[start..end]
+}
+
+priv fn last_dot(s: str) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '.' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn base_ext_is(name: str, ext: str) -> bool {
+    let base = base_name(name)
+    let .Some(dot) = last_dot(base) else { return false }
+    base.len() - dot == ext.len() && eq_fold(base[dot..base.len()], ext)
+}
+
+priv fn has_brotli_extension(name: str) -> bool {
+    base_ext_is(name, ".br")
+}
+
+priv fn has_gzip_extension(name: str) -> bool {
+    base_ext_is(name, ".gz")
+}
+
+priv fn is_builtin_archive_ext(ext: str) -> bool {
+    for e in [".gz", ".xz", ".lz", ".mz", ".sz", ".s2", ".br", ".zz", ".7z", ".zip", ".tar", ".rar", ".bz2", ".lz4", ".zst"] {
+        if eq_fold(ext, e) {
+            return true
+        }
+    }
+    false
+}
+
+/// `hasBuiltinArchiveName`: a built-in extension, or a `.tar` segment before the last one.
+pub fn has_builtin_archive_name(name: str) -> bool {
+    let base = base_name(name)
+    let .Some(dot) = last_dot(base) else { return false }
+    if is_builtin_archive_ext(base[dot..base.len()]) {
+        return true
+    }
+    let rest = base[0..dot]
+    let i: u64 = 0
+    // Segments after the first dot of `rest`.
+    while i < rest.len() && rest.byte(i) != '.' {
+        i += 1
+    }
+    while i < rest.len() {
+        let s = i + 1
+        let e = s
+        while e < rest.len() && rest.byte(e) != '.' {
+            e += 1
+        }
+        if e - s == 3 && eq_fold(rest[s..e], "tar") {
+            return true
+        }
+        i = e
+    }
+    false
+}
+
+priv fn has_builtin_archive_name_or_tgz(name: str) -> bool {
+    base_ext_is(name, ".tgz") || has_builtin_archive_name(name)
+}
+
+/// `archives.Identify(ctx, name, nil)`: match compression by the last extension and an
+/// archive by extension (tar: any dot segment after the first).
+pub fn identify_by_name(name: str) -> Format {
+    let base = base_name(name)
+    let ext = go_ext(base)
+    let comp: Option<Compression> = .None
+    if eq_fold(ext, ".gz") {
+        comp = .Some(.Gz)
+    } else if eq_fold(ext, ".zst") {
+        comp = .Some(.Zstd)
+    } else if eq_fold(ext, ".zz") {
+        comp = .Some(.Zlib)
+    } else if eq_fold(ext, ".bz2") {
+        comp = .Some(.Bz2)
+    } else if eq_fold(ext, ".xz") {
+        comp = .Some(.Xz)
+    } else if eq_fold(ext, ".lz4") {
+        comp = .Some(.Lz4)
+    } else if eq_fold(ext, ".lz") {
+        comp = .Some(.Lzip)
+    } else if eq_fold(ext, ".mz") {
+        comp = .Some(.MinLz)
+    } else if eq_fold(ext, ".sz") || eq_fold(ext, ".s2") {
+        comp = .Some(.Snappy)
+    } else if eq_fold(ext, ".br") {
+        comp = .Some(.Brotli)
+    }
+    let container: Option<Container> = .None
+    if eq_fold(ext, ".zip") {
+        container = .Some(.Zip)
+    } else if eq_fold(ext, ".rar") {
+        container = .Some(.Rar)
+    } else if eq_fold(ext, ".7z") {
+        container = .Some(.SevenZip)
+    } else if has_tar_segment(base) {
+        container = .Some(.Tar)
+    }
+    match (comp, container) {
+        (.Some(c), .Some(k)) => .CompressedArchive { comp: c, container: k },
+        (.Some(c), .None) => .Compressed(c),
+        (.None, .Some(k)) => .Archive(k),
+        (.None, .None) => .None,
+    }
+}
+
+/// `archives.Tar.Match` by name: "tar" among `strings.Split(lower(name), ".")[1:]`.
+priv fn has_tar_segment(base: str) -> bool {
+    let i: u64 = 0
+    while i < base.len() && base.byte(i) != '.' {
+        i += 1
+    }
+    while i < base.len() {
+        let s = i + 1
+        let e = s
+        while e < base.len() && base.byte(e) != '.' {
+            e += 1
+        }
+        if e - s == 3 && eq_fold(base[s..e], "tar") {
+            return true
+        }
+        i = e
+    }
+    false
+}
+
+/// Go's `filepath.Clean` for slash-separated paths.
+pub fn clean_path(p: str) -> str {
+    if p.is_empty() {
+        return "."
+    }
+    let rooted = p.byte(0) == '/'
+    let parts: Vec<str> = []
+    let i: u64 = 0
+    while i < p.len() {
+        let j = i
+        while j < p.len() && p.byte(j) != '/' {
+            j += 1
+        }
+        let seg = p[i..j]
+        if seg.len() == 0 || seg == "." {
+            // skip
+        } else if seg == ".." {
+            if parts.len() > 0 && parts[parts.len() - 1] != ".." {
+                let _ = parts.pop() ?? ""
+            } else if !rooted {
+                parts.push("..")
+            }
+        } else {
+            parts.push(seg.clone())
+        }
+        i = j + 1
+    }
+    let body = std.text.join(parts, "/")
+    if rooted {
+        let out = "/"
+        out.push(body)
+        return out
+    }
+    if body.is_empty() {
+        return "."
+    }
+    body
+}

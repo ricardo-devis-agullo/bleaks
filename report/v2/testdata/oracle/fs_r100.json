@@ -1,0 +1,672 @@
+{
+ "schema_version": "1",
+ "findings": [
+ {
+  "rule_id": "plain",
+  "rule_hash": "53518d98768a24c32a902fc9f058d74bbf6e617a939cff64236d2b21e994a756",
+  "description": "",
+  "confidence": "",
+  "match": {
+   "full": "REDACTED",
+   "value": "REDACTED",
+   "entropy": 4.00,
+   "fingerprint": "f19d23274aee6655e91a49276cfcc02b81463d2616b2e4d1cf88e76e62772222"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/long.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 3002,
+   "end_column": 3017
+  }
+ },
+ {
+  "rule_id": "plain",
+  "rule_hash": "53518d98768a24c32a902fc9f058d74bbf6e617a939cff64236d2b21e994a756",
+  "description": "",
+  "confidence": "",
+  "match": {
+   "full": "REDACTED",
+   "value": "REDACTED",
+   "entropy": 4.00,
+   "fingerprint": "da1ef7a04ffd84c2733481aac3eda394ce5a0050c7c447e88336dc4836c89bfd"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/a.zip!b.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 1,
+   "end_column": 16
+  }
+ },
+ {
+  "rule_id": "plain",
+  "rule_hash": "53518d98768a24c32a902fc9f058d74bbf6e617a939cff64236d2b21e994a756",
+  "description": "",
+  "confidence": "",
+  "match": {
+   "full": "REDACTED",
+   "value": "REDACTED",
+   "entropy": 1.92,
+   "fingerprint": "39dcbef39fb10a7f0219b1cb8fcf7972d4bcb02284148c287982185e54b720f0"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/uni.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 12,
+   "end_column": 27
+  }
+ },
+ {
+  "rule_id": "pem",
+  "rule_hash": "f807e44997b9242ba200dcddbc1f67fae03eb8504eeec7efed298862592ca326",
+  "description": "PEM file",
+  "confidence": "",
+  "match": {
+   "full": "file detected: fs/k.pem",
+   "value": ""
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/k.pem"
+  }
+ },
+ {
+  "rule_id": "tok",
+  "rule_hash": "048a8b6257d402d9f893087447a04f39859ac28f1006da091864aaa2d5d8dd6e",
+  "description": "Token \u003cwith\u003e \u0026 \"quotes\"",
+  "confidence": "high",
+  "encodings": [
+   "hex"
+  ],
+  "decode_depth": 1,
+  "match": {
+   "full": "SECRET=REDACTED",
+   "value": "REDACTED",
+   "entropy": 2.58,
+   "fingerprint": "493e76707eb17115bcfd56831b1a5f158e038a73a14cd6187cab6c611319f0ef",
+   "captures": {
+    "val": "REDACTED"
+   }
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/hex.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 5,
+   "end_column": 54
+  },
+  "tags": [
+   "alpha",
+   "b\u003c\u003e\u0026"
+  ]
+ },
+ {
+  "rule_id": "pk",
+  "rule_hash": "64b8c0fe6e179e25197e2ac3e7a84223e195b41a9d8be89fd0b18f28e4b25636",
+  "description": "Primary key",
+  "confidence": "low",
+  "match": {
+   "full": "REDACTED",
+   "value": "REDACTED",
+   "entropy": 3.46,
+   "fingerprint": "dccfbd61e9d42f7e72757ae6882aca0de53727469ac1f461655723d4021f8e20"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/comp.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 1,
+   "end_column": 11
+  },
+  "component_sets": [
+   {
+    "components": [
+     {
+      "rule_hash": "bb79461e06e38b1969bbbfe520ce5346436251ff47a40ccec97e2a11ffbff4f2",
+      "rule_id": "pid",
+      "match": {
+       "full": "id_REDACTED",
+       "value": "REDACTED",
+       "entropy": 0.00,
+       "fingerprint": "ee79976c9380d5e337fc1c095ece8c8f22f91f306ceeb161fa51fecede2c4ba1",
+       "captures": {
+        "n": "REDACTED"
+       }
+      },
+      "location": {
+       "path": "fs/comp.txt",
+       "start_line": 2,
+       "end_line": 2,
+       "start_column": 1,
+       "end_column": 11
+      }
+     },
+     {
+      "rule_hash": "2a60f84670e66fdba20268a7e44c69da9d62eeb0c2cd8295bf35efd991649906",
+      "rule_id": "popt",
+      "optional": true,
+      "match": {
+       "full": "REDACTED",
+       "value": "REDACTED",
+       "entropy": 1.77,
+       "fingerprint": "285cef591fe9e41d1bfb9a65e661b755857f650a34d6c58656efdf6f9878fdb1"
+      },
+      "location": {
+       "path": "fs/comp.txt",
+       "start_line": 5,
+       "end_line": 5,
+       "start_column": 1,
+       "end_column": 10
+      }
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "rule_id": "tok",
+  "rule_hash": "048a8b6257d402d9f893087447a04f39859ac28f1006da091864aaa2d5d8dd6e",
+  "description": "Token \u003cwith\u003e \u0026 \"quotes\"",
+  "confidence": "high",
+  "encodings": [
+   "base64"
+  ],
+  "decode_depth": 2,
+  "match": {
+   "full": "SECRET=REDACTED",
+   "value": "REDACTED",
+   "entropy": 1.50,
+   "fingerprint": "005c15857262388448383230061ee8b67464ec35036d93e856a6f56b9a00ea94",
+   "captures": {
+    "val": "REDACTED"
+   }
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/enc2.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 6,
+   "end_column": 53
+  },
+  "tags": [
+   "alpha",
+   "b\u003c\u003e\u0026"
+  ]
+ },
+ {
+  "rule_id": "pk",
+  "rule_hash": "64b8c0fe6e179e25197e2ac3e7a84223e195b41a9d8be89fd0b18f28e4b25636",
+  "description": "Primary key",
+  "confidence": "low",
+  "match": {
+   "full": "REDACTED",
+   "value": "REDACTED",
+   "entropy": 1.28,
+   "fingerprint": "de4887dd49eba6d47234a4d3872c8a32abb49e0aa15743154ea87dd87a9c685f"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/comp2.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 1,
+   "end_column": 11
+  },
+  "component_sets": [
+   {
+    "components": [
+     {
+      "rule_hash": "bb79461e06e38b1969bbbfe520ce5346436251ff47a40ccec97e2a11ffbff4f2",
+      "rule_id": "pid",
+      "match": {
+       "full": "id_REDACTED",
+       "value": "REDACTED",
+       "entropy": 0.00,
+       "fingerprint": "1f3ce40415a2081fa3eee75fc39fff8e56c22270d1a978a7249b592dcebd20b4",
+       "captures": {
+        "n": "REDACTED"
+       }
+      },
+      "location": {
+       "path": "fs/comp2.txt",
+       "start_line": 1,
+       "end_line": 1,
+       "start_column": 13,
+       "end_column": 23
+      }
+     }
+    ]
+   },
+   {
+    "components": [
+     {
+      "rule_hash": "bb79461e06e38b1969bbbfe520ce5346436251ff47a40ccec97e2a11ffbff4f2",
+      "rule_id": "pid",
+      "match": {
+       "full": "id_REDACTED",
+       "value": "REDACTED",
+       "entropy": 0.00,
+       "fingerprint": "fb398cc690e15ddba43ee811b6c0d3ec190901ad3df377fec9a1f9004b919a06",
+       "captures": {
+        "n": "REDACTED"
+       }
+      },
+      "location": {
+       "path": "fs/comp2.txt",
+       "start_line": 1,
+       "end_line": 1,
+       "start_column": 25,
+       "end_column": 35
+      }
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "rule_id": "multi",
+  "rule_hash": "b36b634cd4a0a59fbd24f2cda1f85d4f3646d64e5c1456aa4b4ad8097f103c80",
+  "description": "Multi-line key",
+  "confidence": "medium",
+  "match": {
+   "full": "BEGIN KEY\nREDACTED\nEND KEY",
+   "value": "REDACTED",
+   "entropy": 4.00,
+   "fingerprint": "a8f6c5761ef77dc9dd1732bde48ea7be63436039abd1a2ed9f95f7c992289f90",
+   "captures": {
+    "body": "REDACTED"
+   }
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/multi.txt",
+   "start_line": 2,
+   "end_line": 5,
+   "start_column": 1,
+   "end_column": 7
+  }
+ },
+ {
+  "rule_id": "multi",
+  "rule_hash": "b36b634cd4a0a59fbd24f2cda1f85d4f3646d64e5c1456aa4b4ad8097f103c80",
+  "description": "Multi-line key",
+  "confidence": "medium",
+  "match": {
+   "full": "BEGIN KEY\nREDACTED\nEND KEY",
+   "value": "REDACTED",
+   "entropy": 2.56,
+   "fingerprint": "65c649ee015c8cea61e1474ffd90eab6ed94d5069620aa473993c2e5d822babe",
+   "captures": {
+    "body": "REDACTED"
+   }
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/big.txt",
+   "start_line": 1,
+   "end_line": 9,
+   "start_column": 1,
+   "end_column": 7
+  }
+ },
+ {
+  "rule_id": "tok",
+  "rule_hash": "048a8b6257d402d9f893087447a04f39859ac28f1006da091864aaa2d5d8dd6e",
+  "description": "Token \u003cwith\u003e \u0026 \"quotes\"",
+  "confidence": "high",
+  "encodings": [
+   "base64"
+  ],
+  "decode_depth": 1,
+  "match": {
+   "full": "SECRET=REDACTED",
+   "value": "REDACTED",
+   "entropy": 2.65,
+   "fingerprint": "98bfd24a3510bb675e13931f6153716c892dd844f8b9b846738d6f1e4a916c15",
+   "captures": {
+    "val": "REDACTED"
+   }
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/enc.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 5,
+   "end_column": 28
+  },
+  "tags": [
+   "alpha",
+   "b\u003c\u003e\u0026"
+  ]
+ },
+ {
+  "rule_id": "tok",
+  "rule_hash": "048a8b6257d402d9f893087447a04f39859ac28f1006da091864aaa2d5d8dd6e",
+  "description": "Token \u003cwith\u003e \u0026 \"quotes\"",
+  "confidence": "high",
+  "match": {
+   "full": "SECRET=REDACTED",
+   "value": "REDACTED",
+   "entropy": 4.49,
+   "fingerprint": "84b2dd86ab947d879800940914500f161f51ad1c7b0cd43ef849afb1628ce957",
+   "captures": {
+    "val": "REDACTED"
+   }
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/a.txt",
+   "start_line": 2,
+   "end_line": 2,
+   "start_column": 1,
+   "end_column": 52
+  },
+  "tags": [
+   "alpha",
+   "b\u003c\u003e\u0026"
+  ]
+ },
+ {
+  "rule_id": "tok",
+  "rule_hash": "048a8b6257d402d9f893087447a04f39859ac28f1006da091864aaa2d5d8dd6e",
+  "description": "Token \u003cwith\u003e \u0026 \"quotes\"",
+  "confidence": "high",
+  "match": {
+   "full": "SECRET=REDACTED",
+   "value": "REDACTED",
+   "entropy": 1.00,
+   "fingerprint": "fb8e20fc2e4c3f248c60c39bd652f3c1347298bb977b8b4d5903b85055620603",
+   "captures": {
+    "val": "REDACTED"
+   }
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/bad.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 1,
+   "end_column": 9
+  },
+  "tags": [
+   "alpha",
+   "b\u003c\u003e\u0026"
+  ]
+ },
+ {
+  "rule_id": "tok",
+  "rule_hash": "048a8b6257d402d9f893087447a04f39859ac28f1006da091864aaa2d5d8dd6e",
+  "description": "Token \u003cwith\u003e \u0026 \"quotes\"",
+  "confidence": "high",
+  "match": {
+   "full": "SECRET=REDACTED",
+   "value": "REDACTED",
+   "entropy": 1.58,
+   "fingerprint": "9eb6203435cb3e0033f544e3bf6f1b74b138c765fc489a38a092e8f7adbd9638",
+   "captures": {
+    "val": "REDACTED"
+   }
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/REDACTED.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 5,
+   "end_column": 14
+  },
+  "tags": [
+   "alpha",
+   "b\u003c\u003e\u0026"
+  ]
+ },
+ {
+  "rule_id": "tok",
+  "rule_hash": "048a8b6257d402d9f893087447a04f39859ac28f1006da091864aaa2d5d8dd6e",
+  "description": "Token \u003cwith\u003e \u0026 \"quotes\"",
+  "confidence": "high",
+  "match": {
+   "full": "SECRET=REDACTED",
+   "value": "REDACTED",
+   "entropy": 1.58,
+   "fingerprint": "ac51dae134900a3fccb24e20596da777174139a09f9567ce900647f648f234c8",
+   "captures": {
+    "val": "REDACTED"
+   }
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/dup.txt",
+   "start_line": 2,
+   "end_line": 2,
+   "start_column": 1,
+   "end_column": 13
+  },
+  "tags": [
+   "alpha",
+   "b\u003c\u003e\u0026"
+  ]
+ },
+ {
+  "rule_id": "tok",
+  "rule_hash": "048a8b6257d402d9f893087447a04f39859ac28f1006da091864aaa2d5d8dd6e",
+  "description": "Token \u003cwith\u003e \u0026 \"quotes\"",
+  "confidence": "high",
+  "encodings": [
+   "percent"
+  ],
+  "decode_depth": 1,
+  "match": {
+   "full": "SECRET=REDACTED",
+   "value": "REDACTED",
+   "entropy": 3.12,
+   "fingerprint": "b0908bd1f9e088f07ac984444a23293bdde98e69d8a40f2f5a462951ea3cf608",
+   "captures": {
+    "val": "REDACTED"
+   }
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/pct.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 5,
+   "end_column": 27
+  },
+  "tags": [
+   "alpha",
+   "b\u003c\u003e\u0026"
+  ]
+ },
+ {
+  "rule_id": "tok",
+  "rule_hash": "048a8b6257d402d9f893087447a04f39859ac28f1006da091864aaa2d5d8dd6e",
+  "description": "Token \u003cwith\u003e \u0026 \"quotes\"",
+  "confidence": "high",
+  "match": {
+   "full": "SECRET=REDACTED",
+   "value": "REDACTED",
+   "entropy": 2.75,
+   "fingerprint": "5b8765931ded06ac39c11c47f83f7457636af4780d72900c1a0131f4ccb96c85",
+   "captures": {
+    "val": "REDACTED"
+   }
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/tabs.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 7,
+   "end_column": 21
+  },
+  "tags": [
+   "alpha",
+   "b\u003c\u003e\u0026"
+  ]
+ },
+ {
+  "rule_id": "plain",
+  "rule_hash": "53518d98768a24c32a902fc9f058d74bbf6e617a939cff64236d2b21e994a756",
+  "description": "",
+  "confidence": "",
+  "encodings": [
+   "base64"
+  ],
+  "decode_depth": 1,
+  "match": {
+   "full": "REDACTED",
+   "value": "REDACTED",
+   "entropy": 4.00,
+   "fingerprint": "f19d23274aee6655e91a49276cfcc02b81463d2616b2e4d1cf88e76e62772222"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/enc3.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 6,
+   "end_column": 61
+  }
+ },
+ {
+  "rule_id": "qk",
+  "rule_hash": "9d20751b07994bf6ad8d57d19473884adcd7be1d46c0c068b64b7ebbd6e17d93",
+  "description": "Primary with unbounded component",
+  "confidence": "",
+  "encodings": [
+   "base64"
+  ],
+  "decode_depth": 1,
+  "match": {
+   "full": "REDACTED",
+   "value": "REDACTED",
+   "entropy": 0.866,
+   "fingerprint": "9a9e57ab151cf3a0735182fe15323f290706f8cb7338bb2c68901cb1aa8c04bb"
+  },
+  "attributes": {
+   "resource": "fs.content"
+  },
+  "location": {
+   "path": "fs/enc3.txt",
+   "start_line": 1,
+   "end_line": 1,
+   "start_column": 6,
+   "end_column": 61
+  },
+  "component_sets": [
+   {
+    "components": [
+     {
+      "rule_hash": "bb79461e06e38b1969bbbfe520ce5346436251ff47a40ccec97e2a11ffbff4f2",
+      "rule_id": "pid",
+      "match": {
+       "full": "id_REDACTED",
+       "value": "REDACTED",
+       "entropy": 0.00,
+       "fingerprint": "4071572612d01c01f89b61bd04c889ab355b6071d02d6c42969551cff5187211",
+       "captures": {
+        "n": "REDACTED"
+       }
+      },
+      "location": {
+       "path": "fs/enc3.txt",
+       "start_line": 1,
+       "end_line": 1,
+       "start_column": 6,
+       "end_column": 61
+      },
+      "encodings": [
+       "base64"
+      ],
+      "decode_depth": 1
+     }
+    ]
+   }
+  ]
+ }
+]
+,
+ "scan": {
+  "state": "complete",
+  "source": {
+   "type": "filesystem",
+   "targets": [
+    "fs"
+   ]
+  },
+  "started": "2026-12-29T10:00:55.113997Z",
+  "finished": "2026-12-29T10:00:55.118284Z",
+  "betterleaks_version": "2.0.3",
+  "config_hash": "735386971ec8a14874ced81a03ad992075f7d2ea57bb1930eaa4471e20d2772b",
+  "bytes_scanned": 6598,
+  "num_findings": 19,
+  "confidence_counts": {
+   "high": 9,
+   "medium": 2,
+   "low": 2,
+   "none": 6,
+   "other": 0
+  },
+  "severity_counts": {
+   "high": 0,
+   "medium": 0,
+   "unknown": 0,
+   "none": 19
+  },
+  "status_counts": {
+   "valid": 0,
+   "invalid": 0,
+   "revoked": 0,
+   "needs_validation": 0,
+   "unknown": 0,
+   "error": 0,
+   "none": 19
+  }
+ }
+}

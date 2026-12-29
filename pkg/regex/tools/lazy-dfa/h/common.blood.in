@@ -1,0 +1,224 @@
+namespace h
+
+/// Rewrite Go `regexp` syntax that pkg/regex reads differently. Go reads a `{` that does not open
+/// a valid `{n}`, `{n,}` or `{n,m}` bound, and any `}` outside one, as a literal brace.
+pub fn go_syntax(pattern: str) -> str {
+    let b: [u8] = pattern
+    if !pattern.contains("{") && !pattern.contains("}") {
+        return pattern.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    let i: u64 = 0
+    let in_class = false
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            out.push_byte(c)
+            out.push_byte(b[i + 1])
+            i += 2
+            continue
+        }
+        if in_class {
+            if c == '[' && i + 1 < b.len() && b[i + 1] == ':' {
+                let close = find_from(b, ":]", i + 2)
+                if close > i {
+                    out.push_bytes(b[i..close + 2])
+                    i = close + 2
+                    continue
+                }
+            }
+            if c == ']' { in_class = false }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '[' {
+            in_class = true
+            out.push_byte(c)
+            i += 1
+            if i < b.len() && b[i] == '^' {
+                out.push_byte('^')
+                i += 1
+            }
+            if i < b.len() && b[i] == ']' {
+                out.push_byte(']')
+                i += 1
+            }
+            continue
+        }
+        if c == '{' {
+            let end = bound_end(b, i)
+            if end > i {
+                out.push_bytes(b[i..end + 1])
+                i = end + 1
+                continue
+            }
+            out.push_str("\\{")
+            i += 1
+            continue
+        }
+        if c == '}' {
+            out.push_str("\\}")
+            i += 1
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? pattern.clone()
+}
+
+/// The index of the `}` closing a valid repetition bound opened at `at`, or `at` when there is none.
+priv fn bound_end(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    let digits: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        i += 1
+        digits += 1
+    }
+    if digits == 0 || i >= b.len() {
+        return at
+    }
+    if b[i] == '}' {
+        return i
+    }
+    if b[i] != ',' {
+        return at
+    }
+    i += 1
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        i += 1
+    }
+    if i < b.len() && b[i] == '}' { i } else { at }
+}
+
+priv fn find_from(b: [u8], needle: str, from: u64) -> u64 {
+    let n: [u8] = needle
+    let i = from
+    while i + n.len() <= b.len() {
+        if b[i..i + n.len()] == n {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+/// `pattern` with Go's ASCII Perl classes spelled out, for parsing against the builtin Unicode
+/// tables: `\w \d \s` (and negations) become ASCII classes and `\b \B` ASCII boundaries.
+/// `.None` when a negated Perl class sits inside a bracket class, which has no such spelling.
+pub fn ascii_perl_classes(pattern: str) -> Option<str> {
+    let b: [u8] = pattern
+    let out = std.bytes.Bytes.with_capacity(b.len() + 32)
+    let i: u64 = 0
+    let in_class = false
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            let e = b[i + 1]
+            let spelled: str = if in_class {
+                if e == 'w' { "0-9A-Za-z_" } else if e == 'd' { "0-9" } else if e == 's' { "\\t\\n\\f\\r " } else if e == 'W' || e == 'D' || e == 'S' { return .None } else { "" }
+            } else if e == 'w' {
+                "[0-9A-Za-z_]"
+            } else if e == 'W' {
+                "[^0-9A-Za-z_]"
+            } else if e == 'd' {
+                "[0-9]"
+            } else if e == 'D' {
+                "[^0-9]"
+            } else if e == 's' {
+                "[\\t\\n\\f\\r ]"
+            } else if e == 'S' {
+                "[^\\t\\n\\f\\r ]"
+            } else if e == 'b' {
+                "(?-u:\\b)"
+            } else if e == 'B' {
+                "(?-u:\\B)"
+            } else {
+                ""
+            }
+            if spelled.is_empty() {
+                out.push_byte(c)
+                out.push_byte(e)
+            } else {
+                out.push_str(spelled)
+            }
+            i += 2
+            continue
+        }
+        if in_class {
+            if c == '[' && i + 1 < b.len() && b[i + 1] == ':' {
+                let close = find_from(b, ":]", i + 2)
+                if close > i {
+                    out.push_bytes(b[i..close + 2])
+                    i = close + 2
+                    continue
+                }
+            }
+            if c == ']' { in_class = false }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '[' {
+            in_class = true
+            out.push_byte(c)
+            i += 1
+            if i < b.len() && b[i] == '^' {
+                out.push_byte('^')
+                i += 1
+            }
+            if i < b.len() && b[i] == ']' {
+                out.push_byte(']')
+                i += 1
+            }
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    .Some(out.to_str() ?? pattern.clone())
+}
+
+/// bleaks' `compile_regex`: ConstBounded first, then Runtime, then ASCII-spelled Perl classes.
+pub fn compile_regex(pattern: str) -> regex.Matcher fails { regex.Refused } {
+    let tables = regex.ascii()
+    let pattern = go_syntax(pattern)
+    if (try regex.Matcher.compile_with_unicode(pattern, tables, regex.CompileOptions {})) is .Ok(m) {
+        return m
+    }
+    let runtime = try regex.Matcher.compile_with_unicode(pattern, tables, regex.CompileOptions { budget: .Runtime })
+    match runtime {
+        .Ok(m) => m,
+        .Err(e) => {
+            if ascii_perl_classes(pattern) is .Some(spelled) {
+                if (try regex.parse_runtime(spelled)) is .Ok(parsed) {
+                    if (try regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })) is .Ok(m) {
+                        return m
+                    }
+                }
+            }
+            fail e
+        },
+    }
+}
+
+priv fn hexval(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else { c - 'a' + 10 }
+}
+
+/// Decode a lowercase hex line into bytes.
+pub fn unhex_bytes(line: str) -> Vec<u8> {
+    let b: [u8] = line
+    let out: Vec<u8> = Vec.with_capacity(b.len() / 2)
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        out.push(hexval(b[i]) * 16 + hexval(b[i + 1]))
+        i += 2
+    }
+    out
+}
+
+/// Decode a lowercase hex line into a UTF-8 string.
+pub fn unhex(line: str) -> str {
+    std.text.from_utf8(unhex_bytes(line)) ?? ""
+}

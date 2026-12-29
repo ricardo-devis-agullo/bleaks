@@ -1,0 +1,157 @@
+namespace bleaks.detect
+
+// The scanner's per-fragment masking (SPEC §6.4 stage 1, `report.RedactSourceText`): each
+// finding's full match, line and context can hold other findings' values, so mask every value
+// of the fragment (and the suppressed ones) in them. Values and captures stay intact.
+
+/// Non-empty, deduplicated, longest first (stable) (`credentialSecretsForRedaction`).
+pub fn redaction_secrets(values: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = []
+    let out: Vec<str> = []
+    for v in values {
+        if !v.is_empty() && seen.insert(v.clone()) {
+            out.push(v.clone())
+        }
+    }
+    // Stable insertion sort by length, descending.
+    let i: u64 = 1
+    while i < out.len() {
+        let j = i
+        while j > 0 && out[j - 1].len() < out[j].len() {
+            let a = out[j - 1].clone()
+            out[j - 1] = out[j].clone()
+            out[j] = a
+            j -= 1
+        }
+        i += 1
+    }
+    out
+}
+
+/// A `strings.NewReplacer(secret1, mask1, ...)` for secrets ordered longest first
+/// (`secretReplacer`).
+pub struct SecretReplacer {
+    pub secrets: Vec<str> = []
+    pub masks: Vec<str> = []
+}
+
+pub fn SecretReplacer.new(secrets: Vec<str>, percent: u64) -> SecretReplacer {
+    let r = SecretReplacer { secrets: secrets.clone() }
+    for s in secrets {
+        let masked = if percent >= 100 { "REDACTED" } else { bleaks.mask_secret(s, percent) }
+        if percent < 100 {
+            for other in secrets {
+                if other.len() < s.len() {
+                    let visible = trim_dots(masked)
+                    if (try visible.find(other)) is .Ok(at) {
+                        let keep = trim_dots(bleaks.mask_secret(other, percent)).len()
+                        masked = bleaks.prefix(visible, at + keep)
+                        masked.push("...")
+                    }
+                }
+            }
+        }
+        r.masks.push(masked)
+    }
+    r
+}
+
+priv fn trim_dots(s: str) -> str {
+    if s.ends_with("...") { bleaks.prefix(s, s.len() - 3) } else { s.clone() }
+}
+
+/// Left to right, non-overlapping; at each position the first secret in list order wins.
+pub fn SecretReplacer.replace(r: SecretReplacer, text: str) -> str {
+    if r.secrets.len() == 0 || text.is_empty() {
+        return text.clone()
+    }
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let hit = false
+        for k in 0..r.secrets.len() {
+            let s: [u8] = r.secrets[k]
+            if i + s.len() <= b.len() && b[i..i + s.len()] == s {
+                out.push_str(r.masks[k])
+                i += s.len()
+                hit = true
+                break
+            }
+        }
+        if !hit {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
+/// `replaceMatchLine`: mask `line` and move the value offset when it can still be found.
+priv fn replace_match_line(r: SecretReplacer, line: str, value: str, masked_value: str, value_offset: i64) -> (str, i64) {
+    let full = r.replace(line)
+    if value_offset <= 0 {
+        return (full, 0)
+    }
+    let off = (value_offset - 1).to_u64()
+    let n = line.len()
+    if !value.is_empty() && off + value.len() <= n && bleaks.config.slice_bytes(line, off, off + value.len()) == value {
+        let pre = r.replace(bleaks.config.slice_bytes(line, 0, off))
+        let val = r.replace(value)
+        let suf = r.replace(bleaks.config.slice_bytes(line, off + value.len(), n))
+        if pre.len() + val.len() + suf.len() == full.len() && full.starts_with(pre) && bleaks.config.slice_bytes(full, pre.len(), full.len()).starts_with(val) && full.ends_with(suf) {
+            return (full, pre.len().to_i64() + 1)
+        }
+    } else if !masked_value.is_empty() && off + masked_value.len() <= n && bleaks.config.slice_bytes(line, off, off + masked_value.len()) == masked_value {
+        let pre = r.replace(bleaks.config.slice_bytes(line, 0, off))
+        let suf = r.replace(bleaks.config.slice_bytes(line, off + masked_value.len(), n))
+        if pre.len() + masked_value.len() + suf.len() == full.len() && full.starts_with(pre) && bleaks.config.slice_bytes(full, pre.len(), full.len()).starts_with(masked_value) && full.ends_with(suf) {
+            return (full, pre.len().to_i64() + 1)
+        }
+    }
+    (full, 0)
+}
+
+priv fn redact_match(r: SecretReplacer, mut m: bleaks.Match) {
+    let masked_value = r.replace(m.value)
+    m.full = r.replace(m.full)
+    let (line, off) = replace_match_line(r, m.line, m.value, masked_value, m.value_offset)
+    m.line = line
+    m.value_offset = off
+    m.context = r.replace(m.context)
+}
+
+/// `RedactSourceText` over one fragment's findings.
+pub fn redact_source_text(mut findings: Vec<bleaks.Finding>, percent: u64, extra: Vec<str>) {
+    if findings.len() == 0 || (findings.len() < 2 && extra.len() == 0) {
+        return
+    }
+    let values = extra.clone()
+    for f in findings {
+        push_credentials(mut values, f)
+    }
+    let secrets = redaction_secrets(values)
+    if secrets.len() == 0 {
+        return
+    }
+    let r = SecretReplacer.new(secrets, percent)
+    for i in 0..findings.len() {
+        redact_match(r, mut findings[i].matched)
+        for si in 0..findings[i].component_sets.len() {
+            for ci in 0..findings[i].component_sets[si].components.len() {
+                redact_match(r, mut findings[i].component_sets[si].components[ci].matched)
+            }
+        }
+    }
+}
+
+test "secret replacer masks longest first without overlap" {
+    let secrets = redaction_secrets(["abc", "", "abcdef", "abc", "xy"])
+    assert secrets == ["abcdef", "abc", "xy"]
+    let r = SecretReplacer.new(secrets, 100)
+    assert r.replace("k=abcdef abc xyz") == "k=REDACTED REDACTED REDACTEDz"
+    let h = SecretReplacer.new(["abcdefgh"], 50)
+    assert h.replace("[abcdefgh]") == "[abcd...]"
+    let nested = SecretReplacer.new(["abcdefghij", "bcd"], 50)
+    assert nested.masks[0] == "abc..."
+}

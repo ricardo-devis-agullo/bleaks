@@ -1,0 +1,1103 @@
+/// RE2-style lazy (hybrid) DFA over a `PikeProg`: the searches the PikeVM used to run (lazy,
+/// multiline, mixed-anchor, large-alphabet and runtime-fallback patterns) step one cached table
+/// entry per symbol instead of a thread list.
+///
+/// A forward state is the PikeVM's ordered thread list between two symbols, plus what the closure
+/// at the next position needs to know about the symbol before it (its look-behind signature) and
+/// whether a new start may still be seeded. A transition runs the PikeVM's own epsilon closure
+/// (same priority order, same `Loop` re-entry rule), so the state after a symbol and the
+/// "a match ends before this symbol" bit are exactly what `pike_exec` computes; the last match
+/// bit seen before the state dies is the leftmost-first match end. A reverse table then walks
+/// back from that end over the plain set of program positions that still reach it and reports
+/// the leftmost position where the program's start does: the match start. Captures are filled in
+/// afterwards by the PikeVM, anchored at that start, so it only reads the match itself.
+///
+/// A scalar program's symbols are its classes, plus line feed and carriage return (assertions
+/// read those bytes), end of input, an ill-formed UTF-8 byte and, as a look-behind only, the start
+/// of the input. A byte program (`pike_exec_raw`) reads byte classes instead, each twice: on a
+/// position where a match may start and inside a UTF-8 scalar, where it may not. States are built
+/// on demand and kept in `LazyCache` (inside `PikeWork`, so a reused `Scratch` keeps them); a full
+/// cache is cleared and rebuilt, and a search that keeps clearing it gives up and lets the PikeVM
+/// finish.
+namespace regex
+
+/// A transition entry not computed yet.
+priv const LZ_UNKNOWN: u32 = 0xffff_ffffu32;
+/// A match ends before the symbol this entry consumes.
+priv const LZ_MATCH: u32 = 0x8000_0000u32;
+/// The target state has no threads and may seed: a prefilter may jump ahead from it.
+priv const LZ_IDLE: u32 = 0x4000_0000u32;
+/// The target state's row offset (`state * stride`).
+priv const LZ_ROW: u32 = 0x3fff_ffffu32;
+/// Most transition entries one table may hold before it is cleared (4 MiB of `u32`).
+priv const LZ_MAX_ENTRIES: u64 = 1048576;
+/// Most program positions all states of one table may list before it is cleared.
+priv const LZ_MAX_POOL: u64 = 2097152;
+/// A search gives up after this many clears if it made little progress per state.
+priv const LZ_MIN_CLEARS: u64 = 3;
+priv const LZ_MIN_BYTES_PER_STATE: u64 = 10;
+/// `lazy_fwd` / `lazy_rev` results that are not offsets.
+priv const LZ_NONE: u64 = std.u64.MAX;
+priv const LZ_GAVE_UP: u64 = 0xffff_ffff_ffff_fffeu64;
+/// Signatures beyond this many make the program unsupported (the header keeps 8 bits).
+priv const LZ_MAX_CTX: u64 = 255;
+/// Symbol flags.
+priv const LZF_START: u8 = 1u8;
+priv const LZF_NL: u8 = 2u8;
+priv const LZF_CR: u8 = 4u8;
+priv const LZF_EOF: u8 = 8u8;
+priv const LZF_ILL: u8 = 16u8;
+priv const LZF_WORD: u8 = 32u8;
+
+/// One lazily built table: `trans[row + sym]` for rows `state * stride`. State 0 is dead.
+priv struct LzDfa {
+    priv trans: buf<u32>,
+    priv hdr: buf<u32>,
+    priv off: buf<u32>,
+    priv cnt: buf<u32>,
+    priv pool: buf<u32>,
+    priv index: buf<u32>,
+    priv starts: buf<u32>,
+}
+
+/// Per-program lazy DFA state; lives in `PikeWork` and is rebuilt when the program changes.
+priv struct LazyCache {
+    /// Never build states: every search runs the PikeVM (`Scratch.pike_only`).
+    priv off: bool = false,
+    priv key: u64 = 0,
+    priv alpha_ascii: [u8; 128] = [0u8; 128],
+    priv alpha_pages: u64 = 0,
+    priv alpha_cells: u64 = 0,
+    priv alpha_cell0: u8 = 0u8,
+    /// 0 = not prepared, 1 = ready, 2 = this program needs the PikeVM.
+    priv mode: u8 = 0u8,
+    priv nops: u64 = 0,
+    /// The program steps bytes (`pike_exec_raw`), not scalars.
+    priv raw: bool = false,
+    priv eof: u64 = 0,
+    priv stride: u64 = 0,
+    /// Byte programs: number of byte classes (a symbol `k + nbc` is class `k` inside a scalar).
+    priv nbc: u64 = 0,
+    priv eof_sym: u64 = 0,
+    priv ill_sym: u64 = 0,
+    priv start_sym: u64 = 0,
+    priv need_dl: bool = false,
+    priv match_pc: u32 = 0u32,
+    /// Scalar programs: the symbol of each ASCII byte.
+    priv asym: [u8; 128] = [0u8; 128],
+    /// Byte programs: the class of each byte.
+    priv bsym: [u8; 256] = [0u8; 256],
+    /// Symbol of every valid wide scalar when the alphabet has one wide class, else 255.
+    priv wide_sym: u64 = 255,
+    /// Per symbol (`start_sym` included): the class the PikeVM would see.
+    priv sym_cls: buf<u64>,
+    /// Per symbol: a byte it stands for (byte programs).
+    priv sym_byte: buf<u8>,
+    /// Per symbol: `LZF_*` flags.
+    priv sym_flags: buf<u8>,
+    /// Per symbol: its signature id.
+    priv sym_ctx: buf<u32>,
+    /// Per signature id: a symbol that has it.
+    priv ctx_rep: buf<u32>,
+    /// Consuming positions and the `Match` position, ascending: the reverse table's order.
+    priv sym_pcs: buf<u32>,
+    priv eps_off: buf<u32>,
+    priv eps_pred: buf<u32>,
+    priv sym_off: buf<u32>,
+    priv sym_pred: buf<u32>,
+    priv seen: buf<u32>,
+    priv gen: u32 = 0u32,
+    priv nseen: buf<u32>,
+    priv ngen: u32 = 0u32,
+    priv stack: buf<u32>,
+    priv list: buf<u32>,
+    priv next: buf<u32>,
+    priv fwd: LzDfa,
+    priv rev: LzDfa,
+    /// Clears during the current search.
+    priv clears: u64 = 0,
+}
+
+/// Where a run of the table loop stopped.
+@derive(Copy)
+priv struct LzRun {
+    priv at: u64,
+    priv row: u64,
+    priv last: u64,
+    /// 0 = finished (dead state, or end of input read), 1 = `sym` has no entry yet, 2 = idle,
+    /// 3 = an ill-formed byte in a program whose word boundary decodes backwards.
+    priv status: u8,
+    priv sym: u64,
+    priv width: u64,
+    /// Byte programs: continuation bytes left in the current scalar after `sym`.
+    priv cont: u64,
+}
+
+priv fn lz_dfa_empty() -> LzDfa {
+    LzDfa {
+        trans: std.buf.new<u32>(), hdr: std.buf.new<u32>(), off: std.buf.new<u32>(), cnt: std.buf.new<u32>(),
+        pool: std.buf.new<u32>(), index: std.buf.new<u32>(), starts: std.buf.new<u32>(),
+    }
+}
+
+priv fn lazy_cache_empty() -> LazyCache {
+    LazyCache {
+        sym_cls: std.buf.new<u64>(), sym_byte: std.buf.new<u8>(), sym_flags: std.buf.new<u8>(),
+        sym_ctx: std.buf.new<u32>(), ctx_rep: std.buf.new<u32>(),
+        sym_pcs: std.buf.new<u32>(), eps_off: std.buf.new<u32>(), eps_pred: std.buf.new<u32>(),
+        sym_off: std.buf.new<u32>(), sym_pred: std.buf.new<u32>(), seen: std.buf.new<u32>(),
+        nseen: std.buf.new<u32>(), stack: std.buf.new<u32>(), list: std.buf.new<u32>(),
+        next: std.buf.new<u32>(), fwd: lz_dfa_empty(), rev: lz_dfa_empty(),
+    }
+}
+
+@overflow(wrap)
+priv fn lz_mix(h: u64, v: u64) -> u64 { (h ^ v) * 0x100000001b3u64 }
+
+/// A content hash of a program, so a `PikeWork` reused with another one rebuilds its cache.
+@overflow(wrap)
+priv fn lazy_prog_key(ops: buf<PikeOp>, sets: buf<ByteMask256>, start: u32, eof: u64, anchored: bool) -> u64 {
+    let h: u64 = lz_mix(0xcbf29ce484222325u64, ops.len())
+    h = lz_mix(h, start.to_u64())
+    h = lz_mix(h, eof)
+    h = lz_mix(h, if anchored { 1 } else { 0 })
+    for i in 0..sets.len() {
+        let m: ByteMask256 = sets.get(i)
+        h = lz_mix(lz_mix(lz_mix(lz_mix(h, m.w0), m.w1), m.w2), m.w3)
+    }
+    for i in 0..ops.len() {
+        h = match ops.get(i) {
+            PikeOp.Sym { mask, to } => lz_mix(lz_mix(lz_mix(h, 1), mask), to.to_u64()),
+            PikeOp.ByteSym { set_id, to } => lz_mix(lz_mix(lz_mix(h, 2), set_id.to_u64()), to.to_u64()),
+            PikeOp.IllByteSym { set_id, to } => lz_mix(lz_mix(lz_mix(h, 3), set_id.to_u64()), to.to_u64()),
+            PikeOp.Ahead { mask, inv, to } => lz_mix(lz_mix(lz_mix(h, if inv { 5 } else { 4 }), mask), to.to_u64()),
+            PikeOp.RawNot { set_id, reject_ill, to } => lz_mix(lz_mix(lz_mix(h, if reject_ill { 7 } else { 6 }), set_id.to_u64()), to.to_u64()),
+            PikeOp.WordBound { mask, kind, unicode, to } => lz_mix(lz_mix(lz_mix(h, 8 + lz_wb_kind(kind) * 2 + if unicode { 1 } else { 0 }), mask), to.to_u64()),
+            PikeOp.RawWordBound { unicode, kind, to } => lz_mix(lz_mix(h, 41 + lz_wb_kind(kind) * 2 + if unicode { 1 } else { 0 }), to.to_u64()),
+            PikeOp.PrevNotWord { mask, inv, to } => lz_mix(lz_mix(lz_mix(h, if inv { 23 } else { 22 }), mask), to.to_u64()),
+            PikeOp.NextNotWord { mask, inv, to } => lz_mix(lz_mix(lz_mix(h, if inv { 25 } else { 24 }), mask), to.to_u64()),
+            PikeOp.RawPrevNotWord { unicode, to } => lz_mix(lz_mix(h, if unicode { 27 } else { 26 }), to.to_u64()),
+            PikeOp.RawNextNotWord { unicode, to } => lz_mix(lz_mix(h, if unicode { 55 } else { 54 }), to.to_u64()),
+            PikeOp.Fork { first, second } => lz_mix(lz_mix(lz_mix(h, 28), first.to_u64()), second.to_u64()),
+            PikeOp.Loop { first, second, exit } => lz_mix(lz_mix(lz_mix(lz_mix(h, 29), first.to_u64()), second.to_u64()), exit.to_u64()),
+            PikeOp.Save { slot, to } => lz_mix(lz_mix(lz_mix(h, 30), slot.to_u64()), to.to_u64()),
+            PikeOp.Assert { kind, to } => {
+                let k: u64 = match kind {
+                    AssertKind.StartText => 0, AssertKind.EndText => 1,
+                    AssertKind.StartLine { crlf } => if crlf { 3 } else { 2 },
+                    AssertKind.EndLine { crlf } => if crlf { 5 } else { 4 },
+                }
+                lz_mix(lz_mix(h, 31 + k), to.to_u64())
+            },
+            PikeOp.Match => lz_mix(h, 40),
+        }
+    }
+    if h == 0 { 1 } else { h }
+}
+
+priv fn lz_wb_kind(kind: WordBoundKind) -> u64 {
+    match kind {
+        WordBoundKind.Boundary => 0, WordBoundKind.NotBoundary => 1, WordBoundKind.Start => 2,
+        WordBoundKind.End => 3, WordBoundKind.StartHalf => 4, WordBoundKind.EndHalf => 5,
+    }
+}
+
+/// Whether the cache's symbol tables fit `alpha`: they copy its ASCII map and its single wide
+/// class, while other wide scalars are classified through `alpha` on every search.
+priv fn lz_same_alpha(c: LazyCache, alpha: Alphabet) -> bool {
+    c.alpha_pages == alpha.pages.len() && c.alpha_cells == alpha.cells.len()
+        && (alpha.cells.len() == 0 || c.alpha_cell0 == alpha.cells.get(0)) && c.alpha_ascii == alpha.ascii
+}
+
+/// The target of an epsilon or guard instruction, or `none`.
+@inline
+priv fn lz_op_to(op: PikeOp, none: u32) -> u32 {
+    match op {
+        PikeOp.Save { to, .. } | PikeOp.Assert { to, .. } | PikeOp.Ahead { to, .. } | PikeOp.WordBound { to, .. }
+        | PikeOp.PrevNotWord { to, .. } | PikeOp.NextNotWord { to, .. } | PikeOp.RawWordBound { to, .. }
+        | PikeOp.RawPrevNotWord { to, .. } | PikeOp.RawNextNotWord { to, .. } => to,
+        _ => none,
+    }
+}
+
+/// The target of a consuming instruction, or `none`.
+@inline
+priv fn lz_take_to(op: PikeOp, none: u32) -> u32 {
+    match op {
+        PikeOp.Sym { to, .. } | PikeOp.ByteSym { to, .. } => to,
+        _ => none,
+    }
+}
+
+/// Whether the lazy DFA covers `prog`, building its symbol tables and predecessor lists once.
+priv fn lazy_ready(mut c: LazyCache, prog: PikeProg, alpha: Alphabet) -> bool {
+    if c.off || prog.lazy_key == 0 || prog.longest || prog.raw_ill || alpha.raw_ill || prog.run is .Some { return false }
+    c.clears = 0
+    if c.mode != 0u8 && c.key == prog.lazy_key && c.nops == prog.ops.len() && lz_same_alpha(c, alpha) { return c.mode == 1u8 }
+    c.key = prog.lazy_key
+    c.alpha_ascii = alpha.ascii
+    c.alpha_pages = alpha.pages.len()
+    c.alpha_cells = alpha.cells.len()
+    c.alpha_cell0 = if alpha.cells.len() > 0 { alpha.cells.get(0) } else { 0u8 }
+    c.nops = prog.ops.len()
+    c.mode = if lz_prepare(mut c, prog, alpha) { 1u8 } else { 2u8 }
+    c.mode == 1u8
+}
+
+priv fn lz_mask_has(m: ByteMask256, b: u64) -> bool { byte_mask256_holds(m, b.to_u8()) }
+
+priv fn lz_prepare(mut c: LazyCache, prog: PikeProg, alpha: Alphabet) -> bool {
+    let n: u64 = prog.ops.len()
+    let raw: bool = prog.raw_bytes
+    let eof: u64 = prog.eof_cls
+    if n == 0 || n >= 0x1000_0000u64 || eof >= 64u64 || prog.start.to_u64() >= n { return false }
+    c.raw = raw
+    c.eof = eof
+    c.need_dl = false
+    // The masks the guards test; a symbol's signature says which of them hold for it.
+    let masks: buf<u64> = std.buf.new<u64>()
+    let have_match: bool = false
+    let raw_word: bool = false
+    for i in 0..n {
+        let m: u64 = match prog.ops.get(i) {
+            PikeOp.Fork { .. } | PikeOp.Loop { .. } | PikeOp.Save { .. } | PikeOp.Assert { .. } => 0,
+            PikeOp.Sym { .. } => if raw { return false } else { 0 },
+            PikeOp.ByteSym { .. } => if raw { 0 } else { return false },
+            PikeOp.Match => { c.match_pc = i.to_u32(); have_match = true; 0 },
+            PikeOp.Ahead { mask, .. } | PikeOp.PrevNotWord { mask, .. } | PikeOp.NextNotWord { mask, .. } => if raw { return false } else { mask },
+            PikeOp.WordBound { mask, unicode, .. } => { if raw { return false }; if unicode { c.need_dl = true }; mask },
+            PikeOp.RawWordBound { unicode, .. } | PikeOp.RawPrevNotWord { unicode, .. } | PikeOp.RawNextNotWord { unicode, .. } => {
+                if !raw || unicode { return false }
+                raw_word = true
+                0
+            },
+            _ => return false,
+        }
+        if m != 0 {
+            let dup: bool = for k in 0..masks.len() { if masks.get(k) == m { break true } } else { false }
+            if !dup { masks.push(m) }
+            if masks.len() > 16 { return false }
+        }
+    }
+    if !have_match { return false }
+    if raw {
+        // Bytes alike in every set, in word-ness and in being a line feed or carriage return
+        // share a class: refine one partition set by set.
+        let cls: buf<u32> = std.buf.filled<u32>(256, 0u32)
+        let ncls: u64 = 1
+        let split: buf<u32> = std.buf.filled<u32>(512, 0xffff_ffffu32)
+        let nsets: u64 = prog.byte_sets.len()
+        for s in 0..nsets + 3 {
+            for k in 0..ncls * 2 { split.set(k, 0xffff_ffffu32) }
+            let next: u64 = 0
+            for b: u64 in 0..256 {
+                let bit: bool = if s < nsets { lz_mask_has(prog.byte_sets.get(s), b) } else if s == nsets { b == 10 } else if s == nsets + 1 { b == 13 } else { raw_word && is_ascii_word_byte(b.to_u8()) }
+                let k: u64 = cls.get(b).to_u64() * 2 + if bit { 1 } else { 0 }
+                if split.get(k) == 0xffff_ffffu32 { split.set(k, next.to_u32()); next += 1 }
+                cls.set(b, split.get(k))
+            }
+            ncls = next
+        }
+        let reps: buf<u8> = std.buf.filled<u8>(ncls, 0u8)
+        let have: buf<bool> = std.buf.filled<bool>(ncls, false)
+        for b: u64 in 0..256 {
+            let k: u64 = cls.get(b).to_u64()
+            if !have.get(k) { have.set(k, true); reps.set(k, b.to_u8()) }
+            c.bsym[b] = k.to_u8()
+        }
+        c.nbc = reps.len()
+        c.eof_sym = c.nbc * 2
+        c.ill_sym = LZ_NONE
+        c.start_sym = c.nbc * 2 + 1
+        c.stride = c.nbc * 2 + 1
+        let nsyms: u64 = c.stride + 1
+        c.sym_cls = std.buf.filled<u64>(nsyms, PIKE_CLS_NONE)
+        c.sym_byte = std.buf.filled<u8>(nsyms, 0u8)
+        c.sym_flags = std.buf.filled<u8>(nsyms, 0u8)
+        for s in 0..c.nbc * 2 {
+            let r: u8 = reps.get(if s < c.nbc { s } else { s - c.nbc })
+            c.sym_byte.set(s, r)
+            let f: u8 = if r == 10u8 { LZF_NL } else if r == 13u8 { LZF_CR } else { 0u8 }
+            c.sym_flags.set(s, f | (if is_ascii_word_byte(r) { LZF_WORD } else { 0u8 }))
+        }
+        c.sym_flags.set(c.eof_sym, LZF_EOF)
+        c.sym_flags.set(c.start_sym, LZF_START)
+    } else {
+        for b: u64 in 0..128 { c.asym[b] = alpha.ascii[b] }
+        c.asym[10] = eof.to_u8()
+        c.asym[13] = (eof + 1).to_u8()
+        c.wide_sym = if alpha.pages.len() == 0 && alpha.cells.len() == 1 { alpha.cells.get(0).to_u64() } else { 255 }
+        c.nbc = 0
+        c.eof_sym = eof + 2
+        c.ill_sym = eof + 3
+        c.start_sym = eof + 4
+        c.stride = eof + 4
+        let nsyms: u64 = c.stride + 1
+        c.sym_cls = std.buf.filled<u64>(nsyms, PIKE_CLS_NONE)
+        c.sym_byte = std.buf.filled<u8>(nsyms, 0u8)
+        c.sym_flags = std.buf.filled<u8>(nsyms, 0u8)
+        for k in 0..eof { c.sym_cls.set(k, k) }
+        c.sym_cls.set(eof, alpha.ascii[10].to_u64())
+        c.sym_cls.set(eof + 1, alpha.ascii[13].to_u64())
+        c.sym_cls.set(c.eof_sym, eof)
+        c.sym_flags.set(eof, LZF_NL)
+        c.sym_flags.set(eof + 1, LZF_CR)
+        c.sym_flags.set(c.eof_sym, LZF_EOF)
+        c.sym_flags.set(c.ill_sym, LZF_ILL)
+        c.sym_flags.set(c.start_sym, LZF_START)
+    }
+    // Signatures: the flags, then one bit per guard mask.
+    let nsyms: u64 = c.stride + 1
+    c.sym_ctx = std.buf.filled<u32>(nsyms, 0u32)
+    c.ctx_rep = std.buf.new<u32>()
+    let sigs: buf<u64> = std.buf.new<u64>()
+    for s in 0..nsyms {
+        let cls: u64 = c.sym_cls.get(s)
+        let sig: u64 = c.sym_flags.get(s).to_u64()
+        for k in 0..masks.len() {
+            if cls <= eof && ((masks.get(k) >> cls) & 1u64) != 0 { sig = sig | (64u64 << k) }
+        }
+        let id: u64 = sigs.len()
+        for j in 0..sigs.len() { if sigs.get(j) == sig { id = j; break } }
+        if id == sigs.len() {
+            if id >= LZ_MAX_CTX { return false }
+            sigs.push(sig)
+            c.ctx_rep.push(s.to_u32())
+        }
+        c.sym_ctx.set(s, id.to_u32())
+    }
+    // Predecessor lists for the reverse table, and the ascending consuming/Match positions.
+    let ecount: buf<u32> = std.buf.filled<u32>(n + 1, 0u32)
+    let scount: buf<u32> = std.buf.filled<u32>(n + 1, 0u32)
+    c.sym_pcs = std.buf.new<u32>()
+    let none: u32 = 0xffff_ffffu32
+    for i in 0..n {
+        let op: PikeOp = prog.ops.get(i)
+        let take: u32 = lz_take_to(op, none)
+        if take != none {
+            scount.set(take.to_u64(), scount.get(take.to_u64()) + 1u32)
+            c.sym_pcs.push(i.to_u32())
+        } else if op is PikeOp.Match {
+            c.sym_pcs.push(i.to_u32())
+        } else if op is PikeOp.Fork { first, second } {
+            lz_count(mut ecount, first, second)
+        } else if op is PikeOp.Loop { first, second, .. } {
+            lz_count(mut ecount, first, second)
+        } else {
+            let to: u32 = lz_op_to(op, none)
+            if to != none { lz_count(mut ecount, to, to) }
+        }
+    }
+    c.eps_off = std.buf.filled<u32>(n + 1, 0u32)
+    c.sym_off = std.buf.filled<u32>(n + 1, 0u32)
+    let ea: u32 = 0u32
+    let sa: u32 = 0u32
+    for i in 0..n {
+        c.eps_off.set(i, ea)
+        c.sym_off.set(i, sa)
+        ea = ea + ecount.get(i)
+        sa = sa + scount.get(i)
+    }
+    c.eps_off.set(n, ea)
+    c.sym_off.set(n, sa)
+    c.eps_pred = std.buf.filled<u32>(ea.to_u64(), 0u32)
+    c.sym_pred = std.buf.filled<u32>(sa.to_u64(), 0u32)
+    for i in 0..n { ecount.set(i, c.eps_off.get(i)); scount.set(i, c.sym_off.get(i)) }
+    for i in 0..n {
+        let me: u32 = i.to_u32()
+        let op: PikeOp = prog.ops.get(i)
+        let take: u32 = lz_take_to(op, none)
+        if take != none {
+            let t: u64 = take.to_u64()
+            c.sym_pred.set(scount.get(t).to_u64(), me)
+            scount.set(t, scount.get(t) + 1u32)
+        } else if op is PikeOp.Fork { first, second } {
+            lz_fill(mut c.eps_pred, mut ecount, me, first, second)
+        } else if op is PikeOp.Loop { first, second, .. } {
+            lz_fill(mut c.eps_pred, mut ecount, me, first, second)
+        } else {
+            let to: u32 = lz_op_to(op, none)
+            if to != none { lz_fill(mut c.eps_pred, mut ecount, me, to, to) }
+        }
+    }
+    c.seen = std.buf.filled<u32>(n, 0u32)
+    c.nseen = std.buf.filled<u32>(n, 0u32)
+    c.gen = 0u32
+    c.ngen = 0u32
+    lz_clear(mut c.fwd, c.stride, c.ctx_rep.len() * 2)
+    lz_clear(mut c.rev, c.stride, c.ctx_rep.len())
+    true
+}
+
+priv fn lz_count(mut cnt: buf<u32>, a: u32, b: u32) {
+    cnt.set(a.to_u64(), cnt.get(a.to_u64()) + 1u32)
+    if b != a { cnt.set(b.to_u64(), cnt.get(b.to_u64()) + 1u32) }
+}
+
+priv fn lz_fill(mut pred: buf<u32>, mut at: buf<u32>, me: u32, a: u32, b: u32) {
+    pred.set(at.get(a.to_u64()).to_u64(), me)
+    at.set(a.to_u64(), at.get(a.to_u64()) + 1u32)
+    if b != a {
+        pred.set(at.get(b.to_u64()).to_u64(), me)
+        at.set(b.to_u64(), at.get(b.to_u64()) + 1u32)
+    }
+}
+
+/// Empty `d`, keeping only the dead state 0 (every entry back to itself, no match).
+priv fn lz_clear(mut d: LzDfa, stride: u64, nstarts: u64) {
+    std.buf.truncate<u32>(mut d.hdr, 0)
+    std.buf.truncate<u32>(mut d.off, 0)
+    std.buf.truncate<u32>(mut d.cnt, 0)
+    std.buf.truncate<u32>(mut d.pool, 0)
+    d.hdr.push(0xffff_ffffu32)
+    d.off.push(0u32)
+    d.cnt.push(0u32)
+    let cap: u64 = 1024
+    while cap < stride * 16 { cap = cap * 2 }
+    if d.trans.len() != cap { d.trans = std.buf.filled<u32>(cap, LZ_UNKNOWN) } else { for i in 0..cap { d.trans.set(i, LZ_UNKNOWN) } }
+    for k in 0..stride { d.trans.set(k, 0u32) }
+    if d.index.len() != 64 { d.index = std.buf.filled<u32>(64, 0u32) } else { for i in 0..64 { d.index.set(i, 0u32) } }
+    d.starts = std.buf.filled<u32>(nstarts, LZ_UNKNOWN)
+}
+
+@overflow(wrap)
+priv fn lz_hash(hdr: u32, pcs: [u32]) -> u64 {
+    let h: u64 = lz_mix(0xcbf29ce484222325u64, hdr.to_u64())
+    for i in 0..pcs.len { h = lz_mix(h, pcs[i].to_u64()) }
+    h ^ (h >> 31u64)
+}
+
+priv fn lz_same(d: LzDfa, id: u64, hdr: u32, pcs: [u32]) -> bool {
+    if d.hdr.get(id) != hdr || d.cnt.get(id).to_u64() != pcs.len { return false }
+    let o: u64 = d.off.get(id).to_u64()
+    for i in 0..pcs.len { if d.pool.get(o + i) != pcs[i] { return false } }
+    true
+}
+
+/// The id of the state `(hdr, pcs)`, adding it if new; `0` when the table is full.
+priv fn lz_intern(mut d: LzDfa, stride: u64, hdr: u32, pcs: [u32]) -> u64 {
+    let h: u64 = lz_hash(hdr, pcs)
+    let imask: u64 = d.index.len() - 1
+    let slot: u64 = h & imask
+    loop {
+        let v: u32 = d.index.get(slot)
+        if v == 0u32 { break }
+        let id: u64 = v.to_u64() - 1
+        if lz_same(d, id, hdr, pcs) { return id }
+        slot = (slot + 1) & imask
+    }
+    let id: u64 = d.hdr.len()
+    if (id + 1) * stride > LZ_MAX_ENTRIES || d.pool.len() + pcs.len > LZ_MAX_POOL { return 0 }
+    d.hdr.push(hdr)
+    d.off.push(d.pool.len().to_u32())
+    d.cnt.push(pcs.len.to_u32())
+    for i in 0..pcs.len { d.pool.push(pcs[i]) }
+    let need: u64 = (id + 1) * stride
+    if need > d.trans.len() {
+        let cap: u64 = d.trans.len() * 2
+        while cap < need { cap = cap * 2 }
+        let grown: buf<u32> = std.buf.filled<u32>(cap, LZ_UNKNOWN)
+        for i in 0..id * stride { grown.set(i, d.trans.get(i)) }
+        d.trans = move grown
+    }
+    if (id + 1) * 2 > d.index.len() {
+        let size: u64 = d.index.len() * 2
+        let grown: buf<u32> = std.buf.filled<u32>(size, 0u32)
+        for k in 1..id + 1 {
+            let o: u64 = d.off.get(k).to_u64()
+            let hk: u64 = lz_hash(d.hdr.get(k), d.pool.slice(o, o + d.cnt.get(k).to_u64()))
+            let sl: u64 = hk & (size - 1)
+            while grown.get(sl) != 0u32 { sl = (sl + 1) & (size - 1) }
+            grown.set(sl, (k + 1).to_u32())
+        }
+        d.index = move grown
+    } else {
+        d.index.set(slot, (id + 1).to_u32())
+    }
+    id
+}
+
+/// Clear a full table if the search may go on rebuilding it; `false` gives the search up.
+priv fn lz_full(mut c: LazyCache, fwd: bool, progress: u64) -> bool {
+    let states: u64 = if fwd { c.fwd.hdr.len() } else { c.rev.hdr.len() }
+    c.clears = c.clears + 1
+    if c.clears >= LZ_MIN_CLEARS && progress < states * LZ_MIN_BYTES_PER_STATE { return false }
+    let nctx: u64 = c.ctx_rep.len()
+    if fwd { lz_clear(mut c.fwd, c.stride, nctx * 2) } else { lz_clear(mut c.rev, c.stride, nctx) }
+    true
+}
+
+@inline
+priv fn lz_bump(mut seen: buf<u32>, gen: u32) -> u32 {
+    if gen >= 0xffff_fffeu32 {
+        for i in 0..seen.len() { seen.set(i, 0u32) }
+        return 1u32
+    }
+    gen + 1u32
+}
+
+/// Whether guard `op` lets a thread through between symbols `prev` (behind) and `x` (ahead).
+priv fn lz_guard(c: LazyCache, op: PikeOp, prev: u64, x: u64) -> bool {
+    let eof: u64 = c.eof
+    let pf: u8 = c.sym_flags.get(prev)
+    let nf: u8 = c.sym_flags.get(x)
+    let at0: bool = (pf & LZF_START) != 0u8
+    let at_end: bool = (nf & LZF_EOF) != 0u8
+    let prev_nl: bool = (pf & LZF_NL) != 0u8
+    let prev_cr: bool = (pf & LZF_CR) != 0u8
+    let next_nl: bool = (nf & LZF_NL) != 0u8
+    let next_cr: bool = (nf & LZF_CR) != 0u8
+    let pcls: u64 = c.sym_cls.get(prev)
+    let ncls: u64 = c.sym_cls.get(x)
+    match op {
+        PikeOp.Assert { kind, .. } => match kind {
+            AssertKind.StartText => at0,
+            AssertKind.EndText => at_end,
+            AssertKind.StartLine { crlf } => at0 || prev_nl || (crlf && prev_cr && (at_end || !next_nl)),
+            AssertKind.EndLine { crlf } => at_end || (crlf && next_cr) || (next_nl && (!crlf || at0 || !prev_cr)),
+        },
+        PikeOp.Ahead { mask, inv, .. } => if ncls <= eof { ((mask >> ncls) & 1u64) != 0 } else { inv },
+        PikeOp.WordBound { mask, kind, unicode, .. } => {
+            let pw: bool = pcls < eof && ((mask >> pcls) & 1u64) != 0
+            let nw: bool = ncls < eof && ((mask >> ncls) & 1u64) != 0
+            match kind {
+                WordBoundKind.Boundary => pw != nw,
+                WordBoundKind.NotBoundary => if unicode { (at0 || pcls < eof) && (at_end || ncls < eof) && pw == nw } else { pw == nw },
+                WordBoundKind.Start => !pw && nw,
+                WordBoundKind.End => pw && !nw,
+                WordBoundKind.StartHalf => !pw,
+                WordBoundKind.EndHalf => !nw,
+            }
+        },
+        PikeOp.PrevNotWord { mask, inv, .. } => at0 || (inv && pcls == PIKE_CLS_NONE) || (pcls < eof && ((mask >> pcls) & 1u64) == 0),
+        PikeOp.NextNotWord { mask, inv, .. } => (inv && ncls == PIKE_CLS_NONE) || (ncls <= eof && ((mask >> ncls) & 1u64) == 0),
+        PikeOp.RawWordBound { kind, .. } => {
+            let pw: bool = (pf & LZF_WORD) != 0u8
+            let nw: bool = (nf & LZF_WORD) != 0u8
+            match kind {
+                WordBoundKind.Boundary => pw != nw,
+                WordBoundKind.NotBoundary => pw == nw,
+                WordBoundKind.Start => !pw && nw,
+                WordBoundKind.End => pw && !nw,
+                WordBoundKind.StartHalf => !pw,
+                WordBoundKind.EndHalf => !nw,
+            }
+        },
+        PikeOp.RawPrevNotWord { .. } => (pf & LZF_WORD) == 0u8,
+        PikeOp.RawNextNotWord { .. } => (nf & LZF_WORD) == 0u8,
+        _ => true,
+    }
+}
+
+/// Whether consuming instruction `op` takes symbol `x`.
+@inline
+priv fn lz_takes(c: LazyCache, sets: [ByteMask256], op: PikeOp, x: u64) -> bool {
+    match op {
+        PikeOp.Sym { mask, .. } => {
+            let cls: u64 = c.sym_cls.get(x)
+            cls < 64u64 && ((mask >> cls) & 1u64) != 0
+        },
+        PikeOp.ByteSym { set_id, .. } => (c.sym_flags.get(x) & (LZF_EOF | LZF_START)) == 0u8 && byte_mask256_holds(sets[set_id.to_u64()], c.sym_byte.get(x)),
+        _ => false,
+    }
+}
+
+/// `pike_add_thread` without slots: the closure of `pc0` between `prev` and `x`, appending the
+/// consuming positions that take `x` to `c.list` in priority order. True when it reaches `Match`.
+@overflow(wrap)
+priv fn lz_closure(mut c: LazyCache, ops: [PikeOp], sets: [ByteMask256], pc0: u32, prev: u64, x: u64) -> bool {
+    std.buf.truncate<u32>(mut c.stack, 0)
+    c.stack.push(pc0)
+    let gen: u32 = c.gen
+    while c.stack.len() > 0 {
+        let pc: u32 = c.stack.pop()
+        let pcu: u64 = pc.to_u64()
+        if c.seen.get(pcu) == gen {
+            if ops[pcu] is PikeOp.Loop { exit, .. } { c.stack.push(exit) }
+            continue
+        }
+        c.seen.set(pcu, gen)
+        let op: PikeOp = ops[pcu]
+        match op {
+            PikeOp.Match => return true,
+            PikeOp.Sym { .. } | PikeOp.ByteSym { .. } => {
+                if lz_takes(c, sets, op, x) { c.list.push(pc) }
+            },
+            PikeOp.Fork { first, second } | PikeOp.Loop { first, second, .. } => {
+                c.stack.push(second)
+                c.stack.push(first)
+            },
+            PikeOp.Save { to, .. } => c.stack.push(to),
+            _ => {
+                if lz_guard(c, op, prev, x) { c.stack.push(lz_op_to(op, 0u32)) }
+            },
+        }
+    }
+    false
+}
+
+/// The forward entry of state `id` on symbol `x`, computed and cached; `LZ_UNKNOWN` when the
+/// search has to give up.
+@overflow(wrap)
+priv fn lz_fwd_step(mut c: LazyCache, ops: [PikeOp], sets: [ByteMask256], start_pc: u32, id: u64, x: u64, progress: u64) -> u32 {
+    let hdr: u32 = c.fwd.hdr.get(id)
+    let ctx: u64 = (hdr & 0xffu32).to_u64()
+    let seed_ok: bool = (hdr & 0x100u32) != 0u32
+    let prev: u64 = c.ctx_rep.get(ctx).to_u64()
+    c.gen = lz_bump(mut c.seen, c.gen)
+    std.buf.truncate<u32>(mut c.list, 0)
+    let matched: bool = false
+    let o: u64 = c.fwd.off.get(id).to_u64()
+    let n: u64 = c.fwd.cnt.get(id).to_u64()
+    for i in 0..n {
+        let pc: u32 = c.fwd.pool.get(o + i)
+        if lz_closure(mut c, ops, sets, pc, prev, x) { matched = true; break }
+    }
+    // A byte program seeds only where a scalar may start (`pike_exec_raw`).
+    let seeds_here: bool = !c.raw || x < c.nbc || x == c.eof_sym
+    if !matched && seed_ok && seeds_here && c.seen.get(start_pc.to_u64()) != c.gen {
+        if lz_closure(mut c, ops, sets, start_pc, prev, x) { matched = true }
+    }
+    let flag: u32 = if matched { LZ_MATCH } else { 0u32 }
+    let stride: u64 = c.stride
+    let row: u64 = id * stride
+    if x == c.eof_sym {
+        c.fwd.trans.set(row + x, flag)
+        return flag
+    }
+    std.buf.truncate<u32>(mut c.next, 0)
+    let new_seed: bool = seed_ok && !matched
+    if x == c.ill_sym {
+        if !new_seed {
+            c.fwd.trans.set(row + x, flag)
+            return flag
+        }
+    } else {
+        c.ngen = lz_bump(mut c.nseen, c.ngen)
+        let ngen: u32 = c.ngen
+        for i in 0..c.list.len() {
+            let op: PikeOp = ops[c.list.get(i).to_u64()]
+            let to: u32 = lz_take_to(op, 0u32)
+            if lz_takes(c, sets, op, x) && c.nseen.get(to.to_u64()) != ngen {
+                c.nseen.set(to.to_u64(), ngen)
+                c.next.push(to)
+            }
+        }
+        if c.next.len() == 0 && !new_seed {
+            c.fwd.trans.set(row + x, flag)
+            return flag
+        }
+    }
+    let nh: u32 = c.sym_ctx.get(x) | (if new_seed { 0x100u32 } else { 0u32 })
+    let idle: u32 = if new_seed && c.next.len() == 0 { LZ_IDLE } else { 0u32 }
+    let to: u64 = lz_intern(mut c.fwd, stride, nh, c.next.slice(0, c.next.len()))
+    if to == 0 {
+        if !lz_full(mut c, true, progress) { return LZ_UNKNOWN }
+        let again: u64 = lz_intern(mut c.fwd, stride, nh, c.next.slice(0, c.next.len()))
+        return (again * stride).to_u32() | flag | idle
+    }
+    let e: u32 = (to * stride).to_u32() | flag | idle
+    c.fwd.trans.set(row + x, e)
+    e
+}
+
+/// The forward start entry for look-behind signature `ctx`; `LZ_UNKNOWN` if the search gave up.
+priv fn lz_fwd_start(mut c: LazyCache, start_pc: u32, ctx: u64, anchored: bool, progress: u64) -> u32 {
+    let k: u64 = ctx * 2 + if anchored { 1 } else { 0 }
+    let have: u32 = c.fwd.starts.get(k)
+    if have != LZ_UNKNOWN { return have }
+    std.buf.truncate<u32>(mut c.next, 0)
+    if anchored { c.next.push(start_pc) }
+    let hdr: u32 = if anchored { ctx.to_u32() } else { ctx.to_u32() | 0x100u32 }
+    let id: u64 = lz_intern(mut c.fwd, c.stride, hdr, c.next.slice(0, c.next.len()))
+    if id == 0 {
+        if !lz_full(mut c, true, progress) { return LZ_UNKNOWN }
+        id = lz_intern(mut c.fwd, c.stride, hdr, c.next.slice(0, c.next.len()))
+    }
+    let e: u32 = (id * c.stride).to_u32() | (if anchored { 0u32 } else { LZ_IDLE })
+    c.fwd.starts.set(k, e)
+    e
+}
+
+/// Scalar programs: symbol and width of the scalar at `at` (an ill-formed byte is one wide).
+priv fn lz_sym_at(c: LazyCache, alpha: Alphabet, d: [u8], at: u64) -> (u64, u64) {
+    let b: u8 = d[at]
+    if c.raw { return (c.bsym[b.to_u64()].to_u64(), 1) }
+    if b < 128u8 { return (c.asym[b.to_u64()].to_u64(), 1) }
+    if c.wide_sym != 255 {
+        let w: u64 = match_utf8(d, at)
+        return if w == 0 { (c.ill_sym, 1) } else { (c.wide_sym, w) }
+    }
+    let ws: WideStep = pike_step(alpha, d, at)
+    if ws.width == 0 { (c.ill_sym, 1) } else { (ws.cls, ws.width) }
+}
+
+/// Symbol and width of what ends at `p > 0`: one byte for a byte program, else the scalar
+/// `pike_prev_cls` reads.
+priv fn lz_sym_before(c: LazyCache, alpha: Alphabet, d: [u8], p: u64) -> (u64, u64) {
+    let b: u8 = d[p - 1]
+    if c.raw { return (c.bsym[b.to_u64()].to_u64(), 1) }
+    if b < 128u8 { return (c.asym[b.to_u64()].to_u64(), 1) }
+    let q: u64 = p - 1
+    let back: u64 = 0
+    while q > 0 && back < 3 && (d[q] & 192u8) == 128u8 { q = q - 1; back = back + 1 }
+    let ws: WideStep = pike_step(alpha, d, q)
+    if ws.width == p - q { (ws.cls, ws.width) } else { (c.ill_sym, 1) }
+}
+
+/// The look-behind signature at `at`, read from the bytes as the PikeVM does after a jump.
+priv fn lz_ctx_at(c: LazyCache, alpha: Alphabet, d: [u8], at: u64) -> u64 {
+    if at == 0 { return c.sym_ctx.get(c.start_sym).to_u64() }
+    let (s, _w) = lz_sym_before(c, alpha, d, at)
+    c.sym_ctx.get(s).to_u64()
+}
+
+/// The table loop over scalars: steps cached entries until the state dies, the input ends, an
+/// entry is missing or (with `pf`) an idle state is entered.
+@overflow(wrap)
+priv fn lz_run_fwd(
+    c: LazyCache, alpha: Alphabet, d: [u8], at0: u64, row0: u64, idle0: bool, pf: bool, stop_first: bool,
+) -> LzRun {
+    let trans: [u32] = c.fwd.trans.slice(0, c.fwd.trans.len())
+    let tmask: u64 = trans.len - 1
+    let asym: [u8; 128] = c.asym
+    let wide: u64 = c.wide_sym
+    let ill: u64 = c.ill_sym
+    let eofs: u64 = c.eof_sym
+    let dl: bool = c.need_dl
+    let at: u64 = at0
+    let row: u64 = row0
+    let last: u64 = LZ_NONE
+    let idle: bool = idle0
+    let first: bool = true
+    let n: u64 = d.len
+    loop {
+        if at >= n {
+            let e: u32 = trans[(row + eofs) & tmask]
+            if e == LZ_UNKNOWN { return LzRun { at, row, last, status: 1u8, sym: eofs, width: 0, cont: 0 } }
+            if (e & LZ_MATCH) != 0u32 { last = at }
+            return LzRun { at, row, last, status: 0u8, sym: 0, width: 0, cont: 0 }
+        }
+        if pf && idle && !first { return LzRun { at, row, last, status: 2u8, sym: 0, width: 0, cont: 0 } }
+        first = false
+        let b: u8 = d[at]
+        let sym: u64 = 0
+        let w: u64 = 1
+        if b < 128u8 {
+            sym = asym[b.to_u64()].to_u64()
+        } else if wide != 255 {
+            w = match_utf8(d, at)
+            if w == 0 { sym = ill; w = 1 } else { sym = wide }
+        } else {
+            let ws: WideStep = pike_step(alpha, d, at)
+            if ws.width == 0 { sym = ill } else { sym = ws.cls; w = ws.width }
+        }
+        if sym == ill && dl { return LzRun { at, row, last, status: 3u8, sym, width: 1, cont: 0 } }
+        let e: u32 = trans[(row + sym) & tmask]
+        if e == LZ_UNKNOWN { return LzRun { at, row, last, status: 1u8, sym, width: w, cont: 0 } }
+        if (e & LZ_MATCH) != 0u32 {
+            last = at
+            if stop_first { return LzRun { at, row, last, status: 0u8, sym, width: w, cont: 0 } }
+        }
+        row = (e & LZ_ROW).to_u64()
+        if row == 0 { return LzRun { at, row, last, status: 0u8, sym, width: w, cont: 0 } }
+        idle = (e & LZ_IDLE) != 0u32
+        at = at + w
+    }
+}
+
+/// The table loop over bytes. `cont0` counts the continuation bytes left in the scalar `at0`
+/// sits in; `any_start` lets every byte seed (`raw_from` or byte mode).
+@overflow(wrap)
+priv fn lz_run_fwd_raw(
+    c: LazyCache, d: [u8], at0: u64, row0: u64, cont0: u64, any_start: bool, idle0: bool, pf: bool, stop_first: bool,
+) -> LzRun {
+    let trans: [u32] = c.fwd.trans.slice(0, c.fwd.trans.len())
+    let tmask: u64 = trans.len - 1
+    let bsym: [u8; 256] = c.bsym
+    let nbc: u64 = c.nbc
+    let eofs: u64 = c.eof_sym
+    let at: u64 = at0
+    let row: u64 = row0
+    let cont: u64 = cont0
+    let last: u64 = LZ_NONE
+    let idle: bool = idle0
+    let first: bool = true
+    let n: u64 = d.len
+    loop {
+        if at >= n {
+            let e: u32 = trans[(row + eofs) & tmask]
+            if e == LZ_UNKNOWN { return LzRun { at, row, last, status: 1u8, sym: eofs, width: 0, cont } }
+            if (e & LZ_MATCH) != 0u32 { last = at }
+            return LzRun { at, row, last, status: 0u8, sym: 0, width: 0, cont }
+        }
+        if pf && idle && !first { return LzRun { at, row, last, status: 2u8, sym: 0, width: 0, cont } }
+        first = false
+        let b: u8 = d[at]
+        let sym: u64 = bsym[b.to_u64()].to_u64()
+        let nc: u64 = 0
+        if b >= 128u8 {
+            if cont > 0 {
+                nc = cont - 1
+                if !any_start { sym = sym + nbc }
+            } else {
+                let w: u64 = match_utf8(d, at)
+                if w >= 2 { nc = w - 1 }
+            }
+        }
+        let e: u32 = trans[(row + sym) & tmask]
+        if e == LZ_UNKNOWN { return LzRun { at, row, last, status: 1u8, sym, width: 1, cont: nc } }
+        if (e & LZ_MATCH) != 0u32 {
+            last = at
+            if stop_first { return LzRun { at, row, last, status: 0u8, sym, width: 1, cont: nc } }
+        }
+        row = (e & LZ_ROW).to_u64()
+        if row == 0 { return LzRun { at, row, last, status: 0u8, sym, width: 1, cont: nc } }
+        idle = (e & LZ_IDLE) != 0u32
+        cont = nc
+        at = at + 1
+    }
+}
+
+/// End of the leftmost-first match of `prog` in `d` from `start` (already aligned), `LZ_NONE`,
+/// or `LZ_GAVE_UP` when the PikeVM has to run instead. `stop_first` ends at the first match bit.
+@overflow(wrap)
+priv fn lazy_fwd(mut c: LazyCache, prog: PikeProg, alpha: Alphabet, d: [u8], start: u64, anchored: bool, any_start: bool, stop_first: bool) -> u64 {
+    let ops: [PikeOp] = prog.ops.slice(0, prog.ops.len())
+    let sets: [ByteMask256] = prog.byte_sets.slice(0, prog.byte_sets.len())
+    let raw: bool = c.raw
+    if c.need_dl && start > 0 && pike_prev_cls(alpha, d, start) != pike_prev_dl(alpha, d, start) { return LZ_GAVE_UP }
+    let use_inner: bool = !anchored && inner_ready(prog.inner, d, start)
+    let use_lead: bool = !anchored && !use_inner && !(prog.lead is LeadSkip.None)
+    let use_skip: bool = !anchored && !use_inner && !use_lead && !(prog.skip is SkipKind.None)
+    let start_line: bool = !raw && !anchored && ops[prog.start.to_u64()] is PikeOp.Assert { kind: .StartLine { crlf: false }, .. }
+    let pf: bool = !anchored && ((prog.teddy is .Some) || use_inner || use_lead || use_skip || start_line)
+    let min_b: u64 = inner_min_before(prog.inner)
+    let lead_lit: [u8] = prog.lead_lit
+    let has_hit: bool = false
+    let next_hit: u64 = 0
+    let at: u64 = start
+    let cont: u64 = if raw { align_utf8_ceil(d, start) - start } else { 0 }
+    let e0: u32 = lz_fwd_start(mut c, prog.start, lz_ctx_at(c, alpha, d, start), anchored, 0)
+    if e0 == LZ_UNKNOWN { return LZ_GAVE_UP }
+    let row: u64 = (e0 & LZ_ROW).to_u64()
+    let idle: bool = (e0 & LZ_IDLE) != 0u32
+    let last: u64 = LZ_NONE
+    let scanned_from: u64 = start
+    loop {
+        if pf && idle && at < d.len {
+            // The PikeVM's own jumps while no thread is alive (`pike_exec`, `pike_exec_raw`).
+            let jump: u64 = at
+            if prog.teddy is .Some(td) {
+                jump = td.find_candidate_at(d, at)
+                if jump >= d.len { return last }
+            } else if use_inner && (!has_hit || at + min_b > next_hit) {
+                let hit: u64 = inner_find_hit(prog.inner, d, at)
+                if hit >= d.len { return last }
+                has_hit = true
+                next_hit = hit
+                jump = inner_start_floor(prog.inner, d, at, hit)
+            } else if use_lead {
+                jump = lead_next(prog.lead, lead_lit, d, at)
+                if jump >= d.len { return last }
+            } else if use_skip && !skip_hits_byte(prog.skip, d[at]) {
+                jump = skip_next(prog.skip, d, at + 1)
+                if jump >= d.len { return last }
+            }
+            let moved: bool = jump > at
+            if moved { at = jump }
+            if raw && d.len - at < prog.min_bytes { return last }
+            let line_jump: bool = start_line && at > 0u64 && at < d.len && d[at - 1u64] != 10u8
+            if line_jump {
+                let nl: u64 = std.bytes.find_byte(d, at, d.len, 10u8)
+                if nl >= d.len { return last }
+                at = nl + 1u64
+                moved = true
+            }
+            if moved {
+                if c.need_dl && pike_prev_cls(alpha, d, at) != pike_prev_dl(alpha, d, at) { return LZ_GAVE_UP }
+                if raw { cont = align_utf8_ceil(d, at) - at }
+                let e: u32 = lz_fwd_start(mut c, prog.start, lz_ctx_at(c, alpha, d, at), false, at - scanned_from)
+                if e == LZ_UNKNOWN { return LZ_GAVE_UP }
+                row = (e & LZ_ROW).to_u64()
+                if line_jump { continue }
+            }
+        }
+        let r: LzRun = if raw {
+            lz_run_fwd_raw(c, d, at, row, cont, any_start, idle, pf, stop_first)
+        } else {
+            lz_run_fwd(c, alpha, d, at, row, idle, pf, stop_first)
+        }
+        if r.last != LZ_NONE {
+            last = r.last
+            if stop_first { return last }
+        }
+        at = r.at
+        row = r.row
+        if r.status == 0u8 { return last }
+        if r.status == 3u8 { return LZ_GAVE_UP }
+        if r.status == 2u8 { idle = true; continue }
+        let cleared: u64 = c.clears
+        let e: u32 = lz_fwd_step(mut c, ops, sets, prog.start, row / c.stride, r.sym, at - scanned_from)
+        if e == LZ_UNKNOWN { return LZ_GAVE_UP }
+        if c.clears != cleared { scanned_from = at }
+        if (e & LZ_MATCH) != 0u32 {
+            last = at
+            if stop_first { return last }
+        }
+        row = (e & LZ_ROW).to_u64()
+        if row == 0 || r.sym == c.eof_sym { return last }
+        idle = (e & LZ_IDLE) != 0u32
+        cont = r.cont
+        at = at + r.width
+    }
+}
+
+/// The reverse entry of state `id` on the symbol `y` before its position.
+@overflow(wrap)
+priv fn lz_rev_step(mut c: LazyCache, ops: [PikeOp], sets: [ByteMask256], start_pc: u32, id: u64, y: u64, progress: u64) -> u32 {
+    let next_sym: u64 = c.ctx_rep.get(c.rev.hdr.get(id).to_u64()).to_u64()
+    c.gen = lz_bump(mut c.seen, c.gen)
+    let gen: u32 = c.gen
+    std.buf.truncate<u32>(mut c.stack, 0)
+    std.buf.truncate<u32>(mut c.list, 0)
+    let o: u64 = c.rev.off.get(id).to_u64()
+    let n: u64 = c.rev.cnt.get(id).to_u64()
+    for i in 0..n {
+        let pc: u32 = c.rev.pool.get(o + i)
+        c.seen.set(pc.to_u64(), gen)
+        c.stack.push(pc)
+        c.list.push(pc)
+    }
+    while c.stack.len() > 0 {
+        let x: u64 = c.stack.pop().to_u64()
+        let lo: u64 = c.eps_off.get(x).to_u64()
+        let hi: u64 = c.eps_off.get(x + 1).to_u64()
+        for k in lo..hi {
+            let p: u32 = c.eps_pred.get(k)
+            let pu: u64 = p.to_u64()
+            if c.seen.get(pu) != gen && lz_guard(c, ops[pu], y, next_sym) {
+                c.seen.set(pu, gen)
+                c.stack.push(p)
+                c.list.push(p)
+            }
+        }
+    }
+    let flag: u32 = if c.seen.get(start_pc.to_u64()) == gen { LZ_MATCH } else { 0u32 }
+    let stride: u64 = c.stride
+    let row: u64 = id * stride
+    if y == c.start_sym || y == c.ill_sym {
+        if y != c.start_sym { c.rev.trans.set(row + y, flag) }
+        return flag
+    }
+    c.ngen = lz_bump(mut c.nseen, c.ngen)
+    let ngen: u32 = c.ngen
+    let any: bool = false
+    for i in 0..c.list.len() {
+        let g: u64 = c.list.get(i).to_u64()
+        let lo: u64 = c.sym_off.get(g).to_u64()
+        let hi: u64 = c.sym_off.get(g + 1).to_u64()
+        for k in lo..hi {
+            let xp: u32 = c.sym_pred.get(k)
+            if c.nseen.get(xp.to_u64()) != ngen && lz_takes(c, sets, ops[xp.to_u64()], y) {
+                c.nseen.set(xp.to_u64(), ngen)
+                any = true
+            }
+        }
+    }
+    if !any {
+        c.rev.trans.set(row + y, flag)
+        return flag
+    }
+    std.buf.truncate<u32>(mut c.next, 0)
+    for i in 0..c.sym_pcs.len() {
+        let p: u32 = c.sym_pcs.get(i)
+        if c.nseen.get(p.to_u64()) == ngen { c.next.push(p) }
+    }
+    let nh: u32 = c.sym_ctx.get(y)
+    let to: u64 = lz_intern(mut c.rev, stride, nh, c.next.slice(0, c.next.len()))
+    if to == 0 {
+        if !lz_full(mut c, false, progress) { return LZ_UNKNOWN }
+        let again: u64 = lz_intern(mut c.rev, stride, nh, c.next.slice(0, c.next.len()))
+        return (again * stride).to_u32() | flag
+    }
+    let e: u32 = (to * stride).to_u32() | flag
+    c.rev.trans.set(row + y, e)
+    e
+}
+
+/// The leftmost start `>= start` of a match of `prog` ending at `hi`, `LZ_NONE` or `LZ_GAVE_UP`.
+/// A byte program only starts where it may seed (`any_start`, or not inside a scalar).
+@overflow(wrap)
+priv fn lazy_rev(mut c: LazyCache, prog: PikeProg, alpha: Alphabet, d: [u8], start: u64, hi: u64, any_start: bool) -> u64 {
+    let ops: [PikeOp] = prog.ops.slice(0, prog.ops.len())
+    let sets: [ByteMask256] = prog.byte_sets.slice(0, prog.byte_sets.len())
+    let right: u64 = if hi >= d.len { c.eof_sym } else { let (s, _w) = lz_sym_at(c, alpha, d, hi); s }
+    let rctx: u64 = c.sym_ctx.get(right).to_u64()
+    let row: u64 = c.rev.starts.get(rctx).to_u64()
+    if row == LZ_UNKNOWN.to_u64() {
+        std.buf.truncate<u32>(mut c.next, 0)
+        c.next.push(c.match_pc)
+        let id: u64 = lz_intern(mut c.rev, c.stride, rctx.to_u32(), c.next.slice(0, 1))
+        if id == 0 {
+            if !lz_full(mut c, false, 0) { return LZ_GAVE_UP }
+            id = lz_intern(mut c.rev, c.stride, rctx.to_u32(), c.next.slice(0, 1))
+        }
+        row = id * c.stride
+        c.rev.starts.set(rctx, row.to_u32())
+    }
+    let lo: u64 = LZ_NONE
+    let p: u64 = hi
+    let walked: u64 = 0
+    let start_sym: u64 = c.start_sym
+    let ill: u64 = c.ill_sym
+    let raw: bool = c.raw
+    loop {
+        let y: u64 = start_sym
+        let w: u64 = 0
+        if p > 0 {
+            let (s, sw) = lz_sym_before(c, alpha, d, p)
+            y = s
+            w = sw
+        }
+        let e: u32 = if y == start_sym { LZ_UNKNOWN } else { c.rev.trans.get(row + y) }
+        if e == LZ_UNKNOWN {
+            let cleared: u64 = c.clears
+            e = lz_rev_step(mut c, ops, sets, prog.start, row / c.stride, y, walked)
+            if e == LZ_UNKNOWN { return LZ_GAVE_UP }
+            if c.clears != cleared { walked = 0 }
+        }
+        if (e & LZ_MATCH) != 0u32 && (!raw || any_start || p == start || align_utf8_ceil(d, p) == p) { lo = p }
+        if p <= start || y == start_sym || y == ill { break }
+        row = (e & LZ_ROW).to_u64()
+        if row == 0 { break }
+        p = p - w
+        walked = walked + w
+    }
+    lo
+}
+
+/// A leftmost-first search with the lazy DFA, as `pike_exec` would answer it, or `.None` when the
+/// PikeVM has to run instead. `any` only asks whether there is a match.
+priv fn lazy_find(mut c: LazyCache, prog: PikeProg, alpha: Alphabet, d: [u8], from: u64, raw_from: bool, any: bool) -> Option<Option<Span>> {
+    if from > d.len { return .Some(.None) }
+    if prog.anchored && from > 0 { return .Some(.None) }
+    let raw: bool = c.raw
+    let any_start: bool = (raw_from && !prog.raw_ill) || prog.byte_mode
+    let start: u64 = if raw || any_start { from } else { align_utf8_ceil(d, from) }
+    if raw {
+        if prog.anchored && !any_start && align_utf8_ceil(d, start) != start { return .Some(.None) }
+    } else if align_utf8_ceil(d, start) != start {
+        // A start inside a valid scalar reads its tail as ill-formed bytes; leave that to the PikeVM.
+        return .None
+    }
+    if d.len - start < prog.min_bytes { return .Some(.None) }
+    let hi: u64 = lazy_fwd(mut c, prog, alpha, d, start, prog.anchored, any_start, any)
+    if hi == LZ_GAVE_UP { return .None }
+    if hi == LZ_NONE { return .Some(.None) }
+    if any { return .Some(.Some(Span { lo: hi, hi })) }
+    if prog.anchored { return .Some(.Some(Span { lo: start, hi })) }
+    let lo: u64 = lazy_rev(mut c, prog, alpha, d, start, hi, any_start)
+    if lo == LZ_GAVE_UP || lo == LZ_NONE { return .None }
+    .Some(.Some(Span { lo, hi }))
+}

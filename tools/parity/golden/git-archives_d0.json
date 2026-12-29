@@ -1,0 +1,935 @@
+{
+ "schema_version": "1",
+ "findings": [
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.tar.zst!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "80917d94acc3807b9e2d34ac2cf76e394fc97a47",
+   "git.committer_date": "2025-05-27T05:10:39Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:10:39Z",
+   "git.message": "Add main.go.zst",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "db8789716fc664dbce0ed2d492570e92abf717a5",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/db8789716fc664dbce0ed2d492570e92abf717a5/main.go.zst#L20"
+  },
+  "location": {
+   "path": "main.go.zst",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.zip!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.zip!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.7z!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.7z!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.tar!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files/main.go.zst",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.tar.zst!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files/main.go.gz",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files/main.go.xz",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.tar.xz!files/api.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.tar.xz!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.tar!files/main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "generic-password",
+  "rule_hash": "ff0bd633dac07abf09ebbbe08faad87bbcbbf056c1723252f111d6266556c3c2",
+  "description": "Detected a potential hardcoded password literal, which may expose account credentials.",
+  "confidence": "medium",
+  "match": {
+   "full": "PASSWORD=8ae31cacf141669ddfb5da",
+   "value": "8ae31cacf141669ddfb5da",
+   "entropy": 3.54,
+   "fingerprint": "1960a9ab0a36b0052ee75204a904d1a84ab6760be1deceebc521c78834e65ad8"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.tar.zst!files/.env.prod",
+   "start_line": 4,
+   "end_line": 4,
+   "start_column": 4,
+   "end_column": 34
+  },
+  "component_sets": [
+   {
+    "components": [
+     {
+      "rule_hash": "c18edaca0e6bddfe7093b14b47ea36cdf666605e945212e48a62e3aeeb87a558",
+      "rule_id": "generic-username",
+      "optional": true,
+      "match": {
+       "full": "_USERNAME=postgres",
+       "value": "postgres",
+       "entropy": 2.75,
+       "fingerprint": "a942b37ccfaf5a813b1432caa209a43b9d144e47ad0de1549c289c253e556cd5"
+      },
+      "location": {
+       "path": "nested.tar.gz!archives/files.tar.zst!files/.env.prod",
+       "start_line": 3,
+       "end_line": 3,
+       "start_column": 3,
+       "end_column": 20
+      }
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "rule_id": "generic-password",
+  "rule_hash": "ff0bd633dac07abf09ebbbe08faad87bbcbbf056c1723252f111d6266556c3c2",
+  "description": "Detected a potential hardcoded password literal, which may expose account credentials.",
+  "confidence": "medium",
+  "match": {
+   "full": "PASSWORD=8ae31cacf141669ddfb5da",
+   "value": "8ae31cacf141669ddfb5da",
+   "entropy": 3.54,
+   "fingerprint": "1960a9ab0a36b0052ee75204a904d1a84ab6760be1deceebc521c78834e65ad8"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.tar.xz!files/.env.prod",
+   "start_line": 4,
+   "end_line": 4,
+   "start_column": 4,
+   "end_column": 34
+  },
+  "component_sets": [
+   {
+    "components": [
+     {
+      "rule_hash": "c18edaca0e6bddfe7093b14b47ea36cdf666605e945212e48a62e3aeeb87a558",
+      "rule_id": "generic-username",
+      "optional": true,
+      "match": {
+       "full": "_USERNAME=postgres",
+       "value": "postgres",
+       "entropy": 2.75,
+       "fingerprint": "a942b37ccfaf5a813b1432caa209a43b9d144e47ad0de1549c289c253e556cd5"
+      },
+      "location": {
+       "path": "nested.tar.gz!archives/files.tar.xz!files/.env.prod",
+       "start_line": 3,
+       "end_line": 3,
+       "start_column": 3,
+       "end_column": 20
+      }
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "rule_id": "generic-password",
+  "rule_hash": "ff0bd633dac07abf09ebbbe08faad87bbcbbf056c1723252f111d6266556c3c2",
+  "description": "Detected a potential hardcoded password literal, which may expose account credentials.",
+  "confidence": "medium",
+  "match": {
+   "full": "PASSWORD=8ae31cacf141669ddfb5da",
+   "value": "8ae31cacf141669ddfb5da",
+   "entropy": 3.54,
+   "fingerprint": "1960a9ab0a36b0052ee75204a904d1a84ab6760be1deceebc521c78834e65ad8"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.7z!files/.env.prod",
+   "start_line": 4,
+   "end_line": 4,
+   "start_column": 4,
+   "end_column": 34
+  },
+  "component_sets": [
+   {
+    "components": [
+     {
+      "rule_hash": "c18edaca0e6bddfe7093b14b47ea36cdf666605e945212e48a62e3aeeb87a558",
+      "rule_id": "generic-username",
+      "optional": true,
+      "match": {
+       "full": "_USERNAME=postgres",
+       "value": "postgres",
+       "entropy": 2.75,
+       "fingerprint": "a942b37ccfaf5a813b1432caa209a43b9d144e47ad0de1549c289c253e556cd5"
+      },
+      "location": {
+       "path": "nested.tar.gz!archives/files.7z!files/.env.prod",
+       "start_line": 3,
+       "end_line": 3,
+       "start_column": 3,
+       "end_column": 20
+      }
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "rule_id": "generic-password",
+  "rule_hash": "ff0bd633dac07abf09ebbbe08faad87bbcbbf056c1723252f111d6266556c3c2",
+  "description": "Detected a potential hardcoded password literal, which may expose account credentials.",
+  "confidence": "medium",
+  "match": {
+   "full": "PASSWORD=8ae31cacf141669ddfb5da",
+   "value": "8ae31cacf141669ddfb5da",
+   "entropy": 3.54,
+   "fingerprint": "1960a9ab0a36b0052ee75204a904d1a84ab6760be1deceebc521c78834e65ad8"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files/.env.prod",
+   "start_line": 4,
+   "end_line": 4,
+   "start_column": 4,
+   "end_column": 34
+  },
+  "component_sets": [
+   {
+    "components": [
+     {
+      "rule_hash": "c18edaca0e6bddfe7093b14b47ea36cdf666605e945212e48a62e3aeeb87a558",
+      "rule_id": "generic-username",
+      "optional": true,
+      "match": {
+       "full": "_USERNAME=postgres",
+       "value": "postgres",
+       "entropy": 2.75,
+       "fingerprint": "a942b37ccfaf5a813b1432caa209a43b9d144e47ad0de1549c289c253e556cd5"
+      },
+      "location": {
+       "path": "nested.tar.gz!archives/files/.env.prod",
+       "start_line": 3,
+       "end_line": 3,
+       "start_column": 3,
+       "end_column": 20
+      }
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "rule_id": "generic-password",
+  "rule_hash": "ff0bd633dac07abf09ebbbe08faad87bbcbbf056c1723252f111d6266556c3c2",
+  "description": "Detected a potential hardcoded password literal, which may expose account credentials.",
+  "confidence": "medium",
+  "match": {
+   "full": "PASSWORD=8ae31cacf141669ddfb5da",
+   "value": "8ae31cacf141669ddfb5da",
+   "entropy": 3.54,
+   "fingerprint": "1960a9ab0a36b0052ee75204a904d1a84ab6760be1deceebc521c78834e65ad8"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.zip!files/.env.prod",
+   "start_line": 4,
+   "end_line": 4,
+   "start_column": 4,
+   "end_column": 34
+  },
+  "component_sets": [
+   {
+    "components": [
+     {
+      "rule_hash": "c18edaca0e6bddfe7093b14b47ea36cdf666605e945212e48a62e3aeeb87a558",
+      "rule_id": "generic-username",
+      "optional": true,
+      "match": {
+       "full": "_USERNAME=postgres",
+       "value": "postgres",
+       "entropy": 2.75,
+       "fingerprint": "a942b37ccfaf5a813b1432caa209a43b9d144e47ad0de1549c289c253e556cd5"
+      },
+      "location": {
+       "path": "nested.tar.gz!archives/files.zip!files/.env.prod",
+       "start_line": 3,
+       "end_line": 3,
+       "start_column": 3,
+       "end_column": 20
+      }
+     }
+    ]
+   }
+  ]
+ },
+ {
+  "rule_id": "generic-password",
+  "rule_hash": "ff0bd633dac07abf09ebbbe08faad87bbcbbf056c1723252f111d6266556c3c2",
+  "description": "Detected a potential hardcoded password literal, which may expose account credentials.",
+  "confidence": "medium",
+  "match": {
+   "full": "PASSWORD=8ae31cacf141669ddfb5da",
+   "value": "8ae31cacf141669ddfb5da",
+   "entropy": 3.54,
+   "fingerprint": "1960a9ab0a36b0052ee75204a904d1a84ab6760be1deceebc521c78834e65ad8"
+  },
+  "attributes": {
+   "git.author_email": "user@example.com",
+   "git.author_name": "Test User",
+   "git.blob_sha": "1872b69de75fabe661f2694f588a0b1559b57db1",
+   "git.committer_date": "2025-05-27T05:08:50Z",
+   "git.committer_email": "user@example.com",
+   "git.committer_name": "Test User",
+   "git.date": "2025-05-27T05:08:50Z",
+   "git.message": "Add nested.tar.gz",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "07d2bd71800f1abf0421abe9bc4a83a6fdca1f68",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/07d2bd71800f1abf0421abe9bc4a83a6fdca1f68/nested.tar.gz"
+  },
+  "location": {
+   "path": "nested.tar.gz!archives/files.tar!files/.env.prod",
+   "start_line": 4,
+   "end_line": 4,
+   "start_column": 4,
+   "end_column": 34
+  },
+  "component_sets": [
+   {
+    "components": [
+     {
+      "rule_hash": "c18edaca0e6bddfe7093b14b47ea36cdf666605e945212e48a62e3aeeb87a558",
+      "rule_id": "generic-username",
+      "optional": true,
+      "match": {
+       "full": "_USERNAME=postgres",
+       "value": "postgres",
+       "entropy": 2.75,
+       "fingerprint": "a942b37ccfaf5a813b1432caa209a43b9d144e47ad0de1549c289c253e556cd5"
+      },
+      "location": {
+       "path": "nested.tar.gz!archives/files.tar!files/.env.prod",
+       "start_line": 3,
+       "end_line": 3,
+       "start_column": 3,
+       "end_column": 20
+      }
+     }
+    ]
+   }
+  ]
+ }
+]
+,
+ "scan": {
+  "state": "complete",
+  "source": {
+   "type": "git",
+   "targets": [
+    "."
+   ]
+  },
+  "started": "2026-12-29T09:16:15.474431Z",
+  "finished": "2026-12-29T09:16:15.783311Z",
+  "betterleaks_version": "2.0.3",
+  "config_hash": "ffcfc54b042bbad8dd2e9022697c6432825590d72229a76c4c337235cd3c7b9e",
+  "bytes_scanned": 5806,
+  "num_findings": 22,
+  "confidence_counts": {
+   "high": 16,
+   "medium": 6,
+   "low": 0,
+   "none": 0,
+   "other": 0
+  },
+  "severity_counts": {
+   "high": 0,
+   "medium": 0,
+   "unknown": 0,
+   "none": 22
+  },
+  "status_counts": {
+   "valid": 0,
+   "invalid": 0,
+   "revoked": 0,
+   "needs_validation": 0,
+   "unknown": 0,
+   "error": 0,
+   "none": 22
+  }
+ }
+}

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Run a command in a harness workspace: /tmp/rxh holds this folder, a copy of the regex package as
+# member `regex` (without its tests) and `h`. From pkg/regex:
+#   tools/lazy-dfa/rx 'blood build h.cmp.main -o /tmp/rxh/cmp && /tmp/rxh/cmp patterns.hex inputs.list'
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+fork=$(cd "$here/../.." && pwd)
+mkdir -p /tmp/rxh/regex
+tar c -C "$here" --exclude rx . | tar x -C /tmp/rxh
+(cd /tmp/rxh && for f in *.blood.in h/*.blood.in; do mv "$f" "${f%.in}"; done)
+rsync -a --delete --delete-excluded --exclude .blood --exclude package.blood --exclude package.lock \
+  --exclude tools --exclude '*_tests.blood' "$fork/" /tmp/rxh/regex/
+cp /tmp/rxh/regex.package.blood /tmp/rxh/regex/package.blood
+cd /tmp/rxh && exec sh -c "$*"

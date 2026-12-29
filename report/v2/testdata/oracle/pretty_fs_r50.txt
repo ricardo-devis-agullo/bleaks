@@ -1,0 +1,240 @@
+┌─pem──○
+│
+│
+│   path ...... fs/k.pem
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─plain──○
+│
+│ 1 │ emoji 😀 plain_ZZ...
+│   │         ^^^^^^^^^^^
+│
+│   path ...... fs/uni.txt
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─plain──○
+│
+│ 1 │ …aaaaaaaaaaaaaaaaaaaaaa plain_AB... bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb…
+│   │                         ^^^^^^^^^^^
+│
+│   path ...... fs/long.txt
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─plain──○
+│
+│ 1 │ plain_QW...
+│   │ ^^^^^^^^^^^
+│
+│   path ...... fs/a.zip!b.txt
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │   key:    SECRET=tab      ...
+│   │                  ^^^^^^^^^^^^
+│
+│   path ............ fs/tabs.txt
+│   confidence ...... HIGH
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │ SECRET=deepdeepde...
+│   │        ^^^^^^^^^^^^^
+│
+│   path ............ fs/enc2.txt
+│   confidence ...... HIGH
+│   encoding ........ base64
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─multi──○
+│
+│ 2 │ BEGIN KEY
+│ 3 │ abc<def>...
+│   │ ^^^^^^^^^^^
+│ 4 │ END KEY
+│
+│   path ............ fs/multi.txt
+│   confidence ...... MEDIUM
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─multi──○
+│
+│ 1 │ BEGIN KEY
+│ 2 │ l1
+│   │ ^. (13 bytes)
+│ 3 │ l2
+│   │ … (2 more lines)
+│ 6 │ END KEY
+│
+│   path ............ fs/big.txt
+│   confidence ...... MEDIUM
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─plain──○
+│
+│ 1 │ plain_AB...
+│   │ ^^^^^^^^^^^
+│
+│   path .......... fs/enc3.txt
+│   encoding ...... base64
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─qk──○
+│
+│ 1 │ qk_qqq...
+│   │ ^^^^^^^^^
+│
+│   path .......... fs/enc3.txt
+│   encoding ...... base64
+│ attributes:
+│   resource ...... fs.content
+│ components:
+│   -  pid:1 ...... rrrr...
+└○
+
+
+┌─tok──○
+│
+│ 1 │ pre SECRET=du...
+│   │            ^^^^^
+│
+│   path ............ fs/du....txt
+│   confidence ...... HIGH
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ value: "dup..."
+│ source: line 2, column 1
+│
+│   path ............ fs/dup.txt
+│   confidence ...... HIGH
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │ SECRET=a... ⟨binary⟩ cd ⟨binary⟩ z 
+│   │        ^^^^
+│
+│   path ............ fs/bad.txt
+│   confidence ...... HIGH
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │ SECRET=decod...
+│   │        ^^^^^^^^
+│
+│   path ............ fs/enc.txt
+│   confidence ...... HIGH
+│   encoding ........ base64
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─pk──○
+│
+│ 1 │ pk_abc...
+│   │ ^^^^^^^^^
+│
+│   path ............ fs/comp.txt
+│   confidence ...... LOW
+│ attributes:
+│   resource ...... fs.content
+│ components:
+│   -  pid:2 ....... 1111...
+│      popt:5 ...... opt_z...
+└○
+
+
+┌─tok──○
+│
+│ 2 │ SECRET=héllo<world>&"q"\back...
+│   │        ^^^^^^^^^^^^^^^^^^^^^^^^
+│
+│   path ............ fs/a.txt
+│   confidence ...... HIGH
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │ SECRET=hexvalhex...
+│   │        ^^^^^^^^^^^^
+│
+│   path ............ fs/hex.txt
+│   confidence ...... HIGH
+│   encoding ........ hex
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │ SECRET=perce...
+│   │        ^^^^^^^^
+│
+│   path ............ fs/pct.txt
+│   confidence ...... HIGH
+│   encoding ........ percent
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─pk──○
+│
+│ 1 │ pk_zzz... id_aaaa... id_bbbb...
+│   │ ^^^^^^^^^
+│
+│   path ............ fs/comp2.txt
+│   confidence ...... LOW
+│ attributes:
+│   resource ...... fs.content
+│ components:
+│   -  pid:1 ...... aaaa...
+│   -  pid:1 ...... bbbb...
+└○
+
+

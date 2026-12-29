@@ -1,0 +1,521 @@
+namespace bleaks.cli
+
+// `git [repo]` on a local repository (SPEC §2.6; `cmd/git.go`), with sources/history: commits
+// are diffed and their fragments detected on one pool of workers.
+
+priv const MAX_COMMIT_LIST_BYTES: u64 = 256 << 20
+
+/// Days since 1970-01-01 of a proleptic Gregorian date.
+priv fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = (if yy >= 0 { yy } else { yy - 399 }) / 400
+    let yoe = yy - era * 400
+    let mp = (m + 9) % 12
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn digits(b: [u8], at: u64, n: u64) -> Option<i64> {
+    if at + n > b.len() {
+        return .None
+    }
+    let v: i64 = 0
+    for i in at..at + n {
+        let c = b[i]
+        if c < '0' || c > '9' {
+            return .None
+        }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    .Some(v)
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+        return if leap { 29 } else { 28 }
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { 30 } else { 31 }
+}
+
+/// `YYYY-MM-DD` at `b[0..10]`: days since the epoch.
+priv fn parse_date_prefix(b: [u8]) -> Option<i64> {
+    let .Some(y) = digits(b, 0, 4) else { return .None }
+    if b.len() < 10 || b[4] != '-' || b[7] != '-' {
+        return .None
+    }
+    let .Some(m) = digits(b, 5, 2) else { return .None }
+    let .Some(d) = digits(b, 8, 2) else { return .None }
+    if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) {
+        return .None
+    }
+    .Some(days_from_civil(y, m, d))
+}
+
+/// Go `time.Parse(time.RFC3339, s)` as Unix nanoseconds.
+pub fn parse_rfc3339(s: str) -> Option<i64> {
+    let b: [u8] = s
+    let .Some(days) = parse_date_prefix(b) else { return .None }
+    if b.len() < 20 || b[10] != 'T' || b[13] != ':' || b[16] != ':' {
+        return .None
+    }
+    let .Some(h) = digits(b, 11, 2) else { return .None }
+    let .Some(mi) = digits(b, 14, 2) else { return .None }
+    let .Some(se) = digits(b, 17, 2) else { return .None }
+    if h > 23 || mi > 59 || se > 59 {
+        return .None
+    }
+    let i: u64 = 19
+    let frac: i64 = 0
+    if b[i] == '.' || b[i] == ',' {
+        i += 1
+        let start = i
+        let scale: i64 = 100_000_000
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+            frac += (b[i] - '0').to_i64() * scale
+            scale /= 10
+            i += 1
+        }
+        if i == start {
+            return .None
+        }
+    }
+    if i >= b.len() {
+        return .None
+    }
+    let offset: i64 = 0
+    if b[i] == 'Z' {
+        if i + 1 != b.len() { return .None }
+    } else if b[i] == '+' || b[i] == '-' {
+        if i + 6 != b.len() || b[i + 3] != ':' { return .None }
+        let .Some(oh) = digits(b, i + 1, 2) else { return .None }
+        let .Some(om) = digits(b, i + 4, 2) else { return .None }
+        if oh > 23 || om > 59 { return .None }
+        offset = (oh * 3600 + om * 60) * (if b[i] == '-' { -1 } else { 1 })
+    } else {
+        return .None
+    }
+    let secs = days * 86400 + h * 3600 + mi * 60 + se - offset
+    .Some(secs * 1_000_000_000 + frac)
+}
+
+/// `--since`/`--until` (`gitSource.parseDate`): RFC 3339 or a date; a date-only `--until`
+/// covers the whole day. Nanoseconds since the epoch.
+pub fn parse_history_date(value: str, end_of_day: bool) -> Option<i64> {
+    if parse_rfc3339(value) is .Some(t) {
+        return .Some(t)
+    }
+    let b: [u8] = value
+    if b.len() != 10 {
+        return .None
+    }
+    let .Some(days) = parse_date_prefix(b) else { return .None }
+    let t = days * 86400 * 1_000_000_000
+    .Some(if end_of_day { t + 86400 * 1_000_000_000 - 1 } else { t })
+}
+
+priv fn floor_secs(ns: i64) -> i64 {
+    let q = ns / 1_000_000_000
+    if ns % 1_000_000_000 != 0 && ns < 0 { q - 1 } else { q }
+}
+
+priv fn ceil_secs(ns: i64) -> i64 {
+    let f = floor_secs(ns)
+    if f * 1_000_000_000 == ns { f } else { f + 1 }
+}
+
+/// Whether `target` names an HTTP(S) URL rather than an existing path (`remoteGitURL`).
+priv fn is_remote_url(target: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(target) ?? false {
+        return false
+    }
+    let l = bleaks.config.ascii_lower(target)
+    let rest = if l.starts_with("https://") { target[8..target.len()].clone() } else if l.starts_with("http://") { target[7..target.len()].clone() } else { return false }
+    !rest.is_empty() && !rest.starts_with("/")
+}
+
+/// `GitCmd.Validate` (Kong; errors exit 80 as `git: <msg>`): the scan flags and the source.
+pub fn validate_git(c: Cli) -> str needs { std.sys.Fs } {
+    let msg = validate_scan_flags(c)
+    if !msg.is_empty() {
+        return msg
+    }
+    if !c.since.is_empty() && parse_history_date(c.since, false).is_none() {
+        return "invalid history date ${quote_go(c.since)}; use RFC3339 or YYYY-MM-DD"
+    }
+    if !c.until.is_empty() && parse_history_date(c.until, true).is_none() {
+        return "invalid history date ${quote_go(c.until)}; use RFC3339 or YYYY-MM-DD"
+    }
+    if bleaks.sources.platform_name(c.platform).is_none() {
+        return "invalid scm platform value: ${c.platform}"
+    }
+    let repo = c.args.get_cloned(0) ?? "."
+    if repo.is_empty() {
+        repo = "."
+    }
+    if is_remote_url(repo) {
+        return "remote repository URLs are not supported by bleaks; clone the repository and scan the local path"
+    }
+    if !(std.sys.Fs.exists(repo) ?? false) {
+        let (_p, web) = bleaks.sources.resolve_remote_url("unknown", repo)
+        if !web.is_empty() {
+            return "SSH and git:// URLs are not supported; use an HTTPS URL such as $web"
+        }
+        return "repository ${quote_go(repo)} does not exist"
+    }
+    if c.clone_refs_set() {
+        return "clone-ref and clone-all-refs require an HTTP(S) repository URL"
+    }
+    if c.git_max_blob_mib < 0 || c.git_max_blob_mib > 8192 {
+        return "git max blob size must be between 0 and 8192 MiB"
+    }
+    if c.max_commits < 0 {
+        return "git max commit count must not be negative"
+    }
+    if !c.since.is_empty() && !c.until.is_empty() {
+        let s = parse_history_date(c.since, false) ?? 0
+        let u = parse_history_date(c.until, true) ?? 0
+        if u < s {
+            return "until must not precede since"
+        }
+    }
+    if c.revision.contains("...") {
+        return "symmetric revision ranges (A...B) are not supported; use A..B"
+    }
+    if !c.commit_list_file.is_empty() && !c.revision.is_empty() {
+        return "commit list and revision are mutually exclusive"
+    }
+    for pattern in [c.author.clone(), c.committer.clone()] {
+        if !pattern.is_empty() {
+            if (try bleaks.config.compile_regex(pattern)) is .Err(e) {
+                return "invalid identity filter: ${e.msg}"
+            }
+        }
+    }
+    let sel = try bleaks.sources.history.selection(c.include, c.exclude)
+    match sel {
+        .Err(e) => return e.message(),
+        .Ok(s) => {
+            if !c.commit_list_file.is_empty() && s.reflogs {
+                return "commit list and reflogs are mutually exclusive"
+            }
+        },
+    }
+    ""
+}
+
+pub fn Cli.clone_refs_set(c: Cli) -> bool {
+    c.was_set("clone-ref") || c.was_set("clone-all-refs")
+}
+
+/// `readCommitList`: full object IDs, one per line, deduplicated.
+priv fn read_commit_list(c: Cli) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { ScanSetupError } {
+    let data = if c.commit_list_file == "-" {
+        let b = std.sys.Stdio.read_all_bytes(MAX_COMMIT_LIST_BYTES + 1) catch { e => fail ScanSetupError { msg: "read commit list: ${io_reason(e)}" } }
+        std.bytes.Bytes.into_vec(move b)
+    } else {
+        std.sys.Fs.read(c.commit_list_file) catch {
+            e => fail ScanSetupError { msg: "open commit list: open ${c.commit_list_file}: ${io_reason(e)}" }
+        }
+    }
+    if data.len() > MAX_COMMIT_LIST_BYTES {
+        fail ScanSetupError { msg: "commit list exceeds 256 MiB" }
+    }
+    let text = bleaks.sanitize_utf8(data.view_of())
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for line in text.lines() {
+        let id = line.trim()
+        if id.is_empty() {
+            continue
+        }
+        let b: [u8] = id
+        let ok = (b.len() == 40 || b.len() == 64) && bleaks.sources.history.is_hex(b, b.len())
+        if !ok {
+            fail ScanSetupError { msg: "invalid commit ID ${quote_go(id)}; use a full object ID" }
+        }
+        let lower = bleaks.config.ascii_lower(id)
+        if seen.insert(lower.clone()) {
+            out.push(id.clone())
+        }
+    }
+    out
+}
+
+/// The fragments of one history fragment: the patch text, or the members of a binary archive
+/// blob. The prefilter sees every attribute (SPEC §2.6.6).
+priv fn git_fragments(f: bleaks.sources.history.GitFragment, meta: bleaks.sources.history.CommitMeta, remote: bleaks.sources.history.RemoteAttrs, pre: Prefilter, max_archive_depth: u64, mut ps: PreScratch) -> Vec<bleaks.Fragment> needs { std.sys.Fs } {
+    let out: Vec<bleaks.Fragment> = []
+    let frag = f.to_fragment(meta, remote)
+    let attrs = frag.attributes.clone()
+    if !frag.path.is_empty() {
+        attrs.insert(bleaks.ATTR_PATH.clone(), frag.path.clone())
+    }
+    if pre.skips(frag.path, attrs, mut ps) {
+        return out
+    }
+    if f.archive.len() == 0 {
+        frag.invalid_utf8 = frag.raw.contains("\u{1a}")
+        out.push(frag)
+        return out
+    }
+    if max_archive_depth == 0 || !bleaks.sources.archive.maybe_archive(f.path, f.archive.view_of()) {
+        return out
+    }
+    let base = frag.attributes.clone()
+    let _ = bleaks.sources.archive.expand(f.archive.view_of(), f.path, bleaks.sources.archive.Options { max_depth: max_archive_depth, archive_only: true }, { p =>
+        let a = base.clone()
+        a.insert(bleaks.ATTR_PATH.clone(), p.clone())
+        pre.skips(p, a, mut ps)
+    }, { p, bytes =>
+        bleaks.sources.chunk_fragments(bytes, p, base, true, 0, mut out)
+    })
+    out
+}
+
+/// Diffed fragments waiting for detection, and the commits not yet diffed.
+priv struct GitFeed {
+    frags: Vec<bleaks.sources.history.GitFragment> = []
+    next_commit: u64 = 0
+    /// Workers diffing a commit.
+    diffing: u64 = 0
+    warnings: Vec<(u64, str)> = []
+    error: Option<bleaks.sources.history.HistoryError> = .None
+    bytes: u64 = 0
+}
+
+priv enum GitWork {
+    Detect(Vec<bleaks.sources.history.GitFragment>)
+    Diff(u64, u64)
+    Wait
+    Done
+}
+
+/// Fragments a worker takes from the queue at once.
+priv const GIT_FRAGMENT_BATCH: u64 = 8
+/// The most consecutive commits a worker diffs in one turn: neighbours share blobs and delta
+/// bases, which then stay in that worker's object cache.
+priv const GIT_COMMIT_RUN: u64 = 16
+
+/// What diffing and detecting the history produced (the findings went to the output).
+priv struct GitResult {
+    bytes: u64 = 0
+    warnings: Vec<(u64, str)> = []
+    error: Option<bleaks.sources.history.HistoryError> = .None
+}
+
+/// Diff every selected commit and detect its fragments on one pool of workers: a worker detects
+/// queued fragments when there are some and diffs the next commit otherwise, so one costly
+/// commit's fragments still spread over every worker. Findings stream to `out`.
+priv fn scan_history(d: bleaks.detect.Detector, pre: Prefilter, scan: bleaks.sources.history.HistoryScan, remote: bleaks.sources.history.RemoteAttrs, max_archive_depth: u64, mut out: Output) -> GitResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let total = scan.commit_count()
+    let feed = std.sync.Mutex.new(GitFeed {})
+    // Workers render their findings; the output only appends the text.
+    let rend = out.renderer()
+    let shared = std.sync.Mutex.new(std.mem.replace(mut out, Output {}))
+    let n = std.num.max(std.tasks.Tasks.width(), 1)
+    let slots: Vec<u64> = Vec.filled(n, 0u64)
+    std.tasks.par_for_chunks_mut(mut slots, 1, { _i, _ws =>
+        let sc = d.scratch()
+        let ps = pre.scratch()
+        let st = bleaks.sources.history.DiffState.new()
+        let found: Vec<bleaks.report.v2.ReportFinding> = []
+        loop {
+            let work = feed.with { mut f =>
+                if f.frags.len() > 0 {
+                    let take = std.num.min(f.frags.len(), GIT_FRAGMENT_BATCH)
+                    let batch: Vec<bleaks.sources.history.GitFragment> = Vec.with_capacity(take)
+                    for _ in 0..take {
+                        if (try f.frags.pop()) is .Ok(g) {
+                            batch.push(g)
+                        }
+                    }
+                    GitWork.Detect(batch)
+                } else if f.next_commit < total && f.error.is_none() {
+                    f.diffing += 1
+                    let lo = f.next_commit
+                    let run = std.num.clamp((total - lo) / (2 * n), 1, GIT_COMMIT_RUN)
+                    f.next_commit = lo + run
+                    GitWork.Diff(lo, lo + run)
+                } else if f.diffing > 0 {
+                    GitWork.Wait
+                } else {
+                    GitWork.Done
+                }
+            }
+            match work {
+                .Done => break,
+                .Wait => std.sys.Clock.sleep(std.time.Duration { ns: 20_000 }),
+                .Diff(lo, hi) => {
+                    for index in lo..hi {
+                        let frags: Vec<bleaks.sources.history.GitFragment> = []
+                        let warnings: Vec<str> = []
+                        let r = try scan.diff_commit(index, mut st, mut frags, mut warnings)
+                        let failed = r.is_err()
+                        feed.with { mut f =>
+                            f.frags.append_move(move frags)
+                            for w in move warnings {
+                                f.warnings.push((index, w))
+                            }
+                            if r is .Err(e) {
+                                if f.error.is_none() {
+                                    f.error = .Some(e.clone())
+                                }
+                            }
+                            if failed || index + 1 == hi {
+                                f.diffing -= 1
+                            }
+                        }
+                        if failed {
+                            break
+                        }
+                    }
+                },
+                .Detect(batch) => {
+                    let bytes: u64 = 0
+                    for g in batch {
+                        for x in git_fragments(g, scan.commits[g.commit], remote, pre, max_archive_depth, mut ps) {
+                            // The dispatcher drops a fragment with no text and no path.
+                            if x.raw.is_empty() && x.path.is_empty() {
+                                continue
+                            }
+                            bytes += x.raw.len()
+                            for y in d.detect(x, mut sc) {
+                                found.push(to_report(y))
+                            }
+                        }
+                    }
+                    feed.with { mut f => f.bytes += bytes }
+                    if found.len() >= FLUSH_FINDINGS {
+                        let rd = rend.render(found)
+                        shared.with { mut o =>
+                            o.add_rendered(rd)
+                            o.flush()
+                        }
+                        found.clear()
+                    }
+                },
+            }
+        }
+        if found.len() > 0 {
+            let rd = rend.render(found)
+            shared.with { mut o => o.add_rendered(rd) }
+        }
+    })
+    let f = std.sync.Mutex.into_inner(move feed)
+    out = std.sync.Mutex.into_inner(move shared)
+    out.flush()
+    let warnings = f.warnings
+    warnings.sort_by { a, b => a.0.cmp(b.0) }
+    GitResult { bytes: f.bytes, warnings, error: f.error }
+}
+
+/// `git` (`runGit`).
+pub fn run_git(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let c = ctx.cli
+    let source = c.args.get_cloned(0) ?? "."
+    if source.is_empty() {
+        source = "."
+    }
+    let .Some(cfg) = init_config(ctx) else { return 1 }
+    let hash = cfg.hash()
+    let ignored_r = try read_ignore_file(c.ignore_file)
+    let ignored = match ignored_r {
+        .Ok(v) => v,
+        .Err(e) => {
+            ctx.log.fatal("unable to prepare scan", e.msg)
+            return 1
+        }
+    }
+    let cwd = std.sys.Fs.resolve(".") catch { _ => "." }
+    let pre_r = try Prefilter.new(cfg, ignore_exclusions(c.ignore_file, source, cwd), "")
+    let pre = match pre_r {
+        .Ok(p) => p,
+        .Err(e) => {
+            ctx.log.fatal("unable to prepare scan", "unable to compile source prefilter: ${e.msg}")
+            return 1
+        }
+    }
+    let dr = try build_detector(move cfg, c, ignored)
+    let d = match dr {
+        .Ok(v) => v,
+        .Err(e) => {
+            ctx.log.fatal("unable to prepare scan", e.msg)
+            return 1
+        }
+    }
+    let .Some(out) = open_output(ctx, hash, "git", [source.clone()]) else { return 1 }
+    start_scan(ctx, hash)
+    for name in c.include {
+        if name == "objects" || name == "unreachable-objects" || name == "notes" || name == "tag-messages" || name == "reflogs" {
+            ctx.log.log(WARN, "git resource is not supported by bleaks; skipping it", [Attr { key: "resource", value: quote(name) }])
+        }
+    }
+    let options = bleaks.sources.history.HistoryOptions {
+        revision: c.revision.clone(),
+        max_count: c.max_commits.to_u64(),
+        include: c.include.clone(),
+        exclude: c.exclude.clone(),
+        max_blob_bytes: c.git_max_blob_mib.to_u64() << 20,
+        max_archive_depth: if c.max_archive_depth > 0 { c.max_archive_depth.to_u64() } else { 0 },
+    }
+    if !c.since.is_empty() {
+        options.since = .Some(ceil_secs(parse_history_date(c.since, false) ?? 0))
+    }
+    if !c.until.is_empty() {
+        options.until = .Some(floor_secs(parse_history_date(c.until, true) ?? 0))
+    }
+    let errors: u64 = 0
+    let bytes: u64 = 0
+    if !c.commit_list_file.is_empty() {
+        let list = try read_commit_list(c)
+        match list {
+            .Ok(v) => options.commits = .Some(v),
+            .Err(e) => {
+                errors += 1
+                ctx.log.error("failed to scan Git repository", e.msg)
+                return finish(ctx, mut out, bytes, errors)
+            },
+        }
+    }
+    let author: Option<regex.Matcher> = if c.author.is_empty() { .None } else { (try bleaks.config.compile_regex(c.author)).ok() }
+    let committer: Option<regex.Matcher> = if c.committer.is_empty() { .None } else { (try bleaks.config.compile_regex(c.committer)).ok() }
+    let opened = try bleaks.sources.history.HistoryScan.open_filtered(source, options, { a, cm =>
+        let ok = true
+        if author is .Some(m) {
+            ok = m.find_bytes_at(bleaks.sources.history.identity(a), 0).is_some()
+        }
+        if ok && committer is .Some(m) {
+            ok = m.find_bytes_at(bleaks.sources.history.identity(cm), 0).is_some()
+        }
+        ok
+    })
+    let scan = match opened {
+        .Ok(s) => s,
+        .Err(e) => {
+            errors += 1
+            ctx.log.error("failed to scan Git repository", e.message())
+            return finish(ctx, mut out, bytes, errors)
+        }
+    }
+    let platform = bleaks.sources.platform_name(c.platform) ?? "unknown"
+    let remote = bleaks.sources.history.RemoteAttrs {}
+    if platform != "none" {
+        let url = bleaks.sources.repo_remote_url(scan.repo.git_dir, scan.repo.common_dir)
+        let (p, web) = bleaks.sources.resolve_remote_url(platform, url)
+        if !web.is_empty() {
+            remote = bleaks.sources.history.RemoteAttrs { url: web, platform: p }
+        }
+    }
+    let r = scan_history(d, pre, scan, remote, options.max_archive_depth, mut out)
+    for w in r.warnings {
+        ctx.log.warn(w.1)
+    }
+    bytes += r.bytes
+    if r.error is .Some(e) {
+        errors += 1
+        ctx.log.error("failed to scan Git repository", e.message())
+    }
+    finish(ctx, mut out, bytes, errors)
+}

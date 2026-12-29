@@ -1,0 +1,1335 @@
+namespace expr
+
+// Tree-walking evaluator with expr v1.17.8 VM semantics (vm/vm.go, vm/runtime, builtin).
+
+priv fn eerr(move msg: str) -> EvalError { EvalError { msg } }
+
+priv const MEMORY_BUDGET: u64 = 1000000
+
+priv fn empty_text() -> Text { Text { src: SRC_CONST, lo: 0, hi: 0 } }
+
+/// The bytes of `t`, wherever they live.
+priv fn tb(t: Text, p: Program, env: Env, arena: std.bytes.Bytes) -> [u8] from { p, env, arena } {
+    if t.src == SRC_CONST {
+        p.cpool.view_range(t.lo, t.hi)
+    } else if t.src == SRC_ENV {
+        env.buf.view_range(t.lo, t.hi)
+    } else {
+        arena.view_range(t.lo, t.hi)
+    }
+}
+
+/// Move `sc.tmp` into the arena and return it as text.
+priv fn tmp_to_arena(mut sc: Scratch) -> Text {
+    let lo = sc.arena.len()
+    sc.arena.push_bytes(sc.tmp.view_of())
+    sc.tmp.clear()
+    Text { src: SRC_ARENA, lo, hi: sc.arena.len() }
+}
+
+priv fn list_get(l: ListRef, i: u64, p: Program, sc: Scratch) -> Value {
+    if l.src == SRC_CONST { p.cvals[l.lo + i] } else { sc.vals[l.lo + i] }
+}
+
+priv fn type_name(v: Value) -> str {
+    match v {
+        .Nil => "<nil>",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Float(_) => "float64",
+        .Str(_) => "string",
+        .List(_) => "[]interface {}",
+        .Map(m) => if m.kind == MAP_PAIRS || m.kind == MAP_FINDING { "map[string]interface {}" } else { "map[string]string" },
+    }
+}
+
+priv fn grow_mem(mut sc: Scratch, n: u64) fails { EvalError } {
+    sc.mem += n
+    if sc.mem >= MEMORY_BUDGET { fail eerr("memory budget exceeded") }
+}
+
+// ---------------------------------------------------------------------------
+// Environment access.
+
+priv fn field_value(env: Env, f: u64) -> Value {
+    if !env.has_field(f) { return .Nil }
+    if f < N_STR_FIELDS { return .Str(Text { src: SRC_ENV, lo: env.flo[f], hi: env.fhi[f] }) }
+    if f < F_CAPTURES { return .Int(env.ints[f - F_MATCH_START_IDX]) }
+    .Map(MapRef { kind: MAP_CAPTURES, src: SRC_ENV, lo: 0, hi: 0 })
+}
+
+/// Index of the live entry for `key` in a key/value list (the last one wins).
+priv fn kv_find(kvs: Vec<Kv>, buf: std.bytes.Bytes, key: [u8]) -> Option<u64> {
+    let i = kvs.len()
+    while i > 0 {
+        i -= 1
+        let kv = kvs[i]
+        if key.eq(buf.view_range(kv.klo, kv.khi)) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn attr_value(env: Env, key: [u8]) -> Value {
+    if kv_find(env.attrs, env.buf, key) is .Some(i) {
+        let kv = env.attrs[i]
+        return .Str(Text { src: SRC_ENV, lo: kv.vlo, hi: kv.vhi })
+    }
+    .Str(empty_text())
+}
+
+priv fn capture_value(env: Env, key: [u8]) -> Value {
+    if kv_find(env.caps, env.buf, key) is .Some(i) {
+        let kv = env.caps[i]
+        return .Str(Text { src: SRC_ENV, lo: kv.vlo, hi: kv.vhi })
+    }
+    .Str(empty_text())
+}
+
+priv fn caps_count(env: Env) -> u64 {
+    let n: u64 = 0
+    for i in 0..env.caps.len() {
+        let kv = env.caps[i]
+        let k = env.buf.view_range(kv.klo, kv.khi)
+        let later = false
+        for j in (i + 1)..env.caps.len() {
+            let kv2 = env.caps[j]
+            if k.eq(env.buf.view_range(kv2.klo, kv2.khi)) { later = true }
+        }
+        if !later { n += 1 }
+    }
+    n
+}
+
+priv fn popcount(x: u64) -> u64 {
+    let n: u64 = 0
+    let v = x
+    while v != 0 {
+        n += v & 1
+        v = v >> 1
+    }
+    n
+}
+
+/// Look `key` up in map `m`. `.None` means absent.
+priv fn map_lookup(m: MapRef, key: [u8], p: Program, env: Env, sc: Scratch) -> Option<Value> {
+    if m.kind == MAP_FINDING {
+        let f = field_id(key)
+        if env.has_field(f) { return .Some(field_value(env, f)) }
+        return .None
+    }
+    if m.kind == MAP_ATTRS {
+        if kv_find(env.attrs, env.buf, key).is_some() { return .Some(attr_value(env, key)) }
+        return .None
+    }
+    if m.kind == MAP_CAPTURES {
+        if kv_find(env.caps, env.buf, key).is_some() { return .Some(capture_value(env, key)) }
+        return .None
+    }
+    let pairs = ListRef { src: m.src, lo: m.lo, hi: m.hi }
+    let n = pairs.len() / 2
+    let i = n
+    // Later duplicates win, as in a Go map literal.
+    while i > 0 {
+        i -= 1
+        let k = list_get(pairs, 2 * i, p, sc)
+        if k is .Str(kt) {
+            if tb(kt, p, env, sc.arena).eq(key) { return .Some(list_get(pairs, 2 * i + 1, p, sc)) }
+        }
+    }
+    .None
+}
+
+/// A missing key reads as the map's zero value: nil for `map[string]any`, "" for string maps.
+priv fn map_zero(m: MapRef) -> Value {
+    if m.kind == MAP_ATTRS || m.kind == MAP_CAPTURES { .Str(empty_text()) } else { .Nil }
+}
+
+priv fn map_len(m: MapRef, env: Env) -> u64 {
+    if m.kind == MAP_FINDING { return popcount(env.present) }
+    if m.kind == MAP_ATTRS { return env_attr_count(env) }
+    if m.kind == MAP_CAPTURES { return caps_count(env) }
+    (m.hi - m.lo) / 2
+}
+
+// ---------------------------------------------------------------------------
+// Value semantics (vm/runtime).
+
+priv fn is_nil(v: Value) -> bool {
+    v is .Nil
+}
+
+priv fn to_int(v: Value) -> i64 fails { EvalError } {
+    match v {
+        .Int(x) => x,
+        .Float(f) => f.to_i64(),
+        _ => fail eerr("invalid operation: int(${type_name(v)})"),
+    }
+}
+
+priv fn as_go_bool(v: Value) -> bool fails { EvalError } {
+    match v {
+        .Bool(b) => b,
+        _ => fail eerr("interface conversion: interface {} is ${type_name(v)}, not bool"),
+    }
+}
+
+/// `reflect.DeepEqual` for map values (strict types).
+priv fn deep_equal(a: Value, b: Value, p: Program, env: Env, sc: Scratch) -> bool {
+    match (a, b) {
+        (.Nil, .Nil) => true,
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Int(x), .Int(y)) => x == y,
+        (.Float(x), .Float(y)) => x == y,
+        (.Str(x), .Str(y)) => tb(x, p, env, sc.arena).eq(tb(y, p, env, sc.arena)),
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !deep_equal(list_get(x, i, p, sc), list_get(y, i, p, sc), p, env, sc) { return false }
+            }
+            true
+        }
+        (.Map(x), .Map(y)) => maps_equal(x, y, p, env, sc),
+        _ => false,
+    }
+}
+
+priv fn maps_equal(x: MapRef, y: MapRef, p: Program, env: Env, sc: Scratch) -> bool {
+    if x.kind != MAP_PAIRS || y.kind != MAP_PAIRS { return x.kind == y.kind }
+    if map_len(x, env) != map_len(y, env) { return false }
+    let pairs = ListRef { src: x.src, lo: x.lo, hi: x.hi }
+    for i in 0..(pairs.len() / 2) {
+        let k = list_get(pairs, 2 * i, p, sc)
+        let .Str(kt) = k else { return false }
+        let key = tb(kt, p, env, sc.arena)
+        let .Some(va) = map_lookup(x, key, p, env, sc) else { return false }
+        let .Some(vb) = map_lookup(y, key, p, env, sc) else { return false }
+        if !deep_equal(va, vb, p, env, sc) { return false }
+    }
+    true
+}
+
+/// `runtime.Equal`.
+priv fn values_equal(a: Value, b: Value, p: Program, env: Env, sc: Scratch) -> bool {
+    match (a, b) {
+        (.Int(x), .Int(y)) => x == y,
+        (.Int(x), .Float(y)) => x.to_f64() == y,
+        (.Float(x), .Int(y)) => x == y.to_f64(),
+        (.Float(x), .Float(y)) => x == y,
+        (.Str(x), .Str(y)) => tb(x, p, env, sc.arena).eq(tb(y, p, env, sc.arena)),
+        (.Bool(x), .Bool(y)) => x == y,
+        (.Nil, .Nil) => true,
+        (.List(x), .List(y)) => {
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                if !values_equal(list_get(x, i, p, sc), list_get(y, i, p, sc), p, env, sc) { return false }
+            }
+            true
+        }
+        (.Map(x), .Map(y)) => maps_equal(x, y, p, env, sc),
+        _ => false,
+    }
+}
+
+priv fn op_symbol(op: BinOp) -> str {
+    match op {
+        .Lt => "<",
+        .Gt => ">",
+        .Le => "<=",
+        .Ge => ">=",
+        .Add => "+",
+        .Sub => "-",
+        .Mul => "*",
+        .Div => "/",
+        .Mod => "%",
+        _ => "?",
+    }
+}
+
+priv fn cmp_result(op: BinOp, c: i64) -> bool {
+    match op {
+        .Lt => c < 0,
+        .Gt => c > 0,
+        .Le => c <= 0,
+        _ => c >= 0,
+    }
+}
+
+priv fn float_cmp(op: BinOp, x: f64, y: f64) -> bool {
+    match op {
+        .Lt => x < y,
+        .Gt => x > y,
+        .Le => x <= y,
+        _ => x >= y,
+    }
+}
+
+priv fn bytes_cmp(a: [u8], b: [u8]) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        if a[i] < b[i] { return -1 }
+        if a[i] > b[i] { return 1 }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+/// `runtime.Less`, `More`, `LessOrEqual`, `MoreOrEqual`.
+priv fn compare(op: BinOp, a: Value, b: Value, p: Program, env: Env, sc: Scratch) -> bool fails { EvalError } {
+    match (a, b) {
+        (.Int(x), .Int(y)) => cmp_result(op, if x < y { -1 } else if x > y { 1 } else { 0 }),
+        (.Int(x), .Float(y)) => float_cmp(op, x.to_f64(), y),
+        (.Float(x), .Int(y)) => float_cmp(op, x, y.to_f64()),
+        (.Float(x), .Float(y)) => float_cmp(op, x, y),
+        (.Str(x), .Str(y)) => cmp_result(op, bytes_cmp(tb(x, p, env, sc.arena), tb(y, p, env, sc.arena))),
+        _ => fail eerr("invalid operation: ${type_name(a)} ${op_symbol(op)} ${type_name(b)}"),
+    }
+}
+
+@overflow(wrap)
+priv fn arith_int(op: BinOp, x: i64, y: i64) -> i64 {
+    match op {
+        .Add => x + y,
+        .Sub => x - y,
+        _ => x * y,
+    }
+}
+
+priv fn arith_float(op: BinOp, x: f64, y: f64) -> f64 {
+    match op {
+        .Add => x + y,
+        .Sub => x - y,
+        _ => x * y,
+    }
+}
+
+priv fn numeric(v: Value) -> Option<f64> {
+    match v {
+        .Int(x) => .Some(x.to_f64()),
+        .Float(f) => .Some(f),
+        _ => .None,
+    }
+}
+
+/// `+ - * / % **` (`runtime.Add` and friends).
+priv fn arith(op: BinOp, a: Value, b: Value, p: Program, env: Env, mut sc: Scratch) -> Value fails { EvalError } {
+    if op == .Mod {
+        let .Int(x) = a else { fail eerr("invalid operation: ${type_name(a)} % ${type_name(b)}") }
+        let .Int(y) = b else { fail eerr("invalid operation: ${type_name(a)} % ${type_name(b)}") }
+        if y == 0 { fail eerr("runtime error: integer divide by zero") }
+        return .Int(go_rem(x, y))
+    }
+    if op == .Div {
+        let .Some(x) = numeric(a) else { fail eerr("invalid operation: ${type_name(a)} / ${type_name(b)}") }
+        let .Some(y) = numeric(b) else { fail eerr("invalid operation: ${type_name(a)} / ${type_name(b)}") }
+        return .Float(x / y)
+    }
+    if op == .Pow {
+        let .Some(x) = numeric(a) else { fail eerr("invalid operation: float(${type_name(a)})") }
+        let .Some(y) = numeric(b) else { fail eerr("invalid operation: float(${type_name(b)})") }
+        return .Float(go_pow(x, y))
+    }
+    if a is .Int(x) && b is .Int(y) { return .Int(arith_int(op, x, y)) }
+    if numeric(a) is .Some(x) && numeric(b) is .Some(y) { return .Float(arith_float(op, x, y)) }
+    if op == .Add && a is .Str(x) && b is .Str(y) {
+        sc.tmp.clear()
+        sc.tmp.push_bytes(tb(x, p, env, sc.arena))
+        sc.tmp.push_bytes(tb(y, p, env, sc.arena))
+        return .Str(tmp_to_arena(mut sc))
+    }
+    fail eerr("invalid operation: ${type_name(a)} ${op_symbol(op)} ${type_name(b)}")
+}
+
+/// `runtime.In`.
+priv fn in_values(needle: Value, coll: Value, p: Program, env: Env, sc: Scratch) -> bool fails { EvalError } {
+    match coll {
+        .Nil => false,
+        .List(l) => {
+            for i in 0..l.len() {
+                if values_equal(list_get(l, i, p, sc), needle, p, env, sc) { return true }
+            }
+            false
+        }
+        .Map(m) => {
+            match needle {
+                .Nil => map_lookup(m, [], p, env, sc).is_some(),
+                .Str(t) => map_lookup(m, tb(t, p, env, sc.arena), p, env, sc).is_some(),
+                _ => fail eerr("reflect.Value.MapIndex: value of type ${type_name(needle)} is not assignable to type string"),
+            }
+        }
+        _ => fail eerr("operator \"in\" not defined on ${type_name(coll)}"),
+    }
+}
+
+/// `runtime.Fetch`.
+priv fn fetch(obj: Value, key: Value, p: Program, env: Env, sc: Scratch) -> Value fails { EvalError } {
+    match obj {
+        .Str(t) => {
+            let idx = to_int(key)?
+            let len = t.len().to_i64()
+            let i = if idx < 0 { idx + len } else { idx }
+            if i < 0 || i >= len { fail eerr("index out of range: $i (array length is $len)") }
+            let b = tb(t, p, env, sc.arena)
+            .Int(b[i.to_u64()].to_i64())
+        }
+        .List(l) => {
+            let idx = to_int(key)?
+            let len = l.len().to_i64()
+            let i = if idx < 0 { idx + len } else { idx }
+            if i < 0 || i >= len { fail eerr("index out of range: $i (array length is $len)") }
+            list_get(l, i.to_u64(), p, sc)
+        }
+        .Map(m) => {
+            let hit = match key {
+                .Nil => map_lookup(m, [], p, env, sc),
+                .Str(kt) => map_lookup(m, tb(kt, p, env, sc.arena), p, env, sc),
+                _ => fail eerr("reflect.Value.MapIndex: value of type ${type_name(key)} is not assignable to type string"),
+            }
+            hit ?? map_zero(m)
+        }
+        _ => fail eerr("cannot fetch from ${type_name(obj)}"),
+    }
+}
+
+/// `runtime.Len` (bytes for strings), used for an open slice end.
+priv fn byte_len(v: Value, env: Env) -> i64 fails { EvalError } {
+    match v {
+        .Str(t) => t.len().to_i64(),
+        .List(l) => l.len().to_i64(),
+        .Map(m) => map_len(m, env).to_i64(),
+        _ => fail eerr("invalid argument for len (type ${type_name(v)})"),
+    }
+}
+
+priv fn clamp_slice(len: i64, from: i64, to: i64) -> (u64, u64) {
+    let a = if from < 0 { from + len } else { from }
+    if a < 0 { a = 0 }
+    let b = if to < 0 { to + len } else { to }
+    if b < 0 { b = 0 }
+    if b > len { b = len }
+    if a > b { a = b }
+    (a.to_u64(), b.to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// Strings and lists produced at run time.
+
+priv fn str_arg(v: Value, what: str) -> Text fails { EvalError } {
+    match v {
+        .Str(t) => t,
+        _ => fail eerr("interface conversion: interface {} is ${type_name(v)}, not string ($what)"),
+    }
+}
+
+/// Nil turns into "" for functions Expr calls through reflection (`findMatch`, `setConfidence`).
+priv fn str_or_zero(v: Value, what: str) -> Text fails { EvalError } {
+    match v {
+        .Nil => empty_text(),
+        .Str(t) => t,
+        _ => fail eerr("reflect: Call using ${type_name(v)} as type string ($what)"),
+    }
+}
+
+priv fn push_list_vals(mut sc: Scratch, vals: Vec<Value>) -> Value {
+    let lo = sc.vals.len()
+    for v in vals { sc.vals.push(v) }
+    .List(ListRef { src: SRC_ARENA, lo, hi: sc.vals.len() })
+}
+
+/// `strings.Split` / `SplitN` / `SplitAfter[N]` into sub-strings of `t` (no copies).
+priv fn split_text(t: Text, sep: [u8], s: [u8], n: i64, after: bool, mut sc: Scratch) -> Value {
+    let lo = sc.vals.len()
+    if n == 0 { return .List(ListRef { src: SRC_ARENA, lo, hi: lo }) }
+    if sep.len() == 0 {
+        // explode: one element per UTF-8 sequence, the last keeps the rest.
+        let limit: u64 = if n < 0 { std.u64.MAX } else { n.to_u64() }
+        let i: u64 = 0
+        let count: u64 = 0
+        while i < s.len() {
+            if count + 1 == limit {
+                sc.vals.push(.Str(Text { src: t.src, lo: t.lo + i, hi: t.hi }))
+                count += 1
+                i = s.len()
+                break
+            }
+            let w = decode_rune(s, i).1
+            sc.vals.push(.Str(Text { src: t.src, lo: t.lo + i, hi: t.lo + i + w }))
+            count += 1
+            i += w
+        }
+        return .List(ListRef { src: SRC_ARENA, lo, hi: sc.vals.len() })
+    }
+    let limit: u64 = if n < 0 { std.u64.MAX } else { n.to_u64() }
+    let start: u64 = 0
+    let count: u64 = 0
+    loop {
+        if count + 1 >= limit { break }
+        let .Some(j) = index_from(s, sep, start) else { break }
+        let end = if after { j + sep.len() } else { j }
+        sc.vals.push(.Str(Text { src: t.src, lo: t.lo + start, hi: t.lo + end }))
+        count += 1
+        start = j + sep.len()
+    }
+    sc.vals.push(.Str(Text { src: t.src, lo: t.lo + start, hi: t.hi }))
+    .List(ListRef { src: SRC_ARENA, lo, hi: sc.vals.len() })
+}
+
+/// Apply `f` to a string or to every string of a list (betterleaks `anyString`); a list with a
+/// non-string element is `false`.
+priv fn strings_of(v: Value, p: Program, sc: Scratch) -> Option<ListRef> {
+    match v {
+        .List(l) => {
+            for i in 0..l.len() {
+                if !(list_get(l, i, p, sc) is .Str(_)) { return .None }
+            }
+            .Some(l)
+        }
+        _ => .None,
+    }
+}
+
+/// `toStringSlice`: the list's strings, or `.None` for anything else.
+priv fn string_list(v: Value, p: Program, sc: Scratch) -> Option<ListRef> {
+    strings_of(v, p, sc)
+}
+
+/// ASCII case-insensitive substring test against an already lower-case needle.
+priv fn contains_lower_ascii(hay: [u8], needle: [u8]) -> bool {
+    let n = needle.len()
+    if n == 0 { return true }
+    if n > hay.len() { return false }
+    for i in 0..(hay.len() - n + 1) {
+        let ok = for k in 0..n {
+            if std.text.ascii_lower(hay[i + k]) != needle[k] { break false }
+        } else {
+            true
+        }
+        if ok { return true }
+    }
+    false
+}
+
+priv fn contains_bytes(hay: [u8], needle: [u8]) -> bool {
+    index_from(hay, needle, 0).is_some()
+}
+
+/// containsAny for one string value: lower-case it as Go does, then look for any term.
+priv fn contains_any_one(p: Program, set: TermSet, s: [u8], mut tmp: std.bytes.Bytes) -> bool {
+    if is_ascii(s) {
+        for k in set.lo..set.hi {
+            if contains_lower_ascii(s, p.cpool.view_range(p.term_lo[k], p.term_hi[k])) { return true }
+        }
+        return false
+    }
+    tmp.clear()
+    go_lower_into(s, mut tmp)
+    for k in set.lo..set.hi {
+        if contains_bytes(tmp.view_of(), p.cpool.view_range(p.term_lo[k], p.term_hi[k])) { return true }
+    }
+    false
+}
+
+priv fn matches_set_one(p: Program, set: RxSet, s: [u8], mut c: RxCache) -> bool fails { EvalError } {
+    for k in set.lo..set.hi {
+        if rx_hit(mut c, p, p.rxidx[k], s)? { return true }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Evaluation.
+
+priv fn kid(p: Program, lo: u64, i: u64) -> u64 { p.kids[lo + i] }
+
+priv fn ev<H: Host>(p: Program, n: u64, mut env: Env, mut sc: Scratch, mut h: H) -> Value fails { EvalError } {
+    let op = p.ops[n]
+    match op {
+        .Lit(v) => v,
+        .Var(slot) => sc.vars[slot],
+        .Ptr(d) => sc.scopes[d].item,
+        .PtrIndex(d) => .Int(sc.scopes[d].index.to_i64()),
+        .Finding => .Map(MapRef { kind: MAP_FINDING, src: SRC_ENV, lo: 0, hi: 0 }),
+        .Attrs => .Map(MapRef { kind: MAP_ATTRS, src: SRC_ENV, lo: 0, hi: 0 }),
+        .Field(f) => field_value(env, f),
+        .Attr(klo, khi) => attr_value(env, p.cpool.view_range(klo, khi)),
+        .Not(x) => {
+            let v = ev(p, x, mut env, mut sc, mut h)?
+            .Bool(!as_go_bool(v)?)
+        }
+        .Neg(x) => {
+            let v = ev(p, x, mut env, mut sc, mut h)?
+            match v {
+                .Int(i) => .Int(wrap_neg(i)),
+                .Float(f) => .Float(f * -1.0),
+                _ => fail eerr("invalid operation: - ${type_name(v)}"),
+            }
+        }
+        .And(l, r) => {
+            let a = ev(p, l, mut env, mut sc, mut h)?
+            if !as_go_bool(a)? { return a }
+            ev(p, r, mut env, mut sc, mut h)?
+        }
+        .Or(l, r) => {
+            let a = ev(p, l, mut env, mut sc, mut h)?
+            if as_go_bool(a)? { return a }
+            ev(p, r, mut env, mut sc, mut h)?
+        }
+        .Coalesce(l, r) => {
+            let a = ev(p, l, mut env, mut sc, mut h)?
+            if !is_nil(a) { return a }
+            ev(p, r, mut env, mut sc, mut h)?
+        }
+        .Bin(bop, l, r) => {
+            let a = ev(p, l, mut env, mut sc, mut h)?
+            let b = ev(p, r, mut env, mut sc, mut h)?
+            eval_binary(bop, a, b, p, env, mut sc)?
+        }
+        .InStrSet(x, lo, cnt) => {
+            let v = ev(p, x, mut env, mut sc, mut h)?
+            let t = match v {
+                .Nil => empty_text(),
+                .Str(t) => t,
+                _ => fail eerr("reflect.Value.MapIndex: value of type ${type_name(v)} is not assignable to type string"),
+            }
+            let s = tb(t, p, env, sc.arena)
+            for k in 0..cnt {
+                if p.ops[kid(p, lo, k)] is .Lit(.Str(c)) {
+                    if tb(c, p, env, sc.arena).eq(s) { return .Bool(true) }
+                }
+            }
+            .Bool(false)
+        }
+        .MatchesRx(x, id) => {
+            let v = ev(p, x, mut env, mut sc, mut h)?
+            match v {
+                .Nil => .Bool(false),
+                .Str(t) => .Bool(rx_hit(mut sc.rxc, p, id, tb(t, p, env, sc.arena))?),
+                _ => fail eerr("interface conversion: interface {} is ${type_name(v)}, not []uint8"),
+            }
+        }
+        .Fetch(o, k, optional) => {
+            let obj = ev(p, o, mut env, mut sc, mut h)?
+            if sc.short { return .Nil }
+            if is_nil(obj) {
+                if optional {
+                    sc.short = true
+                    return .Nil
+                }
+                fail eerr("cannot fetch from <nil>")
+            }
+            let key = ev(p, k, mut env, mut sc, mut h)?
+            fetch(obj, key, p, env, sc)?
+        }
+        .Chain(x) => {
+            let v = ev(p, x, mut env, mut sc, mut h)?
+            sc.short = false
+            v
+        }
+        .Slice(o, from, to) => {
+            let obj = ev(p, o, mut env, mut sc, mut h)?
+            let tv: Value = if to == NONE { .Int(byte_len(obj, env)?) } else { ev(p, to, mut env, mut sc, mut h)? }
+            let fv: Value = if from == NONE { .Int(0) } else { ev(p, from, mut env, mut sc, mut h)? }
+            let a = to_int(fv)?
+            let b = to_int(tv)?
+            match obj {
+                .Str(t) => {
+                    let r = clamp_slice(t.len().to_i64(), a, b)
+                    .Str(Text { src: t.src, lo: t.lo + r.0, hi: t.lo + r.1 })
+                }
+                .List(l) => {
+                    let r = clamp_slice(l.len().to_i64(), a, b)
+                    .List(ListRef { src: l.src, lo: l.lo + r.0, hi: l.lo + r.1 })
+                }
+                _ => fail eerr("cannot slice ${type_name(obj)}"),
+            }
+        }
+        .Cond(c, a, b) => {
+            let cv = ev(p, c, mut env, mut sc, mut h)?
+            if as_go_bool(cv)? { ev(p, a, mut env, mut sc, mut h)? } else { ev(p, b, mut env, mut sc, mut h)? }
+        }
+        .Let(slot, value, body) => {
+            let v = ev(p, value, mut env, mut sc, mut h)?
+            sc.vars[slot] = v
+            ev(p, body, mut env, mut sc, mut h)?
+        }
+        .Seq(lo, cnt) => {
+            let last: Value = .Nil
+            for k in 0..cnt {
+                last = ev(p, kid(p, lo, k), mut env, mut sc, mut h)?
+            }
+            last
+        }
+        .Array(lo, cnt) => {
+            let items: Vec<Value> = []
+            for k in 0..cnt {
+                items.push(ev(p, kid(p, lo, k), mut env, mut sc, mut h)?)
+            }
+            grow_mem(mut sc, cnt)?
+            push_list_vals(mut sc, items)
+        }
+        .MapLit(lo, cnt) => {
+            let items: Vec<Value> = []
+            for k in 0..(cnt * 2) {
+                items.push(ev(p, kid(p, lo, k), mut env, mut sc, mut h)?)
+            }
+            grow_mem(mut sc, cnt)?
+            for k in 0..cnt {
+                if !(items[2 * k] is .Str(_)) { fail eerr("interface conversion: interface {} is ${type_name(items[2 * k])}, not string") }
+            }
+            let l = push_list_vals(mut sc, items)
+            let .List(lr) = l else { return .Nil }
+            .Map(MapRef { kind: MAP_PAIRS, src: SRC_ARENA, lo: lr.lo, hi: lr.hi })
+        }
+        .Builtin(b, lo, cnt) => {
+            if cnt <= 4 {
+                let args: [Value; 4] = [.Nil, .Nil, .Nil, .Nil]
+                for k in 0..cnt {
+                    args[k] = ev(p, kid(p, lo, k), mut env, mut sc, mut h)?
+                }
+                return eval_builtin(b, args[0..cnt], p, env, mut sc)?
+            }
+            let args: Vec<Value> = []
+            for k in 0..cnt {
+                args.push(ev(p, kid(p, lo, k), mut env, mut sc, mut h)?)
+            }
+            eval_builtin(b, args, p, env, mut sc)?
+        }
+        .Pred(b, coll, body, depth) => eval_predicate(p, b, coll, body, depth, mut env, mut sc, mut h)?,
+        .Fn(f, lo, cnt) => {
+            let args: [Value; 2] = [.Nil, .Nil]
+            for k in 0..cnt {
+                args[k] = ev(p, kid(p, lo, k), mut env, mut sc, mut h)?
+            }
+            eval_fn(f, args[0..cnt], p, mut env, mut sc, mut h)?
+        }
+        .MatchesAnyK(x, set_id) => {
+            let v = ev(p, x, mut env, mut sc, mut h)?
+            let set = p.rxsets[set_id]
+            // Every pattern of the list compiles before any is tried, as in Go.
+            for k in set.lo..set.hi {
+                rx_check(mut sc.rxc, p, p.rxidx[k])?
+            }
+            if set.lo == set.hi { return .Bool(false) }
+            match v {
+                .Str(t) => .Bool(matches_set_one(p, set, tb(t, p, env, sc.arena), mut sc.rxc)?),
+                _ => {
+                    let .Some(l) = strings_of(v, p, sc) else { return .Bool(false) }
+                    for i in 0..l.len() {
+                        if list_get(l, i, p, sc) is .Str(t) {
+                            if matches_set_one(p, set, tb(t, p, env, sc.arena), mut sc.rxc)? { return .Bool(true) }
+                        }
+                    }
+                    .Bool(false)
+                }
+            }
+        }
+        .ContainsAnyK(x, set_id) => {
+            let v = ev(p, x, mut env, mut sc, mut h)?
+            let set = p.terms[set_id]
+            if set.never { return .Bool(false) }
+            if set.empty_term { fail eerr("containsAny: empty search term") }
+            match v {
+                .Str(t) => .Bool(contains_any_one(p, set, tb(t, p, env, sc.arena), mut sc.tmp)),
+                _ => {
+                    let .Some(l) = strings_of(v, p, sc) else { return .Bool(false) }
+                    for i in 0..l.len() {
+                        if list_get(l, i, p, sc) is .Str(t) {
+                            if contains_any_one(p, set, tb(t, p, env, sc.arena), mut sc.tmp) { return .Bool(true) }
+                        }
+                    }
+                    .Bool(false)
+                }
+            }
+        }
+        .FindMatchK(x, id) => {
+            let v = ev(p, x, mut env, mut sc, mut h)?
+            let t = str_or_zero(v, "findMatch")?
+            let found = rx_find(mut sc.rxc, p, id, tb(t, p, env, sc.arena))?
+            match found {
+                .Some(sp) => .Str(Text { src: t.src, lo: t.lo + sp.lo, hi: t.lo + sp.hi }),
+                .None => .Str(empty_text()),
+            }
+        }
+        .HostFn(id, lo, cnt) => {
+            let args: Vec<HostValue> = []
+            for k in 0..cnt {
+                let v = ev(p, kid(p, lo, k), mut env, mut sc, mut h)?
+                args.push(to_host(v, p, env, sc))
+            }
+            let r = h.call(p.host_names[id], args)?
+            from_host(r, mut sc)
+        }
+    }
+}
+
+priv fn to_host(v: Value, p: Program, env: Env, sc: Scratch) -> HostValue {
+    match v {
+        .Nil => .Nil,
+        .Bool(b) => .Bool(b),
+        .Int(i) => .Int(i),
+        .Float(f) => .Float(f),
+        .Str(t) => .Str(tb(t, p, env, sc.arena).to_vec()),
+        _ => .Unsupported,
+    }
+}
+
+priv fn from_host(r: HostValue, mut sc: Scratch) -> Value {
+    match r {
+        .Nil => .Nil,
+        .Bool(b) => .Bool(b),
+        .Int(i) => .Int(i),
+        .Float(f) => .Float(f),
+        .Str(bytes) => {
+            let lo = sc.arena.len()
+            sc.arena.push_bytes(bytes)
+            .Str(Text { src: SRC_ARENA, lo, hi: sc.arena.len() })
+        }
+        .Unsupported => .Nil,
+    }
+}
+
+priv fn eval_binary(op: BinOp, a: Value, b: Value, p: Program, env: Env, mut sc: Scratch) -> Value fails { EvalError } {
+    match op {
+        .Eq => .Bool(values_equal(a, b, p, env, sc)),
+        .Ne => .Bool(!values_equal(a, b, p, env, sc)),
+        .Lt | .Gt | .Le | .Ge => .Bool(compare(op, a, b, p, env, sc)?),
+        .In => .Bool(in_values(a, b, p, env, sc)?),
+        .Matches => {
+            if is_nil(a) || is_nil(b) { return .Bool(false) }
+            let .Str(s) = a else { fail eerr("interface conversion: interface {} is ${type_name(a)}, not []uint8") }
+            let .Str(pt) = b else { fail eerr("interface conversion: interface {} is ${type_name(b)}, not string") }
+            let rx = compile_go_regex(tb(pt, p, env, sc.arena), false)
+            if rx.err.len() > 0 { fail eerr("error parsing regexp: ${rx.err}") }
+            .Bool(rx_is_match(rx, tb(s, p, env, sc.arena)))
+        }
+        .Contains | .StartsWith | .EndsWith => {
+            if is_nil(a) || is_nil(b) { return .Bool(false) }
+            let x = str_arg(a, "operator")?
+            let y = str_arg(b, "operator")?
+            let xs = tb(x, p, env, sc.arena)
+            let ys = tb(y, p, env, sc.arena)
+            let r = if op == .Contains { contains_bytes(xs, ys) } else if op == .StartsWith { has_prefix(xs, ys) } else { has_suffix(xs, ys) }
+            .Bool(r)
+        }
+        .Range => {
+            let lo = to_int(a)?
+            let hi = to_int(b)?
+            let size: i64 = if hi >= lo { hi - lo + 1 } else { 0 }
+            grow_mem(mut sc, size.to_u64())?
+            let start = sc.vals.len()
+            let i = lo
+            while i <= hi {
+                sc.vals.push(.Int(i))
+                if i == std.i64.MAX { break }
+                i += 1
+            }
+            .List(ListRef { src: SRC_ARENA, lo: start, hi: sc.vals.len() })
+        }
+        _ => arith(op, a, b, p, env, mut sc)?,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Builtins.
+
+priv fn min_max(is_max: bool, args: [Value], depth: u64, p: Program, env: Env, sc: Scratch) -> Value fails { EvalError } {
+    if depth > 10000 { fail eerr("max depth exceeded") }
+    let val: Value = .Nil
+    for a in args {
+        match a {
+            .Int(_) | .Float(_) => {
+                if is_nil(val) || compare(if is_max { BinOp.Lt } else { BinOp.Gt }, val, a, p, env, sc)? { val = a }
+            }
+            .List(l) => {
+                for i in 0..l.len() {
+                    let e = list_get(l, i, p, sc)
+                    let ev_val = match e {
+                        .Int(_) | .Float(_) => e,
+                        .List(_) => {
+                            let one: Vec<Value> = [e]
+                            min_max(is_max, one, depth + 1, p, env, sc)?
+                        }
+                        _ => fail eerr("invalid argument for ${if is_max { "max" } else { "min" }} (type ${type_name(e)})"),
+                    }
+                    if !is_nil(ev_val) && (is_nil(val) || compare(if is_max { BinOp.Lt } else { BinOp.Gt }, val, ev_val, p, env, sc)?) { val = ev_val }
+                }
+            }
+            _ => {
+                if args.len() == 1 { return a }
+                fail eerr("invalid argument for ${if is_max { "max" } else { "min" }} (type ${type_name(a)})")
+            }
+        }
+    }
+    val
+}
+
+priv fn type_word(v: Value) -> str {
+    match v {
+        .Nil => "nil",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Float(_) => "float",
+        .Str(_) => "string",
+        .List(_) => "array",
+        .Map(_) => "map",
+    }
+}
+
+/// `strconv.Atoi`.
+priv fn parse_go_int(s: [u8]) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    let neg = s[0] == '-'
+    let i: u64 = if s[0] == '-' || s[0] == '+' { 1 } else { 0 }
+    if i >= s.len() { return .None }
+    let v: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c < '0' || c > '9' { return .None }
+        let d = (c - '0').to_u64()
+        if v > (9223372036854775808 - d) / 10 { return .None }
+        v = v * 10 + d
+        i += 1
+    }
+    if neg {
+        if v == 9223372036854775808 { return .Some(std.i64.MIN) }
+        return .Some(0 - v.to_i64())
+    }
+    if v > 9223372036854775807 { return .None }
+    .Some(v.to_i64())
+}
+
+priv fn eval_builtin(b: Bi, args: [Value], p: Program, env: Env, mut sc: Scratch) -> Value fails { EvalError } {
+    match b {
+        .Len => {
+            let v = args[0]
+            match v {
+                .Str(t) => .Int(rune_count(tb(t, p, env, sc.arena)).to_i64()),
+                .List(l) => .Int(l.len().to_i64()),
+                .Map(m) => .Int(map_len(m, env).to_i64()),
+                _ => fail eerr("invalid argument for len (type ${type_name(v)})"),
+            }
+        }
+        .Type => .Str(const_text(p, type_word(args[0]))),
+        .Abs => {
+            match args[0] {
+                .Int(x) => .Int(if x < 0 { wrap_neg(x) } else { x }),
+                .Float(f) => .Float(std.f64.abs(f)),
+                _ => fail eerr("invalid argument for abs (type ${type_name(args[0])})"),
+            }
+        }
+        .Int => {
+            match args[0] {
+                .Int(x) => .Int(x),
+                .Float(f) => .Int(f.to_i64()),
+                .Str(t) => {
+                    let .Some(v) = parse_go_int(tb(t, p, env, sc.arena)) else { fail eerr("strconv.Atoi: invalid syntax") }
+                    .Int(v)
+                }
+                _ => fail eerr("invalid operation: int(${type_name(args[0])})"),
+            }
+        }
+        .Float => {
+            match args[0] {
+                .Int(x) => .Float(x.to_f64()),
+                .Float(f) => .Float(f),
+                .Str(t) => {
+                    let s = std.text.from_utf8_slice(tb(t, p, env, sc.arena)) catch { _ => { fail eerr("strconv.ParseFloat: invalid syntax") } }
+                    let f = std.num.parse_f64(s) catch { _ => { fail eerr("strconv.ParseFloat: invalid syntax") } }
+                    .Float(f)
+                }
+                _ => fail eerr("invalid operation: float(${type_name(args[0])})"),
+            }
+        }
+        .String => {
+            match args[0] {
+                .Str(t) => .Str(t),
+                .Int(x) => {
+                    sc.tmp.clear()
+                    sc.tmp.push_i64(x)
+                    .Str(tmp_to_arena(mut sc))
+                }
+                .Bool(x) => .Str(const_text(p, if x { "true" } else { "false" })),
+                .Nil => .Str(const_text(p, "<nil>")),
+                _ => fail eerr("string() of ${type_name(args[0])} is not supported"),
+            }
+        }
+        .Upper | .Lower => {
+            let t = str_arg(args[0], "upper/lower")?
+            sc.tmp.clear()
+            if b == .Lower { go_lower_into(tb(t, p, env, sc.arena), mut sc.tmp) } else { go_upper_into(tb(t, p, env, sc.arena), mut sc.tmp) }
+            .Str(tmp_to_arena(mut sc))
+        }
+        .Trim => {
+            let t = str_arg(args[0], "trim")?
+            let s = tb(t, p, env, sc.arena)
+            let r = if args.len() == 1 {
+                trim_space_range(s)
+            } else {
+                let c = str_arg(args[1], "trim")?
+                trim_cutset_range(s, tb(c, p, env, sc.arena))
+            }
+            .Str(Text { src: t.src, lo: t.lo + r.0, hi: t.lo + r.1 })
+        }
+        .TrimPrefix | .TrimSuffix => {
+            let t = str_arg(args[0], "trimPrefix")?
+            let s = tb(t, p, env, sc.arena)
+            let cut_space: [u8; 1] = [' ']
+            let c: [u8] = if args.len() == 2 { tb(str_arg(args[1], "trimPrefix")?, p, env, sc.arena) } else { cut_space }
+            if b == .TrimPrefix {
+                if has_prefix(s, c) { return .Str(Text { src: t.src, lo: t.lo + c.len(), hi: t.hi }) }
+            } else if has_suffix(s, c) {
+                return .Str(Text { src: t.src, lo: t.lo, hi: t.hi - c.len() })
+            }
+            .Str(t)
+        }
+        .Split | .SplitAfter => {
+            let t = str_arg(args[0], "split")?
+            let sep = str_arg(args[1], "split")?
+            let n: i64 = if args.len() == 3 { to_int(args[2])? } else { -1 }
+            let s = tb(t, p, env, sc.arena).to_vec()
+            let sp = tb(sep, p, env, sc.arena).to_vec()
+            split_text(t, sp, s, n, b == .SplitAfter, mut sc)
+        }
+        .Replace => {
+            let t = str_arg(args[0], "replace")?
+            let old = str_arg(args[1], "replace")?
+            let new = str_arg(args[2], "replace")?
+            let n: i64 = if args.len() == 4 { to_int(args[3])? } else { -1 }
+            sc.tmp.clear()
+            go_replace_into(tb(t, p, env, sc.arena), tb(old, p, env, sc.arena), tb(new, p, env, sc.arena), n, mut sc.tmp)
+            .Str(tmp_to_arena(mut sc))
+        }
+        .Repeat => {
+            let t = str_arg(args[0], "repeat")?
+            let n = to_int(args[1])?
+            if n < 0 { fail eerr("invalid argument for repeat (expected positive integer, got $n)") }
+            if n > 1000000 { fail eerr("memory budget exceeded") }
+            grow_mem(mut sc, t.len() * n.to_u64())?
+            sc.tmp.clear()
+            for _ in 0..n.to_u64() {
+                sc.tmp.push_bytes(tb(t, p, env, sc.arena))
+            }
+            .Str(tmp_to_arena(mut sc))
+        }
+        .Join => {
+            let .List(l) = args[0] else { fail eerr("invalid argument for join (type ${type_name(args[0])})") }
+            let glue = if args.len() == 2 { str_arg(args[1], "join")? } else { empty_text() }
+            sc.tmp.clear()
+            for i in 0..l.len() {
+                let e = list_get(l, i, p, sc)
+                let .Str(et) = e else { fail eerr("interface conversion: interface {} is ${type_name(e)}, not string") }
+                if i > 0 { sc.tmp.push_bytes(tb(glue, p, env, sc.arena)) }
+                sc.tmp.push_bytes(tb(et, p, env, sc.arena))
+            }
+            .Str(tmp_to_arena(mut sc))
+        }
+        .IndexOf | .LastIndexOf => {
+            let t = str_arg(args[0], "indexOf")?
+            let sub = str_arg(args[1], "indexOf")?
+            let s = tb(t, p, env, sc.arena)
+            let ss = tb(sub, p, env, sc.arena)
+            let r = if b == .IndexOf { index_from(s, ss, 0) } else { last_index(s, ss) }
+            match r {
+                .Some(i) => .Int(i.to_i64()),
+                .None => .Int(-1),
+            }
+        }
+        .HasPrefix | .HasSuffix => {
+            let t = str_arg(args[0], "hasPrefix")?
+            let sub = str_arg(args[1], "hasPrefix")?
+            let s = tb(t, p, env, sc.arena)
+            let ss = tb(sub, p, env, sc.arena)
+            .Bool(if b == .HasPrefix { has_prefix(s, ss) } else { has_suffix(s, ss) })
+        }
+        .Max => min_max(true, args, 0, p, env, sc)?,
+        .Min => min_max(false, args, 0, p, env, sc)?,
+        .ToBase64 => {
+            let t = str_arg(args[0], "toBase64")?
+            sc.tmp.clear()
+            go_b64_encode_into(tb(t, p, env, sc.arena), mut sc.tmp)
+            .Str(tmp_to_arena(mut sc))
+        }
+        .FromBase64 => {
+            let t = str_arg(args[0], "fromBase64")?
+            sc.tmp.clear()
+            if !go_b64_decode_into(tb(t, p, env, sc.arena), mut sc.tmp) {
+                sc.tmp.clear()
+                fail eerr("illegal base64 data")
+            }
+            .Str(tmp_to_arena(mut sc))
+        }
+        .First | .Last => {
+            let v = args[0]
+            let r = match v {
+                .List(l) => {
+                    if l.len() == 0 { Value.Nil } else if b == .First { list_get(l, 0, p, sc) } else { list_get(l, l.len() - 1, p, sc) }
+                }
+                .Str(t) => {
+                    if t.len() == 0 { Value.Nil } else {
+                        let s = tb(t, p, env, sc.arena)
+                        .Int((if b == .First { s[0] } else { s[s.len() - 1] }).to_i64())
+                    }
+                }
+                _ => .Nil,
+            }
+            r
+        }
+        _ => fail eerr("unsupported builtin"),
+    }
+}
+
+/// A constant string by value (builtin results such as `type(x)`), found or added at
+/// compile time; this looks it up in the pool.
+priv fn const_text(p: Program, s: str) -> Text {
+    let pool = p.cpool.view_of()
+    let needle = std.bytes.of_str(s)
+    if index_from(pool, needle, 0) is .Some(i) {
+        return Text { src: SRC_CONST, lo: i, hi: i + s.len() }
+    }
+    empty_text()
+}
+
+priv fn eval_predicate<H: Host>(p: Program, b: Bi, coll: u64, body: u64, depth: u64, mut env: Env, mut sc: Scratch, mut h: H) -> Value fails { EvalError } {
+    let cv = ev(p, coll, mut env, mut sc, mut h)?
+    // Items: a list's elements, a string's bytes; a map can only be empty.
+    let count: u64 = 0
+    let is_str = false
+    let lr = ListRef { src: SRC_ARENA, lo: 0, hi: 0 }
+    let st = empty_text()
+    match cv {
+        .List(l) => {
+            lr = l
+            count = l.len()
+        }
+        .Str(t) => {
+            st = t
+            is_str = true
+            count = t.len()
+        }
+        .Map(m) => {
+            if map_len(m, env) > 0 { fail eerr("reflect: call of reflect.Value.Index on map Value") }
+        }
+        _ => fail eerr("invalid collection ${type_name(cv)}"),
+    }
+    if sc.scopes.len() <= depth {
+        sc.scopes.reserve(depth + 1 - sc.scopes.len())
+        while sc.scopes.len() <= depth {
+            sc.scopes.push(Scope { list: lr, index: 0, item: .Nil })
+        }
+    }
+    let saved = sc.scopes[depth]
+    let backwards = b == .FindLast || b == .FindLastIndex
+    let matched: u64 = 0
+    let out: Vec<Value> = []
+    let result: Value = .Nil
+    let done = false
+    for step in 0..count {
+        let i = if backwards { count - 1 - step } else { step }
+        let item: Value = if is_str { .Int(tb(st, p, env, sc.arena)[i].to_i64()) } else { list_get(lr, i, p, sc) }
+        sc.scopes[depth] = Scope { list: lr, index: i, item }
+        let v = if body == NONE { item } else { ev(p, body, mut env, mut sc, mut h)? }
+        match b {
+            .Map => out.push(v),
+            .All => {
+                if !as_go_bool(v)? {
+                    result = .Bool(false)
+                    done = true
+                }
+            }
+            .None => {
+                if as_go_bool(v)? {
+                    result = .Bool(false)
+                    done = true
+                }
+            }
+            .Any => {
+                if as_go_bool(v)? {
+                    result = .Bool(true)
+                    done = true
+                }
+            }
+            .One | .Count => {
+                if as_go_bool(v)? { matched += 1 }
+            }
+            .Filter => {
+                if as_go_bool(v)? {
+                    matched += 1
+                    out.push(item)
+                }
+            }
+            .Find | .FindLast => {
+                if as_go_bool(v)? {
+                    result = item
+                    done = true
+                }
+            }
+            .FindIndex | .FindLastIndex => {
+                if as_go_bool(v)? {
+                    result = .Int(i.to_i64())
+                    done = true
+                }
+            }
+            _ => fail eerr("unsupported predicate"),
+        }
+        if done { break }
+    }
+    sc.scopes[depth] = saved
+    if done { return result }
+    match b {
+        .Map => {
+            grow_mem(mut sc, count)?
+            push_list_vals(mut sc, out)
+        }
+        .Filter => {
+            grow_mem(mut sc, matched)?
+            push_list_vals(mut sc, out)
+        }
+        .All | .None => .Bool(true),
+        .Any => .Bool(false),
+        .One => .Bool(matched == 1),
+        .Count => .Int(matched.to_i64()),
+        _ => .Nil,
+    }
+}
+
+priv fn eval_fn<H: Host>(f: Bf, args: [Value], p: Program, mut env: Env, mut sc: Scratch, mut h: H) -> Value fails { EvalError } {
+    match f {
+        .Entropy => {
+            let t = str_arg(args[0], "entropy")?
+            .Float(entropy(tb(t, p, env, sc.arena)))
+        }
+        .TokenRatio => {
+            let t = str_arg(args[0], "tokenRatio")?
+            .Float(h.token_ratio(tb(t, p, env, sc.arena)))
+        }
+        .FailsTokenEfficiency => {
+            let t = str_arg(args[0], "failsTokenEfficiency")?
+            .Bool(h.fails_token_efficiency(tb(t, p, env, sc.arena)))
+        }
+        .SetConfidence => {
+            let t = str_or_zero(args[0], "setConfidence")?
+            let s = tb(t, p, env, sc.arena).to_vec()
+            let ok = bytes_eq_str(s, "low") || bytes_eq_str(s, "medium") || bytes_eq_str(s, "high")
+            if !ok { fail eerr("setConfidence: invalid confidence (expected low, medium, or high)") }
+            env.set_attr(b"confidence", s)
+            .Str(t)
+        }
+        .FindMatch => {
+            let s = str_or_zero(args[0], "findMatch")?
+            let pt = str_or_zero(args[1], "findMatch")?
+            let rx = compile_go_regex(tb(pt, p, env, sc.arena), true)
+            if rx.err.len() > 0 { fail eerr("invalid regex pattern: ${rx.err}") }
+            let .Some(pk) = rx.pike else { return .Str(empty_text()) }
+            let w = pk.work()
+            let found = regex.find_first_bytes(pk, mut w, tb(s, p, env, sc.arena), 0)
+            match found {
+                .Some(sp) => .Str(Text { src: s.src, lo: s.lo + sp.lo, hi: s.lo + sp.hi }),
+                .None => .Str(empty_text()),
+            }
+        }
+        .MatchesAny => {
+            let .Some(pl) = string_list(args[1], p, sc) else { return .Bool(false) }
+            if pl.len() == 0 { return .Bool(false) }
+            let rxs: Vec<Rx> = []
+            for i in 0..pl.len() {
+                if list_get(pl, i, p, sc) is .Str(pt) {
+                    let rx = compile_go_regex(tb(pt, p, env, sc.arena), false)
+                    if rx.err.len() > 0 { fail eerr("invalid regex pattern: ${rx.err}") }
+                    rxs.push(rx)
+                }
+            }
+            let v = args[0]
+            if v is .Str(t) {
+                let s = tb(t, p, env, sc.arena)
+                for rx in rxs {
+                    if rx_is_match(rx, s) { return .Bool(true) }
+                }
+                return .Bool(false)
+            }
+            let .Some(l) = strings_of(v, p, sc) else { return .Bool(false) }
+            for i in 0..l.len() {
+                if list_get(l, i, p, sc) is .Str(t) {
+                    let s = tb(t, p, env, sc.arena)
+                    for rx in rxs {
+                        if rx_is_match(rx, s) { return .Bool(true) }
+                    }
+                }
+            }
+            .Bool(false)
+        }
+        .ContainsAny | .StartsWithAny | .Intersects => {
+            let .Some(tl) = string_list(args[1], p, sc) else { return .Bool(false) }
+            if tl.len() == 0 { return .Bool(false) }
+            if f == .ContainsAny {
+                for i in 0..tl.len() {
+                    if list_get(tl, i, p, sc) is .Str(t) {
+                        if t.len() == 0 { fail eerr("containsAny: empty search term") }
+                    }
+                }
+            }
+            let v = args[0]
+            let one: Vec<Value> = [v]
+            let vals = ListRef { src: SRC_ARENA, lo: 0, hi: 0 }
+            let single = v is .Str(_)
+            if !single {
+                let .Some(l) = strings_of(v, p, sc) else { return .Bool(false) }
+                vals = l
+            }
+            let nvals = if single { 1 } else { vals.len() }
+            for vi in 0..nvals {
+                let cur = if single { one[0] } else { list_get(vals, vi, p, sc) }
+                let .Str(ct) = cur else { continue }
+                let cs = tb(ct, p, env, sc.arena).to_vec()
+                if f == .ContainsAny {
+                    sc.tmp.clear()
+                    go_lower_into(cs, mut sc.tmp)
+                }
+                for i in 0..tl.len() {
+                    if list_get(tl, i, p, sc) is .Str(t) {
+                        let term = tb(t, p, env, sc.arena)
+                        let hit = if f == .ContainsAny {
+                            let lt = std.bytes.Bytes.new()
+                            go_lower_into(term, mut lt)
+                            contains_bytes(sc.tmp.view_of(), lt.view_of())
+                        } else if f == .StartsWithAny {
+                            has_prefix(cs, term)
+                        } else {
+                            term.eq(cs)
+                        }
+                        if hit { return .Bool(true) }
+                    }
+                }
+            }
+            .Bool(false)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API.
+
+/// Evaluate `prog` against `env`. `setConfidence` writes the `confidence` attribute into
+/// `env`; read it back with `Env.confidence`. Strings in the result point into `env` and
+/// `sc`, so read them (`text_bytes`) before reusing either.
+pub fn eval<H: Host>(prog: Program, mut env: Env, mut sc: Scratch, mut host: H) -> Value fails { EvalError } {
+    scratch_reset(mut sc, prog.nvars)
+    ev(prog, prog.root, mut env, mut sc, mut host)?
+}
+
+/// Evaluate a filter or prefilter: `true` means skip. A non-boolean result is an error, as in
+/// betterleaks (`filter returned non-bool`).
+pub fn eval_bool<H: Host>(prog: Program, mut env: Env, mut sc: Scratch, mut host: H) -> bool fails { EvalError } {
+    let v = eval(prog, mut env, mut sc, mut host)?
+    match v {
+        .Bool(b) => b,
+        _ => fail eerr("filter returned non-bool: ${type_name(v)}"),
+    }
+}
+
+/// The bytes of a string result.
+pub fn text_bytes(t: Text, prog: Program, env: Env, sc: Scratch) -> [u8] from { prog, env, sc } {
+    tb(t, prog, env, sc.arena)
+}
+
+/// An element of a list result.
+pub fn list_item(l: ListRef, i: u64, prog: Program, sc: Scratch) -> Value {
+    list_get(l, i, prog, sc)
+}

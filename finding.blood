@@ -1,0 +1,353 @@
+namespace bleaks
+
+/// Well-known attribute keys (betterleaks `sources/attribute.go`).
+pub const ATTR_PATH: str = "path"
+pub const ATTR_RESOURCE: str = "resource"
+pub const ATTR_FS_FIRST_FRAGMENT: str = "fs.first_fragment"
+pub const ATTR_FS_SYMLINK: str = "fs.symlink"
+pub const ATTR_GIT_SHA: str = "git.sha"
+pub const ATTR_GIT_BLOB_SHA: str = "git.blob_sha"
+pub const ATTR_GIT_AUTHOR_NAME: str = "git.author_name"
+pub const ATTR_GIT_AUTHOR_EMAIL: str = "git.author_email"
+pub const ATTR_GIT_DATE: str = "git.date"
+pub const ATTR_GIT_MESSAGE: str = "git.message"
+pub const ATTR_GIT_COMMITTER_NAME: str = "git.committer_name"
+pub const ATTR_GIT_COMMITTER_EMAIL: str = "git.committer_email"
+pub const ATTR_GIT_COMMITTER_DATE: str = "git.committer_date"
+pub const ATTR_GIT_REMOTE_URL: str = "git.remote_url"
+pub const ATTR_GIT_PLATFORM: str = "git.platform"
+pub const ATTR_URL: str = "url"
+pub const ATTR_CONFIDENCE: str = "confidence"
+
+/// A piece of a source to scan: a file chunk, a diff hunk or stdin (betterleaks `sources.Fragment`).
+pub struct Fragment {
+    /// The text to scan. Always valid UTF-8: sources replace each ill-formed byte with
+    /// `INVALID_BYTE` (see `sanitize_utf8`), which no rule regex matches, as in RE2.
+    pub raw: str
+    /// The 1-based line `raw` starts on (0 reads as 1).
+    pub start_line: i64 = 1
+    /// The 0-based byte offset of `raw[0]` on its source line.
+    pub start_column: i64 = 0
+    /// The `path` attribute, kept apart because every finding reports it as `location.path`.
+    pub path: str = ""
+    /// Every other attribute (`resource`, `fs.first_fragment`, `git.*`, `--set-attr` pairs ...).
+    pub attributes: Map<str, str> = Map.new()
+    /// Whether the source bytes had ill-formed UTF-8 (`sanitize_utf8_flagged`). Report-only text
+    /// cut from such a fragment (`match.context`) shows each of them as U+FFFD, as betterleaks'
+    /// JSON writer does.
+    pub invalid_utf8: bool = false
+}
+
+/// `attributes[key]`, or `""` when absent. `path` reads the `path` field.
+pub fn Fragment.attr(f: Fragment, key: str) -> str {
+    if key == ATTR_PATH {
+        return f.path.clone()
+    }
+    f.attributes.lookup(key) ?? ""
+}
+
+/// Where a finding sits. Lines are 1-based, columns are 1-based byte columns with an inclusive
+/// end. Zero means absent (path-only findings carry only `path`).
+@derive(std.Eq, std.Show)
+pub struct Location {
+    pub path: str = ""
+    pub start_line: i64 = 0
+    pub end_line: i64 = 0
+    pub start_column: i64 = 0
+    pub end_column: i64 = 0
+}
+
+/// What a rule matched (betterleaks `report.Match`).
+pub struct Match {
+    /// The trimmed full match (decoded text on decode passes), or `file detected: PATH`.
+    pub full: str = ""
+    /// The extracted value (`valueGroup`), the secret.
+    pub value: str = ""
+    /// `%#.3g` of the value's byte entropy (`format_entropy`); empty when `value` is empty.
+    pub entropy: str = ""
+    /// Lowercase hex SHA-256 of `value`, or `hmac-sha256:` + hex; empty when `value` is empty.
+    pub fingerprint: str = ""
+    /// Named groups with a non-empty span, by name. Empty means absent.
+    pub captures: Map<str, str> = Map.new()
+    /// The original source line(s) covering the match, with the last line's `\n`. Not reported.
+    pub line: str = ""
+    /// The 0-based byte offset of `line[0]` on its source line. Not reported.
+    pub line_column_offset: i64 = 0
+    /// The 1-based byte offset of `value` within `line`, 0 when unknown. Not reported.
+    pub value_offset: i64 = 0
+    /// The `--match-context` window; empty when none was asked for.
+    pub context: str = ""
+}
+
+/// One component match of a multipart finding.
+pub struct ComponentFinding {
+    pub rule_hash: str = ""
+    pub rule_id: str
+    pub optional: bool = false
+    pub matched: Match = Match {}
+    pub location: Location = Location {}
+    pub encodings: Vec<str> = []
+    pub decode_depth: i64 = 0
+}
+
+/// One combination of component findings (one per matched component rule).
+pub struct ComponentSet {
+    pub components: Vec<ComponentFinding> = []
+}
+
+/// One detected secret, with the fields of a betterleaks report entry (`report.Finding`).
+pub struct Finding {
+    pub rule_id: str
+    pub rule_hash: str = ""
+    pub description: str = ""
+    pub confidence: str = ""
+    /// Distinct encodings in the fixed order percent, unicode, hex, base64.
+    pub encodings: Vec<str> = []
+    /// Decode passes needed; 0 means plain text.
+    pub decode_depth: i64 = 0
+    pub matched: Match = Match {}
+    /// The fragment's attributes, without `path` (which is `location.path`). Reports also drop
+    /// `fs.first_fragment` and cut `git.message` to its first line (`report_attributes`).
+    pub attributes: Map<str, str> = Map.new()
+    pub location: Location = Location {}
+    pub component_sets: Vec<ComponentSet> = []
+    pub component_sets_truncated: bool = false
+    pub tags: Vec<str> = []
+}
+
+/// `attributes[key]` (`path` reads `location.path`), or `""`.
+pub fn Finding.attr(f: Finding, key: str) -> str {
+    if key == ATTR_PATH {
+        return f.location.path.clone()
+    }
+    f.attributes.lookup(key) ?? ""
+}
+
+/// The attributes a report shows: without `path` and `fs.first_fragment`, and with `git.message`
+/// cut to its first line plus `...` when more non-blank text follows (`report/finding.go:62-84`).
+pub fn report_attributes(attributes: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    attributes.for_each { k, v =>
+        if k == ATTR_PATH || k == ATTR_FS_FIRST_FRAGMENT {
+            return
+        }
+        if k == ATTR_GIT_MESSAGE {
+            out.insert(k.clone(), first_line_message(v))
+        } else {
+            out.insert(k.clone(), v.clone())
+        }
+    }
+    out
+}
+
+priv fn first_line_message(message: str) -> str {
+    let b: [u8] = message
+    for i in 0..b.len() {
+        if b[i] == '\r' || b[i] == '\n' {
+            let head = prefix(message, i)
+            let rest: view str = message[i..]
+            if !rest.trim().is_empty() {
+                head.push("...")
+            }
+            return head
+        }
+    }
+    message.clone()
+}
+
+test "report attributes drop internal keys and cut the commit message" {
+    let a: Map<str, str> = Map.new()
+    a.insert("fs.first_fragment", "true")
+    a.insert("resource", "fs.content")
+    a.insert("git.message", "fix\n\nmore text")
+    let r = report_attributes(a)
+    assert r.len() == 2
+    assert r.lookup("git.message") == .Some("fix...")
+    let b: Map<str, str> = Map.new()
+    b.insert("git.message", "only\n  \n")
+    assert report_attributes(b).lookup("git.message") == .Some("only")
+}
+
+/// Shannon entropy in bits per byte over byte frequencies (betterleaks `exprruntime.ShannonEntropy`,
+/// the Expr `entropy()` and `match.entropy`).
+pub fn byte_entropy(s: str) -> f64 {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return 0.0
+    }
+    let counts = [0u64; 256]
+    for c in b {
+        counts[c.to_u64()] += 1
+    }
+    let inv = 1.0 / b.len().to_f64()
+    let e: f64 = 0.0
+    for i in 0..256 {
+        let n = counts[i]
+        if n > 0 {
+            let f = n.to_f64() * inv
+            e -= f * f.log2()
+        }
+    }
+    e
+}
+
+/// `scan.shannonEntropy`: byte frequencies for ASCII text; for other text, rune frequencies
+/// divided by the byte length. Feeds the filter input `finding["entropy"]`.
+pub fn scan_entropy(s: str) -> f64 {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return 0.0
+    }
+    if std.bytes.is_ascii(b) {
+        return byte_entropy(s)
+    }
+    let runes: Map<u32, u64> = Map.new()
+    for ch in s.chars() {
+        let key: u32 = ch
+        let prev: u64 = runes.lookup(key) ?? 0
+        runes.insert(key, prev + 1)
+    }
+    let inv = 1.0 / b.len().to_f64()
+    let e: f64 = 0.0
+    runes.for_each { _k, n =>
+        let f = n.to_f64() * inv
+        e -= f * f.log2()
+    }
+    e
+}
+
+/// Go `fmt.Sprintf("%#.3g", x)` for a finite non-negative `x`: three significant digits, trailing
+/// zeros kept, exponent form below 1e-4 or from 1000 up.
+pub fn format_entropy(x: f64) -> str {
+    if x == 0.0 {
+        return "0.00"
+    }
+    // Round to 3 significant digits in scientific form first: the exponent of the rounded value
+    // decides between the two forms, as in Go.
+    let sci = std.text.fmt_f64_sci(x, 2)
+    let exp = sci_exponent(sci)
+    if exp < -4 || exp >= 3 {
+        return go_sci(sci)
+    }
+    let decimals: u64 = (2 - exp).to_u64()
+    std.text.fmt_f64_fixed_ties_even(x, decimals)
+}
+
+/// The decimal exponent of `fmt_f64_sci`'s output (`d.dde±X` or `d.ddE±X`).
+priv fn sci_exponent(s: str) -> i64 {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && b[i] != 'e' && b[i] != 'E' {
+        i += 1
+    }
+    if i >= b.len() {
+        return 0
+    }
+    i += 1
+    let neg = false
+    if i < b.len() && (b[i] == '-' || b[i] == '+') {
+        neg = b[i] == '-'
+        i += 1
+    }
+    let n: i64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        n = n * 10 + (b[i] - '0').to_i64()
+        i += 1
+    }
+    if neg { -n } else { n }
+}
+
+/// Go's exponent spelling: `e`, a sign and at least two digits.
+priv fn go_sci(s: str) -> str {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() && b[i] != 'e' && b[i] != 'E' {
+        i += 1
+    }
+    let out = prefix(s, i)
+    let exp = sci_exponent(s)
+    out.push(if exp < 0 { "e-" } else { "e+" })
+    let a = if exp < 0 { -exp } else { exp }
+    if a < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, a)
+    out
+}
+
+test "entropy formats like Go %#.3g" {
+    assert format_entropy(0.0) == "0.00"
+    assert format_entropy(4.0) == "4.00"
+    assert format_entropy(5.0703) == "5.07"
+    assert format_entropy(0.5) == "0.500"
+    assert format_entropy(0.0123456) == "0.0123"
+    assert format_entropy(0.0000214) == "2.14e-05"
+    assert format_entropy(3.9996) == "4.00"
+    assert format_entropy(1.0) == "1.00"
+}
+
+test "byte entropy" {
+    assert byte_entropy("") == 0.0
+    assert byte_entropy("aaaa") == 0.0
+    let e = byte_entropy("ab")
+    assert e > 0.999 && e < 1.001
+    assert format_entropy(byte_entropy("abcd")) == "2.00"
+}
+
+/// Keep the first `100 - percent` percent of `secret`'s runes (rounded half to even) and append
+/// `...` (betterleaks `MaskSecret`). `percent` 100 or more gives `REDACTED`.
+pub fn mask_secret(secret: str, percent: u64) -> str {
+    if percent >= 100 {
+        return "REDACTED"
+    }
+    if secret.is_empty() {
+        return ""
+    }
+    let runes: u64 = 0
+    for _c in secret.chars() {
+        runes += 1
+    }
+    let keep = round_half_even(runes.to_f64() * (100 - percent).to_f64() / 100.0)
+    let out = ""
+    let i: u64 = 0
+    for c in secret.chars() {
+        if i >= keep {
+            break
+        }
+        out.push_scalar(c)
+        i += 1
+    }
+    out.push("...")
+    out
+}
+
+/// `math.RoundToEven` for a non-negative value.
+priv fn round_half_even(x: f64) -> u64 {
+    let fl = x.floor()
+    let diff = x - fl
+    let base = fl.to_u64()
+    if diff > 0.5 {
+        base + 1
+    } else if diff < 0.5 {
+        base
+    } else if base % 2 == 0 {
+        base
+    } else {
+        base + 1
+    }
+}
+
+/// The first `n` bytes of `s`, cut back to a character boundary.
+pub fn prefix(s: str, n: u64) -> str {
+    let cut = s.floor_char_boundary(std.num.min(n, s.len()))
+    let v: view str = s[0..cut]
+    v.to_owned()
+}
+
+test "mask keeps the rounded share of runes and appends dots" {
+    assert mask_secret("abcdefghij", 20) == "abcdefgh..."
+    assert mask_secret("abcde", 50) == "ab..."
+    assert mask_secret("abcdefg", 50) == "abcd..."
+    assert mask_secret("ééé", 34) == "éé..."
+    assert mask_secret("x", 100) == "REDACTED"
+}

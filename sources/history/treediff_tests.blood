@@ -1,0 +1,31 @@
+namespace bleaks.sources.history
+
+test "name similarity follows go-git" {
+    assert name_similarity_score("a/b/file.txt", "a/b/file.txt") == 100
+    // same directory (100, 100); file names share "ne.txt", 6 of 8 bytes (75)
+    assert name_similarity_score("dir/one.txt", "dir/fine.txt") == 87
+    assert name_similarity_score("x.txt", "y.txt") == 50 + 80 / 2
+    // directories differ from the left (0) and share "/" from the right (25)
+    assert name_similarity_score("src/a.go", "lib/a.go") == 56
+}
+
+test "tree entries sort directories as if they ended in a slash" {
+    assert compare_entries("a", false, "a", true) == 0
+    assert compare_entries("a.txt", false, "a", true) == -1
+    assert compare_entries("a", true, "a.txt", false) == 1
+    assert compare_entries("a", false, "a.txt", false) == -1
+    assert compare_entries("b", false, "a", false) == 1
+    assert compare_entries("a", true, "a0", false) == -1
+}
+
+test "similarity ignores CRLF and scores shared lines" {
+    let lf = SimIndex.of("one\ntwo\nthree\n")
+    let crlf = SimIndex.of("one\r\ntwo\r\nthree\r\n")
+    assert lf.score(crlf, 10000) == 10000
+    let other = SimIndex.of("one\ntwo\nfour\n")
+    let s = lf.score(other, 10000)
+    assert s > 5000 && s < 10000
+    let empty_a = SimIndex.of("")
+    let empty_b = SimIndex.of("")
+    assert empty_a.score(empty_b, 10000) == 10000
+}

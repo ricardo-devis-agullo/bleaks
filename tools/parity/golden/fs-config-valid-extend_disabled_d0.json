@@ -1,0 +1,42 @@
+{
+ "schema_version": "1",
+ "findings": []
+,
+ "scan": {
+  "state": "complete",
+  "source": {
+   "type": "filesystem",
+   "targets": [
+    "../testdata/repos/small"
+   ]
+  },
+  "started": "2026-12-29T09:16:22.447098Z",
+  "finished": "2026-12-29T09:16:22.466129Z",
+  "betterleaks_version": "2.0.3",
+  "config_hash": "e1e7563fc7dc7fea20ffcd58d62163c54e9637cfdd30f2ab9f943eba5fd7e99b",
+  "bytes_scanned": 16769,
+  "num_findings": 0,
+  "confidence_counts": {
+   "high": 0,
+   "medium": 0,
+   "low": 0,
+   "none": 0,
+   "other": 0
+  },
+  "severity_counts": {
+   "high": 0,
+   "medium": 0,
+   "unknown": 0,
+   "none": 0
+  },
+  "status_counts": {
+   "valid": 0,
+   "invalid": 0,
+   "revoked": 0,
+   "needs_validation": 0,
+   "unknown": 0,
+   "error": 0,
+   "none": 0
+  }
+ }
+}

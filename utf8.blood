@@ -1,0 +1,213 @@
+namespace bleaks
+
+/// The byte `sanitize_utf8` writes for each ill-formed byte. Rule regexes are compiled so that no
+/// class, `.` or negated class matches it (`bleaks.config.go_syntax`), which reproduces RE2 on
+/// invalid UTF-8: a match cannot contain such a byte, and matching resumes after it.
+pub const INVALID_BYTE: u8 = 0x1A
+
+/// Turn arbitrary bytes into valid UTF-8 without moving byte offsets: every well-formed
+/// sequence is copied as-is and every ill-formed byte becomes one `INVALID_BYTE`.
+pub fn sanitize_utf8(bytes: [u8]) -> str {
+    sanitize_utf8_flagged(bytes).0
+}
+
+/// `sanitize_utf8`, and whether any byte was ill-formed (for `Fragment.invalid_utf8`).
+pub fn sanitize_utf8_flagged(bytes: [u8]) -> (str, bool) {
+    let valid = try std.text.from_utf8_slice(bytes)
+    if valid is .Ok(s) {
+        return (s, false)
+    }
+    // A byte is kept when it starts a legal sequence or continues one that started at most 3
+    // bytes before; continuation bytes never start a sequence, so each lead can be judged on its
+    // own. Each byte is judged without branches (binary data defeats branch prediction), and
+    // ASCII runs are skipped with SIMD.
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(bytes)
+    let w = out.slice_mut(0, n)
+    let cover: u64 = 0
+    let i = std.bytes.find_non_ascii(bytes, 0, n)
+    while i < n {
+        let stop = std.num.min(n, i + 64)
+        let fast = std.num.min(stop, if n >= 3 { n - 3 } else { 0 })
+        let j = i
+        while j < fast {
+            let c0 = bytes[j]
+            let end = sequence_end(c0, bytes[j + 1], bytes[j + 2], bytes[j + 3], j)
+            cover = std.num.max(cover, end)
+            w[j] = if j < cover { c0 } else { INVALID_BYTE }
+            j += 1
+        }
+        while j < stop {
+            let c0 = bytes[j]
+            let c1 = if j + 1 < n { bytes[j + 1] } else { 0 }
+            let c2 = if j + 2 < n { bytes[j + 2] } else { 0 }
+            let end = sequence_end(c0, c1, c2, 0, j)
+            cover = std.num.max(cover, end)
+            w[j] = if j < cover { c0 } else { INVALID_BYTE }
+            j += 1
+        }
+        i = if stop < n { std.bytes.find_non_ascii(bytes, stop, n) } else { n }
+    }
+    (out.into_str() ?? "", true)
+}
+
+/// Where a legal sequence starting at `at` with bytes `c0..c3` ends, or 0 when it is not legal.
+/// Bytes past the end of the input are passed as 0, which never continues a sequence.
+/// Written with `&` and `|` on 0/1 integers, not `&&`, so it compiles without branches.
+@inline(always)
+@overflow(wrap)
+priv fn sequence_end(c0: u8, c1: u8, c2: u8, c3: u8, at: u64) -> u64 {
+    let k = c0.to_u64()
+    let width = UTF8_WIDTH[k].to_u64()
+    let lo = UTF8_LO[k]
+    let second = bit(c1 - lo <= UTF8_HI[k] - lo)
+    let third = bit((c2 & 0xC0) == 0x80) | bit(width < 3)
+    let fourth = bit((c3 & 0xC0) == 0x80) | bit(width < 4)
+    (at + width) * (bit(width != 0) & second & third & fourth)
+}
+
+@inline(always)
+priv fn bit(b: bool) -> u64 { if b { 1 } else { 0 } }
+
+/// Text from a fragment with `invalid_utf8` set, as betterleaks' JSON writer shows it: each
+/// `INVALID_BYTE` becomes U+FFFD. Used for report-only text (`match.context`).
+pub fn invalid_as_replacement(text: str) -> str {
+    if !text.contains("\u{1a}") {
+        return text.clone()
+    }
+    text.replace("\u{1a}", "\u{fffd}")
+}
+
+/// The width of the sequence a byte starts: 1 for ASCII, 2-4 for a legal lead, 0 otherwise.
+priv const UTF8_WIDTH: [u8; 256] = [
+    1u8, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3,
+    4, 4, 4, 4, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// The lowest legal second byte after a lead (any byte after ASCII): no overlongs.
+priv const UTF8_LO: [u8; 256] = [
+    0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    160, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    144, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+]
+
+/// The highest legal second byte after a lead: no surrogates, nothing above U+10FFFF.
+priv const UTF8_HI: [u8; 256] = [
+    255u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191,
+    191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191,
+    191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191,
+    191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191,
+    191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191,
+    191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191,
+    191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 159, 191, 191,
+    191, 191, 191, 191, 143, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191, 191,
+]
+
+test "utf8 sanitizer copies valid text exactly" {
+    assert sanitize_utf8("hello é ") == "hello é "
+    assert sanitize_utf8(b"") == ""
+}
+
+test "utf8 sanitizer replaces each ill formed byte one for one" {
+    let input: Vec<u8> = [0x61, 0xFF, 0x62, 0xC3, 0x28, 0xE2, 0x82, 0xF0, 0x90, 0x8D, 0x88]
+    let expected: Vec<u8> = [0x61, 0x1A, 0x62, 0x1A, 0x28, 0x1A, 0x1A, 0xF0, 0x90, 0x8D, 0x88]
+    let got = sanitize_utf8(input)
+    let want = sanitize_utf8(expected)
+    assert got == want
+    assert got.len() == input.len()
+}
+
+test "utf8 sanitizer rejects overlongs surrogates and too large scalars" {
+    assert sanitize_utf8([0xC0, 0xAF]) == "\x1a\x1a"
+    assert sanitize_utf8([0xED, 0xA0, 0x80]) == "\x1a\x1a\x1a"
+    assert sanitize_utf8([0xF4, 0x90, 0x80, 0x80]) == "\x1a\x1a\x1a\x1a"
+}
+
+/// The byte-at-a-time sanitizer the fast one must agree with.
+priv fn reference_sanitize(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c < 0x80 {
+            out.push(c)
+            i += 1
+            continue
+        }
+        let width = if c >= 0xC2 && c <= 0xDF { 2 } else if c >= 0xE0 && c <= 0xEF { 3 } else if c >= 0xF0 && c <= 0xF4 { 4 } else { 0 }
+        let ok = width > 0 && i + width <= bytes.len()
+        if ok {
+            let c1 = bytes[i + 1]
+            ok = c1 >= 0x80 && c1 <= 0xBF && !(c == 0xE0 && c1 < 0xA0) && !(c == 0xED && c1 > 0x9F) && !(c == 0xF0 && c1 < 0x90) && !(c == 0xF4 && c1 > 0x8F)
+            for j in 2..width {
+                let cj = bytes[i + j]
+                if cj < 0x80 || cj > 0xBF { ok = false }
+            }
+        }
+        if ok {
+            for j in 0..width { out.push(bytes[i + j]) }
+            i += width
+        } else {
+            out.push(INVALID_BYTE)
+            i += 1
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn next_seed(x: u64) -> u64 { x * 6364136223846793005 + 1442695040888963407 }
+
+test "utf8 sanitizer agrees with the byte-at-a-time model" {
+    let picks: Vec<u8> = [0x41, 0x0A, 0x7F, 0x80, 0x8F, 0x90, 0x9F, 0xA0, 0xBF, 0xC0, 0xC1, 0xC2, 0xDF, 0xE0, 0xE1, 0xEC, 0xED, 0xEE, 0xEF, 0xF0, 0xF1, 0xF3, 0xF4, 0xF5, 0xFF]
+    let seed: u64 = 7
+    for round in 0..2000 {
+        let input: Vec<u8> = []
+        let len = round % 150
+        for _k in 0..len {
+            seed = next_seed(seed)
+            let r = (seed >> 33) % (picks.len() + 4)
+            input.push(if r < picks.len() { picks[r] } else { 0x61 })
+        }
+        let got = sanitize_utf8(input)
+        let gb: [u8] = got
+        let want = reference_sanitize(input)
+        assert gb == want.view_of()
+    }
+}

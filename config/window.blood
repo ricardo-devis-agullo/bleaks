@@ -1,0 +1,219 @@
+namespace bleaks.config
+
+/// How a context window is read (`contextwindow.Mode`).
+@derive(Copy, std.Eq, std.Show)
+pub enum WindowMode {
+    NoWindow
+    Cols
+    Box
+}
+
+/// Directional context bounds around a match (`contextwindow.Spec`), shared by component
+/// `within` fields and `--match-context`. Line amounts are already reduced by one.
+@derive(Copy, std.Eq, std.Show)
+pub struct Window {
+    pub mode: WindowMode = .NoWindow
+    pub cols_before: i64 = 0
+    pub cols_after: i64 = 0
+    pub lines_before: i64 = 0
+    pub lines_after: i64 = 0
+}
+
+pub fn Window.is_zero(w: Window) -> bool { w.mode == .NoWindow }
+
+@derive(Copy)
+priv struct Direction {
+    priv before: i64 = 0
+    priv after: i64 = 0
+    priv both: i64 = 0
+}
+
+/// `contextwindow.Parse`: comma-separated `[+|-]N[C|L]` tokens (case-insensitive, default `C`).
+/// `""` and `"0"` mean no window.
+pub fn parse_window(value: str) -> Window fails { ConfigError } {
+    let v = value.trim()
+    if v.is_empty() || v == "0" {
+        return Window {}
+    }
+    let cols = Direction {}
+    let lines = Direction {}
+    let has_lines = false
+    let has_cols = false
+    for raw_token in v.split(",") {
+        let token = raw_token.trim()
+        if token.is_empty() {
+            fail ConfigError { msg: "empty token in context window \"$v\"" }
+        }
+        let b: [u8] = token
+        let i: u64 = 0
+        let marker: u8 = 0
+        if b[0] == '+' || b[0] == '-' {
+            marker = b[0]
+            i = 1
+        }
+        let digits_at = i
+        let amount: i64 = 0
+        while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+            if amount > 100_000_000_000_000_000 {
+                fail ConfigError { msg: "invalid context window amount \"${slice(token, digits_at, b.len())}\"" }
+            }
+            amount = amount * 10 + (b[i] - '0').to_i64()
+            i += 1
+        }
+        if i == digits_at {
+            fail ConfigError { msg: "invalid context window token \"$token\"" }
+        }
+        let unit: u8 = 'C'
+        if i < b.len() {
+            let u = b[i]
+            if (u == 'L' || u == 'l') && i + 1 == b.len() {
+                unit = 'L'
+            } else if (u == 'C' || u == 'c') && i + 1 == b.len() {
+                unit = 'C'
+            } else {
+                fail ConfigError { msg: "invalid context window token \"$token\"" }
+            }
+        }
+        if unit == 'L' {
+            has_lines = true
+            apply_direction(mut lines, marker, std.num.max(amount - 1, 0))
+        } else {
+            has_cols = true
+            apply_direction(mut cols, marker, amount)
+        }
+    }
+    let w = Window {
+        cols_before: std.num.max(cols.before, cols.both),
+        cols_after: std.num.max(cols.after, cols.both),
+    }
+    if has_lines {
+        w.mode = .Box
+        w.lines_before = std.num.max(lines.before, lines.both)
+        w.lines_after = std.num.max(lines.after, lines.both)
+    } else if has_cols {
+        w.mode = .Cols
+    }
+    w
+}
+
+priv fn apply_direction(mut d: Direction, marker: u8, amount: i64) {
+    if marker == '-' {
+        d.before = std.num.max(d.before, amount)
+    } else if marker == '+' {
+        d.after = std.num.max(d.after, amount)
+    } else {
+        d.both = std.num.max(d.both, amount)
+    }
+}
+
+priv fn slice(s: str, lo: u64, hi: u64) -> str {
+    let v: view str = s[lo..hi]
+    v.to_owned()
+}
+
+/// `contextwindow.Extract`: the context around `raw[start..end]`.
+pub fn Window.extract(w: Window, raw: str, start: u64, end: u64) -> str {
+    if w.is_zero() || raw.is_empty() {
+        return ""
+    }
+    let n = raw.len()
+    if w.mode == .Cols {
+        let lo = if start.to_i64() > w.cols_before { start - w.cols_before.to_u64() } else { 0 }
+        let hi = std.num.min(end + w.cols_after.to_u64(), n)
+        return slice_bytes(raw, lo, hi)
+    }
+    let b: [u8] = raw
+    let line_start = start
+    while line_start > 0 && b[line_start - 1] != '\n' {
+        line_start -= 1
+    }
+    let line_end = end
+    while line_end < n && b[line_end] != '\n' {
+        line_end += 1
+    }
+    let ctx_start = line_start
+    let k: i64 = 0
+    while k < w.lines_before && ctx_start > 0 {
+        let j = ctx_start - 1
+        while j > 0 && b[j - 1] != '\n' {
+            j -= 1
+        }
+        ctx_start = j
+        k += 1
+    }
+    let ctx_end = line_end
+    k = 0
+    while k < w.lines_after && ctx_end < n {
+        let j = ctx_end + 1
+        while j < n && b[j] != '\n' {
+            j += 1
+        }
+        if j >= n {
+            ctx_end = n
+            break
+        }
+        ctx_end = j
+        k += 1
+    }
+    let extracted = slice_bytes(raw, ctx_start, ctx_end)
+    let single = true
+    for i in start..end {
+        if b[i] == '\n' {
+            single = false
+            break
+        }
+    }
+    if !single || (w.cols_before <= 0 && w.cols_after <= 0) {
+        return extracted
+    }
+    let column = start - line_start
+    let length = end - start
+    let clip_start = if column.to_i64() > w.cols_before { column - w.cols_before.to_u64() } else { 0 }
+    let clip_end = column + length + w.cols_after.to_u64()
+    let out = ""
+    let parts = extracted.split("\n")
+    for pi in 0..parts.len() {
+        if pi > 0 {
+            out.push("\n")
+        }
+        let line = parts[pi]
+        let ls = if line.len() <= clip_start { 0 } else { clip_start }
+        let le = std.num.max(std.num.min(clip_end, line.len()), ls)
+        out.push(slice_bytes(line, ls, le))
+    }
+    out
+}
+
+/// `s[lo..hi]` on bytes, widened to character boundaries so it never traps.
+pub fn slice_bytes(s: str, lo: u64, hi: u64) -> str {
+    let n = s.len()
+    let a = s.floor_char_boundary(std.num.min(lo, n))
+    let z = std.num.min(std.num.max(hi, a), n)
+    while z < n && !s.is_char_boundary(z) { z += 1 }
+    let v: view str = s[a..z]
+    v.to_owned()
+}
+
+test "window grammar" {
+    assert parse_window("")? == Window {}
+    assert parse_window(" 0 ")? == Window {}
+    assert parse_window("5L")? == Window { mode: .Box, lines_before: 4, lines_after: 4 }
+    assert parse_window("-2L,+3l")? == Window { mode: .Box, lines_before: 1, lines_after: 2 }
+    assert parse_window("7L,200C")? == Window { mode: .Box, lines_before: 6, lines_after: 6, cols_before: 200, cols_after: 200 }
+    assert parse_window("40")? == Window { mode: .Cols, cols_before: 40, cols_after: 40 }
+    assert parse_window("-10c,+5")? == Window { mode: .Cols, cols_before: 10, cols_after: 5 }
+    assert (try parse_window("10X")).is_err()
+    assert (try parse_window("10L-")).is_err()
+    assert (try parse_window("1L,,2L")).is_err()
+    assert (try parse_window("L")).is_err()
+}
+
+test "window extraction" {
+    let raw = "one\ntwo secret here\nthree\nfour"
+    let s: u64 = 8
+    let e: u64 = 14
+    assert parse_window("1L")?.extract(raw, s, e) == "two secret here"
+    assert parse_window("2L")?.extract(raw, s, e) == "one\ntwo secret here\nthree"
+    assert parse_window("3C")?.extract(raw, s, e) == "wo secret he"
+    assert parse_window("1L,2C")?.extract(raw, s, e) == "o secret h"
+}

@@ -1,0 +1,223 @@
+namespace bleaks.sources
+
+/// betterleaks' chunk read size (`internal/chunkpool/pool.go`).
+pub const CHUNK_SIZE: u64 = 100_000
+/// The most bytes `readUntilSafeBoundary` appends to a chunk (`boundary.go`).
+pub const MAX_PEEK: u64 = 25_000
+/// `bufio.NewReader`'s default buffer, which shapes the chunks read after a peek.
+priv const BUFIO_SIZE: u64 = 4096
+/// The block size of stdin's `io.Copy` into an `io.Pipe` (SPEC §2.3): a pipe read returns at most
+/// the rest of the current block.
+pub const STDIN_BLOCK: u64 = 32_768
+
+/// The chunks betterleaks' stream reader cuts from `data` (SPEC §2.3): half-open byte ranges that
+/// cover it in order and never overlap. `block` is 0 for a regular file, whose reads are full, or
+/// the size of the writes feeding a pipe (`STDIN_BLOCK`), whose reads stop at a block end.
+/// Simulates the `bufio.Reader`: a 100 KB `Read` goes straight to the stream when nothing is
+/// buffered and otherwise returns only what the 4 KB buffer still holds; the boundary search peeks
+/// up to 25 KB more until a blank line ends the chunk.
+pub fn chunk_ranges(data: [u8], block: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let cur = ChunkCursor {}
+    while cur.next_range(data, block) is .Some(r) {
+        out.push(r)
+    }
+    out
+}
+
+/// Where `chunk_ranges` stands in `data`: the stream position and what the simulated `bufio`
+/// buffer holds, plus the line and column the next chunk starts at. A caller can cut chunks one
+/// at a time (`next`) and hand each to a worker before the next is known.
+@derive(Copy)
+pub struct ChunkCursor {
+    priv file_pos: u64 = 0
+    priv buf_lo: u64 = 0
+    priv buf_hi: u64 = 0
+    priv line: i64 = 1
+    priv column: i64 = 0
+    priv count: u64 = 0
+}
+
+/// A cursor at the start of the data.
+pub fn ChunkCursor.new() -> ChunkCursor { ChunkCursor {} }
+
+/// The next chunk of `data` with its position (`chunk_specs`), or `.None` at the end.
+pub fn ChunkCursor.next(mut cur: ChunkCursor, data: [u8], block: u64) -> Option<bleaks.sources.ChunkSpec> {
+    let .Some(r) = cur.next_range(data, block) else { return .None }
+    let spec = bleaks.sources.ChunkSpec { lo: r.0, hi: r.1, line: cur.line, column: cur.column, first: cur.count == 0 }
+    let (l, c) = advance_position(data[r.0..r.1], cur.line, cur.column)
+    cur.line = l
+    cur.column = c
+    cur.count += 1
+    .Some(spec)
+}
+
+/// The next chunk's byte range, or `.None` at the end.
+priv fn ChunkCursor.next_range(mut cur: ChunkCursor, data: [u8], block: u64) -> Option<(u64, u64)> {
+    let n = data.len()
+    let lo = if cur.buf_lo < cur.buf_hi { cur.buf_lo } else { cur.file_pos }
+    let got: u64 = 0
+    if cur.buf_lo < cur.buf_hi {
+        got = std.num.min(CHUNK_SIZE, cur.buf_hi - cur.buf_lo)
+        cur.buf_lo += got
+    } else {
+        got = stream_read(n, cur.file_pos, CHUNK_SIZE, block)
+        cur.file_pos += got
+        cur.buf_lo = cur.file_pos
+        cur.buf_hi = cur.file_pos
+    }
+    if got == 0 {
+        return .None
+    }
+    let hi = lo + got
+    if !ends_safely(data, lo, hi) {
+        // readUntilSafeBoundary: consume up to MAX_PEEK more bytes through bufio until a
+        // blank line ends the chunk; bufio refills its 4 KB buffer from the stream as needed.
+        let end = peek_end(data, hi - 1, std.num.min(lo + got + MAX_PEEK, n))
+        while cur.buf_hi < end {
+            let fill = stream_read(n, cur.file_pos, BUFIO_SIZE, block)
+            cur.buf_hi = cur.file_pos + fill
+            cur.file_pos += fill
+        }
+        cur.buf_lo = end
+        hi = end
+    }
+    .Some((lo, hi))
+}
+
+/// Where the boundary search stops: examining bytes from `start` (the chunk's last byte), just
+/// after the first `\n[ \t\r]*\n`, else at `limit` (the peek budget or the end of the data).
+priv fn peek_end(data: [u8], start: u64, limit: u64) -> u64 {
+    let k = start
+    let prev: u64 = std.u64.MAX
+    loop {
+        let p = std.bytes.find_byte(data, k, limit, '\n')
+        if p >= limit {
+            return limit
+        }
+        if prev != std.u64.MAX && all_space(data, prev + 1, p) {
+            return p + 1
+        }
+        prev = p
+        k = p + 1
+    }
+}
+
+priv fn all_space(data: [u8], lo: u64, hi: u64) -> bool {
+    for i in lo..hi {
+        if !is_space(data[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// How many bytes one `Read(p)` of `want` bytes returns at `pos` of an `n`-byte stream.
+@inline(always)
+priv fn stream_read(n: u64, pos: u64, want: u64, block: u64) -> u64 {
+    let got = std.num.min(want, n - pos)
+    if block == 0 { got } else { std.num.min(got, block - pos % block) }
+}
+
+/// Whether `data[lo..hi]` already ends in two newlines separated only by whitespace.
+priv fn ends_safely(data: [u8], lo: u64, hi: u64) -> bool {
+    if !is_space(data[hi - 1]) {
+        return false
+    }
+    let count: u64 = 0
+    let i = hi
+    while i > lo {
+        i -= 1
+        let c = data[i]
+        if c == '\n' {
+            count += 1
+            if count >= 2 { return true }
+        } else if !is_space(c) {
+            return false
+        }
+    }
+    false
+}
+
+@inline(always)
+priv fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Where the chunk after `raw` starts, given where `raw` started (SPEC §2.3): lines advance by the
+/// newlines in `raw`, the column restarts after the last one.
+pub fn advance_position(raw: [u8], line: i64, column: i64) -> (i64, i64) {
+    let nl = std.bytes.count_byte(raw, '\n')
+    if nl > 0 {
+        let last = raw.len() - 1
+        while raw[last] != '\n' {
+            last -= 1
+        }
+        (line + nl.to_i64(), (raw.len() - last - 1).to_i64())
+    } else {
+        (line, column + raw.len().to_i64())
+    }
+}
+
+test "chunks cover the input in order" {
+    let data = std.bytes.Bytes.new()
+    for i in 0..30000 {
+        data.push_str("abcdefgh")
+        if i % 997 == 0 { data.push_str("\n\n") }
+    }
+    let b: [u8] = data.view_of()
+    let blocks: Vec<u64> = [0, STDIN_BLOCK]
+    for block in blocks {
+        let cs = chunk_ranges(b, block)
+        let at: u64 = 0
+        for c in cs {
+            assert c.0 == at
+            assert c.1 > c.0
+            at = c.1
+        }
+        assert at == b.len()
+        assert cs.len() > 2
+    }
+}
+
+test "chunks match betterleaks after a peek drains part of bufio's buffer" {
+    let data = std.bytes.Bytes.new()
+    for _ in 0..99990 { data.push_byte('a') }
+    data.push_byte('\n')
+    for _ in 0..3000 { data.push_byte('b') }
+    data.push_str("\n\n")
+    for _ in 0..1500 {
+        for _ in 0..70 { data.push_byte('c') }
+        data.push_byte('\n')
+    }
+    let b: [u8] = data.view_of()
+    let got = chunk_ranges(b, 0)
+    let want: Vec<(u64, u64)> = [(0, 102993), (102993, 129096), (129096, 157768), (157768, 186440), (186440, 209493)]
+    assert got == want
+    let lines: Vec<i64> = []
+    let line: i64 = 1
+    let column: i64 = 0
+    for r in got {
+        lines.push(line)
+        let (l, c) = advance_position(b[r.0..r.1], line, column)
+        line = l
+        column = c
+    }
+    assert lines == [1, 4, 371, 775, 1179]
+}
+
+test "stdin chunks stop at a 32 KiB block and peek at most 25 KB" {
+    // One line with no newline: each chunk is a block read plus the full 25 KB peek, and the
+    // bytes left in bufio's buffer after the peek form the next read.
+    let data = std.bytes.Bytes.new()
+    for _ in 0..100_000 { data.push_byte('x') }
+    let b: [u8] = data.view_of()
+    let cs = chunk_ranges(b, STDIN_BLOCK)
+    assert cs[0] == (0, STDIN_BLOCK + MAX_PEEK)
+    let file: Vec<(u64, u64)> = [(0, 100_000)]
+    assert chunk_ranges(b, 0) == file
+}
+
+test "position advances by lines and columns" {
+    assert advance_position("abc", 1, 0) == (1, 3)
+    assert advance_position("a\nbc\nde", 3, 7) == (5, 2)
+    assert advance_position("ab\n", 1, 4) == (2, 0)
+}

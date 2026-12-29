@@ -1,0 +1,266 @@
+namespace tok
+
+// The cl100k_base pre-tokenizer, written out by hand. betterleaks runs it as
+// a regexp2 (backtracking, first alternative wins) expression:
+//
+//   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|
+//   ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
+//
+// Every character matches one alternative, so pieces tile the input. Classes
+// come from data_unicode.blood, generated from regexp2 itself.
+
+priv const OTHER: u8 = 0
+priv const LETTER: u8 = 1
+priv const NUMBER: u8 = 2
+priv const SPACE: u8 = 4
+
+/// Sums the tokens of every piece of valid UTF-8 `text`.
+priv fn count_valid(text: [u8]) -> u64 {
+    let n = text.len()
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let end = piece_end(text, i, n)
+        total += piece_tokens(text[i..end])
+        i = end
+    }
+    total
+}
+
+/// The end of the piece that starts at `i`.
+priv fn piece_end(b: [u8], i: u64, n: u64) -> u64 {
+    let c0 = b[i]
+    // 's 't 're 've 'm 'll 'd, any case.
+    if c0 == '\'' && i + 1 < n {
+        let c1 = b[i + 1] | 0x20
+        if c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd' {
+            return i + 2
+        }
+        if i + 2 < n {
+            let c2 = b[i + 2] | 0x20
+            if (c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l') {
+                return i + 3
+            }
+        }
+    }
+    let k0 = class_at(b, i)
+    let w0 = width_at(b, i)
+    // [^\r\n\p{L}\p{N}]?\p{L}+
+    if k0 == LETTER {
+        return letters_end(b, i + w0, n)
+    }
+    if k0 != NUMBER && c0 != '\r' && c0 != '\n' && i + w0 < n && class_at(b, i + w0) == LETTER {
+        return letters_end(b, i + w0, n)
+    }
+    // \p{N}{1,3}
+    if k0 == NUMBER {
+        let j = i + w0
+        if j < n && class_at(b, j) == NUMBER {
+            j += width_at(b, j)
+            if j < n && class_at(b, j) == NUMBER {
+                j += width_at(b, j)
+            }
+        }
+        return j
+    }
+    // ' ?[^\s\p{L}\p{N}]+[\r\n]*'
+    if k0 == OTHER {
+        return newlines_end(b, others_end(b, i + w0, n), n)
+    }
+    if c0 == ' ' && i + 1 < n && class_at(b, i + 1) == OTHER {
+        return newlines_end(b, others_end(b, i + 1, n), n)
+    }
+    // Whitespace: \s*[\r\n]+, then \s+(?!\S), then \s+.
+    let j = i
+    let last = i
+    let after_newline: u64 = 0
+    while j < n && class_at(b, j) == SPACE {
+        let c = b[j]
+        last = j
+        j += width_at(b, j)
+        if c == '\r' || c == '\n' {
+            after_newline = j
+        }
+    }
+    if after_newline > 0 {
+        return after_newline
+    }
+    if j == n || last == i {
+        return j
+    }
+    last
+}
+
+/// Skips letters from `i`.
+priv fn letters_end(b: [u8], i: u64, n: u64) -> u64 {
+    let j = i
+    while j < n {
+        let c = b[j]
+        if c < 0x80 {
+            if ascii_class(c) != LETTER {
+                return j
+            }
+            j += 1
+        } else {
+            if class_at(b, j) != LETTER {
+                return j
+            }
+            j += width_at(b, j)
+        }
+    }
+    j
+}
+
+/// Skips characters that are neither whitespace, letters nor numbers.
+priv fn others_end(b: [u8], i: u64, n: u64) -> u64 {
+    let j = i
+    while j < n && class_at(b, j) == OTHER {
+        j += width_at(b, j)
+    }
+    j
+}
+
+/// Skips `\r` and `\n` bytes.
+priv fn newlines_end(b: [u8], i: u64, n: u64) -> u64 {
+    let j = i
+    while j < n && (b[j] == '\r' || b[j] == '\n') {
+        j += 1
+    }
+    j
+}
+
+/// The class of ASCII byte `c`; equals the generated ASCII_CLASS (tested).
+@inline
+priv fn ascii_class(c: u8) -> u8 {
+    let folded = c | 0x20
+    if folded >= 'a' && folded <= 'z' {
+        LETTER
+    } else if c >= '0' && c <= '9' {
+        NUMBER
+    } else if c == ' ' || (c >= 0x09 && c <= 0x0D) {
+        SPACE
+    } else {
+        OTHER
+    }
+}
+
+/// The byte length of the character at `i` in valid UTF-8.
+@inline
+priv fn width_at(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c < 0x80 {
+        1
+    } else if c < 0xE0 {
+        2
+    } else if c < 0xF0 {
+        3
+    } else {
+        4
+    }
+}
+
+/// The class (OTHER, LETTER, NUMBER or SPACE) of the character at `i` in valid UTF-8.
+@inline
+priv fn class_at(b: [u8], i: u64) -> u8 {
+    let c = b[i]
+    if c < 0x80 {
+        return ascii_class(c)
+    }
+    class_of_multibyte(b, i)
+}
+
+@inline(never)
+priv fn class_of_multibyte(b: [u8], i: u64) -> u8 {
+    class_of(decode_at(b, i))
+}
+
+/// The code point at `i`, which starts a multi-byte character of valid UTF-8.
+priv fn decode_at(b: [u8], i: u64) -> u32 {
+    let c = b[i].to_u32()
+    if c < 0xE0 {
+        return ((c & 0x1F) << 6) | (b[i + 1].to_u32() & 0x3F)
+    }
+    if c < 0xF0 {
+        return ((c & 0x0F) << 12) | ((b[i + 1].to_u32() & 0x3F) << 6) | (b[i + 2].to_u32() & 0x3F)
+    }
+    ((c & 0x07) << 18) | ((b[i + 1].to_u32() & 0x3F) << 12) | ((b[i + 2].to_u32() & 0x3F) << 6) | (b[i + 3].to_u32() & 0x3F)
+}
+
+/// The class of non-ASCII code point `cp`.
+priv fn class_of(cp: u32) -> u8 {
+    let lo_tab: [u32] = UNI_LO
+    if cp < lo_tab[0] {
+        return OTHER
+    }
+    // Largest k with UNI_LO[k] <= cp.
+    let lo: u64 = 0
+    let hi: u64 = lo_tab.len()
+    while hi - lo > 1 {
+        let mid = (lo + hi) / 2
+        if lo_tab[mid] <= cp {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    if cp <= UNI_HI[lo] {
+        UNI_CLASS[lo]
+    } else {
+        OTHER
+    }
+}
+
+/// `text` with every byte that Go's UTF-8 decoder rejects replaced by U+FFFD,
+/// which is what `[]rune(text)` (and so regexp2) sees.
+priv fn replace_invalid_utf8(text: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(text.len() + text.len() / 2 + 3)
+    let i: u64 = 0
+    while i < text.len() {
+        let w = valid_width(text, i)
+        if w == 0 {
+            out.push(0xEF)
+            out.push(0xBF)
+            out.push(0xBD)
+            i += 1
+        } else {
+            for j in i..i + w {
+                out.push(text[j])
+            }
+            i += w
+        }
+    }
+    out
+}
+
+/// The length of the well-formed UTF-8 sequence at `i`, or 0 (Go's `utf8.DecodeRune` rules).
+priv fn valid_width(b: [u8], i: u64) -> u64 {
+    let n = b.len()
+    let c = b[i]
+    if c < 0x80 {
+        return 1
+    }
+    if c < 0xC2 || c > 0xF4 {
+        return 0
+    }
+    let lo: u8 = 0x80
+    let hi: u8 = 0xBF
+    if c == 0xE0 {
+        lo = 0xA0
+    } else if c == 0xED {
+        hi = 0x9F
+    } else if c == 0xF0 {
+        lo = 0x90
+    } else if c == 0xF4 {
+        hi = 0x8F
+    }
+    let w: u64 = if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    if i + w > n || b[i + 1] < lo || b[i + 1] > hi {
+        return 0
+    }
+    for j in i + 2..i + w {
+        if b[j] < 0x80 || b[j] > 0xBF {
+            return 0
+        }
+    }
+    w
+}

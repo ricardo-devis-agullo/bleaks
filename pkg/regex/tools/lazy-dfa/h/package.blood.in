@@ -1,0 +1,4 @@
+Package {
+    name: "h"
+    deps: [Dep { name: "regex" }]
+}

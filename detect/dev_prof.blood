@@ -1,0 +1,89 @@
+namespace bleaks.dev.prof
+
+// Developer profiler: scan files on one thread with the default configuration and print where
+// detection spends its time (per rule, keyword gate, filters, decoding, file reading).
+//
+//   blood build bleaks.dev.prof.main -o /tmp/devprof && /tmp/devprof DIR...
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let t0 = std.perf.now_ns()
+        let cfg = bleaks.config.load_default() catch { e => { std.sys.Stdio.eprintln("config: ${e.msg}"); return 2 } }
+        let t1 = std.perf.now_ns()
+        let prefilter = bleaks.detect.Filter.compile_prefilter(cfg.prefilter) catch { _ => return 2 }
+        let d = bleaks.detect.Detector.new(cfg, bleaks.detect.Options {}) catch { e => { std.sys.Stdio.eprintln("scanner: ${e.msg}"); return 2 } }
+        let t2 = std.perf.now_ns()
+        let files: Vec<str> = []
+        let fs = bleaks.detect.FilterScratch.new()
+        for t in std.os.args() {
+            walk(t, t, prefilter, mut fs, mut files)
+        }
+        let t3 = std.perf.now_ns()
+        let sc = d.scratch()
+        sc.profile = true
+        let read_ns: u64 = 0
+        let detect_ns: u64 = 0
+        let bytes: u64 = 0
+        let found: u64 = 0
+        for path in files {
+            let r0 = std.perf.now_ns()
+            let .Ok(data) = try std.sys.Fs.read(path) else { continue }
+            let b: [u8] = data.view_of()
+            bytes += b.len()
+            let text = bleaks.sanitize_utf8(b)
+            let ranges = bleaks.dev.chunk_ranges(b)
+            let r1 = std.perf.now_ns()
+            read_ns += r1 - r0
+            let first = true
+            for r in ranges {
+                let attrs: Map<str, str> = Map.new()
+                attrs.insert("resource", "fs.content")
+                attrs.insert("fs.first_fragment", if first { "true" } else { "false" })
+                let frag = bleaks.Fragment { raw: bleaks.config.slice_bytes(text, r.0, r.1), path: path.clone(), attributes: attrs }
+                found += d.detect(frag, mut sc).len()
+                first = false
+            }
+            detect_ns += std.perf.now_ns() - r1
+        }
+        let ms: fn(u64) -> u64 = { ns => ns / 1_000_000 }
+        std.sys.Stdio.eprintln("config ${ms(t1 - t0)} ms, detector ${ms(t2 - t1)} ms (guards ${if d.uses_guards() { "on" } else { "off" }}), walk+prefilter ${ms(t3 - t2)} ms (${files.len()} files)")
+        std.sys.Stdio.eprintln("read+chunk ${ms(read_ns)} ms, detect ${ms(detect_ns)} ms, ${bytes / 1_000_000} MB, $found findings")
+        std.sys.Stdio.eprintln("  keyword gate ${ms(sc.keyword_ns - sc.hits_ns)} ms (keyword hits ${ms(sc.hits_ns)} ms), filters ${ms(sc.filter_ns)} ms, decode ${ms(sc.decode_ns)} ms")
+        let per: Vec<(u64, str)> = []
+        for i in 0..sc.rule_ns.len() {
+            per.push((sc.rule_ns[i], d.config.rules[i].id.clone()))
+        }
+        per.sort_by { x, y => y.0.cmp(x.0) }
+        for k in 0..std.num.min(25, per.len()) {
+            std.sys.Stdio.eprintln("  ${per[k].0 / 1000} us  ${per[k].1}")
+        }
+    }
+    0
+}
+
+priv fn walk(path: str, display: str, prefilter: bleaks.detect.Filter, mut fs: bleaks.detect.FilterScratch, mut out: Vec<str>) needs { std.sys.Fs } {
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("path", display.clone())
+    if prefilter.skips(attrs, mut fs) {
+        return
+    }
+    match try std.sys.Fs.list(path) {
+        .Ok(list) => {
+            let base = if display.starts_with("./") && display.len() > 2 { bleaks.config.slice_bytes(display, 2, display.len()) } else { display.clone() }
+            for e in list {
+                let child = std.path.join(path, e.name)
+                let shown = "$base/${e.name}"
+                if e.kind is .Dir {
+                    walk(child, shown, prefilter, mut fs, mut out)
+                } else if e.kind is .File {
+                    let a: Map<str, str> = Map.new()
+                    a.insert("path", shown.clone())
+                    if !prefilter.skips(a, mut fs) {
+                        out.push(shown)
+                    }
+                }
+            }
+        },
+        .Err(_) => out.push(display.clone()),
+    }
+}

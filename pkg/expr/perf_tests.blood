@@ -1,0 +1,65 @@
+namespace expr
+
+// Evaluation speed on the default config. Meaningful numbers need an optimized build:
+// `blood test perf_tests.blood --release --show-output` (printed to stderr).
+
+priv fn time_program(prog: Program, move env: Env, ratio: f64, iters: u64) -> u64 {
+    let sc = Scratch.new()
+    let e = env
+    let h = FixtureHost { ratio, fails: false }
+    let hits: u64 = 0
+    // Warm up so the arenas reach their steady size.
+    for _ in 0..10 {
+        if eval_bool(prog, mut e, mut sc, mut h) ?? false { hits += 1 }
+    }
+    // Up to `iters` runs, stopping after 20 ms so a dev build stays quick.
+    let t0 = std.perf.now_ns()
+    let runs: u64 = 0
+    while runs < iters {
+        if eval_bool(prog, mut e, mut sc, mut h) ?? false { hits += 1 }
+        runs += 1
+        if runs % 16 == 0 && std.perf.now_ns() - t0 > 20000000 { break }
+    }
+    let dt = std.perf.now_ns() - t0
+    let _ = hits.black_box()
+    dt / runs
+}
+
+@tag("perf")
+test "evaluation speed per filter" {
+    provide { std.sys.Host } {
+        let fx = load_filters()?
+        // A typical candidate: a quoted assignment in a source file.
+        let si: u64 = 0
+        for i in 0..fx.samples.len() {
+            if fx.samples[i].name == "high-entropy-token" { si = i }
+        }
+        // tokenRatio returns what the real tokenizer gave for this secret, so the same
+        // branches run as in betterleaks.
+        let ratio = std.f64.from_bits(parse_hex_u64(fx.samples[si].token_ratio_bits))
+        let total_ns: u64 = 0
+        let weighted: u64 = 0
+        let rules: u64 = 0
+        for prog in fx.programs {
+            let mode = if prog.kind == "prefilter" { Mode.Prefilter } else { Mode.Filter }
+            let compiled = compile(prog.src, CompileOptions { mode })?
+            let ns = time_program(compiled, move sample_env(fx.samples[si]), ratio, 20000)
+            total_ns += ns
+            weighted += ns * prog.rules.len()
+            rules += prog.rules.len()
+            std.sys.Stdio.eprintln("${prog.id} x${prog.rules.len()} ${prog.rules[0]}: $ns ns")
+        }
+        std.sys.Stdio.eprintln("mean over 56 unique programs: ${total_ns / 56} ns; mean over all $rules config programs: ${weighted / rules} ns")
+        // The allocation check: steady-state evaluation of the common filter allocates nothing.
+        let common = compile("entropy(finding[\"secret\"]) < 3.5 || tokenRatio(finding[\"secret\"]) >= 2.5", CompileOptions {})?
+        let env = sample_env(fx.samples[si])
+        let sc = Scratch.new()
+        let h = FixtureHost { ratio, fails: false }
+        let _ = eval_bool(common, mut env, mut sc, mut h)?
+        let a0 = std.perf.heap_allocs()
+        for _ in 0..1000 {
+            let _ = eval_bool(common, mut env, mut sc, mut h)?
+        }
+        std.sys.Stdio.eprintln("heap allocations for 1000 evaluations of the common filter: ${std.perf.heap_allocs() - a0}")
+    }
+}

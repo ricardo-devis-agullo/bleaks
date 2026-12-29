@@ -1,0 +1,370 @@
+namespace bleaks.report.v2
+
+// Output redaction (SPEC §6.4 stage 2, `report/finding.go:167-212, 313-372`,
+// `report/credential.go:159-176`).
+
+/// Go `strings.NewReplacer(old1, new1, ...)` with non-empty olds: scans left to right, replaces
+/// without overlap, and at each position the earliest pair in list order that matches wins.
+pub struct Replacer {
+    pub olds: Vec<str> = []
+    pub news: Vec<str> = []
+}
+
+/// Apply the replacer to `s`.
+pub fn Replacer.apply(r: Replacer, s: str) -> str {
+    if r.olds.len() == 0 || s.is_empty() {
+        return s.clone()
+    }
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let hit = find_pair(r, b, i)
+        if hit < r.olds.len() {
+            out.push_bytes(b[start..i])
+            out.push_str(r.news[hit])
+            i += r.olds[hit].len()
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    if start == 0 {
+        return s.clone()
+    }
+    out.push_bytes(b[start..b.len()])
+    out.to_str() ?? s.clone()
+}
+
+/// The first pair whose old string occurs at `b[i]`, or `olds.len()`.
+priv fn find_pair(r: Replacer, b: [u8], i: u64) -> u64 {
+    for k in 0..r.olds.len() {
+        let o: [u8] = r.olds[k]
+        if i + o.len() <= b.len() && o[0] == b[i] && starts_at(b, i, o) {
+            return k
+        }
+    }
+    r.olds.len()
+}
+
+priv fn starts_at(b: [u8], i: u64, o: [u8]) -> bool {
+    for j in 0..o.len() {
+        if b[i + j] != o[j] {
+            return false
+        }
+    }
+    true
+}
+
+/// `MaskSecret`: the first `round_half_even(runes · (100 − percent) / 100)` characters of
+/// `secret` followed by `...`; `secret` itself when empty.
+pub fn mask_secret(secret: str, percent: u64) -> str {
+    let p = std.num.min(percent, 100)
+    let runes = rune_count(secret)
+    if runes == 0 {
+        return secret.clone()
+    }
+    let keep = round_half_even(runes.to_f64() * (100 - p).to_f64() / 100.0)
+    let out = rune_prefix(secret, keep)
+    out.push("...")
+    out
+}
+
+priv fn round_half_even(x: f64) -> u64 {
+    let f = std.f64.floor(x)
+    let d = x - f
+    let n = f.to_u64()
+    if d > 0.5 || (d == 0.5 && n % 2 == 1) { n + 1 } else { n }
+}
+
+/// The number of characters in `s`.
+pub fn rune_count(s: str) -> u64 {
+    let b: [u8] = s
+    let n: u64 = 0
+    for c in b {
+        if c < 0x80 || c >= 0xc0 {
+            n += 1
+        }
+    }
+    n
+}
+
+/// The first `count` characters of `s`.
+pub fn rune_prefix(s: str, count: u64) -> str {
+    let b: [u8] = s
+    let seen: u64 = 0
+    for i in 0..b.len() {
+        if b[i] < 0x80 || b[i] >= 0xc0 {
+            if seen == count {
+                return s[0..i].clone()
+            }
+            seen += 1
+        }
+    }
+    s.clone()
+}
+
+/// `credentialSecretsForRedaction`: non-empty, deduplicated, stably sorted longest first.
+pub fn secrets_for_redaction(secrets: Vec<str>) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let ordered: Vec<str> = []
+    for s in secrets {
+        if !s.is_empty() && seen.insert(s.clone()) {
+            ordered.push(s.clone())
+        }
+    }
+    // Insertion sort keeps equal lengths in order (stable).
+    let n = ordered.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && ordered[j - 1].len() < ordered[j].len() {
+            let t = std.mem.take(mut ordered[j])
+            ordered[j] = std.mem.take(mut ordered[j - 1])
+            ordered[j - 1] = t
+            j -= 1
+        }
+    }
+    ordered
+}
+
+/// `secretReplacer`: each secret masked as `REDACTED` at 100 %, else with `mask_secret`, cut so
+/// a shorter secret visible inside it shows no more than its own mask.
+pub fn secret_replacer(secrets: Vec<str>, percent: u64) -> Replacer {
+    let r = Replacer {}
+    for secret in secrets {
+        let masked = "REDACTED"
+        if percent < 100 {
+            masked = mask_secret(secret, percent)
+            for other in secrets {
+                if other.len() < secret.len() {
+                    let visible = trim_dots(masked)
+                    if (try visible.find(other)) is .Ok(index) {
+                        let keep = trim_dots(mask_secret(other, percent)).len()
+                        let cut = visible[0..index + keep].clone()
+                        cut.push("...")
+                        masked = cut
+                    }
+                }
+            }
+        }
+        r.olds.push(secret.clone())
+        r.news.push(masked)
+    }
+    r
+}
+
+priv fn trim_dots(s: str) -> str {
+    if s.ends_with("...") { s[0..s.len() - 3].clone() } else { s.clone() }
+}
+
+/// `Finding.CredentialValues`: the value and capture values of the finding, then of every
+/// component, in order (captures in key order).
+pub fn credential_values(f: ReportFinding) -> Vec<str> {
+    let out: Vec<str> = []
+    push_match_values(mut out, f.matched)
+    for set in f.component_sets {
+        for c in set.components {
+            push_match_values(mut out, c.matched)
+        }
+    }
+    out
+}
+
+priv fn push_match_values(mut out: Vec<str>, m: ReportMatch) {
+    out.push(m.value.clone())
+    for i in sorted_order(m.captures) {
+        out.push(m.captures[i].value.clone())
+    }
+}
+
+priv fn redact_pairs(r: Replacer, pairs: Vec<Pair>) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for p in pairs {
+        out.push(Pair { key: r.apply(p.key), value: r.apply(p.value) })
+    }
+    out
+}
+
+priv fn redact_match(r: Replacer, m: ReportMatch) -> ReportMatch {
+    let value = r.apply(m.value)
+    let line = replace_match_line(m.line, m.value, value, m.value_offset, r)
+    ReportMatch {
+        full: r.apply(m.full),
+        value: value,
+        entropy: m.entropy.clone(),
+        fingerprint: m.fingerprint.clone(),
+        captures: redact_pairs(r, m.captures),
+        context: r.apply(m.context),
+        line: line.line,
+        line_column_offset: m.line_column_offset,
+        value_offset: line.value_offset,
+    }
+}
+
+/// A redacted `line` and the value's new one-based offset in it (0 when unknown).
+pub struct RedactedLine {
+    pub line: str
+    pub value_offset: u64
+}
+
+/// `replaceMatchLine` (`report/finding.go:281-308`): redact `line` and keep the value's offset
+/// when splitting around it gives the same text as redacting the whole line.
+pub fn replace_match_line(line: str, value: str, masked_value: str, value_offset: u64, r: Replacer) -> RedactedLine {
+    let full = r.apply(line)
+    if value_offset == 0 {
+        return RedactedLine { line: full, value_offset: 0 }
+    }
+    let off = value_offset - 1
+    let b: [u8] = line
+    if !value.is_empty() && off + value.len() <= b.len() && starts_at(b, off, value) {
+        let prefix = r.apply(slice_str(b, 0, off))
+        let val = r.apply(slice_str(b, off, off + value.len()))
+        let suffix = r.apply(slice_str(b, off + value.len(), b.len()))
+        if prefix.len() + val.len() + suffix.len() == full.len() && full.starts_with(prefix) && full[prefix.len()..full.len()].starts_with(val) && full.ends_with(suffix) {
+            return RedactedLine { line: full, value_offset: prefix.len() + 1 }
+        }
+    } else if !masked_value.is_empty() && off + masked_value.len() <= b.len() && starts_at(b, off, masked_value) {
+        let prefix = r.apply(slice_str(b, 0, off))
+        let suffix = r.apply(slice_str(b, off + masked_value.len(), b.len()))
+        if prefix.len() + masked_value.len() + suffix.len() == full.len() && full.starts_with(prefix) && full[prefix.len()..full.len()].starts_with(masked_value) && full.ends_with(suffix) {
+            return RedactedLine { line: full, value_offset: prefix.len() + 1 }
+        }
+    }
+    RedactedLine { line: full, value_offset: 0 }
+}
+
+/// `b[from..to]` as text. A character split at either end becomes 0x1A bytes, one per byte, so
+/// lengths stay as Go's raw byte slices have them.
+priv fn slice_str(b: [u8], from: u64, to: u64) -> str {
+    let piece = std.bytes.Bytes.with_capacity(to - from)
+    let i = from
+    while i < to {
+        let c = b[i]
+        let size = if c < 0x80 { 1 } else { utf8_rune_size(b, i) }
+        if size == 0 || i + size > to {
+            piece.push_byte(0x1a)
+            i += 1
+        } else {
+            piece.push_bytes(b[i..i + size])
+            i += size
+        }
+    }
+    piece.to_str() ?? ""
+}
+
+priv fn redact_source_match(r: Replacer, mut m: ReportMatch) {
+    let masked_value = r.apply(m.value)
+    m.full = r.apply(m.full)
+    let line = replace_match_line(m.line, m.value, masked_value, m.value_offset, r)
+    m.line = line.line
+    m.value_offset = line.value_offset
+    m.context = r.apply(m.context)
+}
+
+/// `RedactSourceText` (`report/finding.go:247-275`, SPEC §6.4 stage 1): the scanner's mask for
+/// the findings of one scanned text when redaction is on. With at least two findings, or any
+/// `suppressed` values (dropped by confidence, ignore or ignored required components), every
+/// value and capture of them all is masked in each finding's and component's `full`, `line` and
+/// `context`. Values and captures stay as they are; `redacted_copy` masks them at output.
+pub fn redact_source_text(mut findings: Vec<ReportFinding>, percent: u64, suppressed: Vec<str>) {
+    if findings.len() == 0 || (findings.len() < 2 && suppressed.len() == 0) {
+        return
+    }
+    let secrets = suppressed.clone()
+    for f in findings {
+        for v in credential_values(f) {
+            secrets.push(v.clone())
+        }
+    }
+    let ordered = secrets_for_redaction(secrets)
+    if ordered.len() == 0 {
+        return
+    }
+    let r = secret_replacer(ordered, percent)
+    for f in mut findings {
+        redact_source_match(r, mut f.matched)
+        for set in mut f.component_sets {
+            for c in mut set.components {
+                redact_source_match(r, mut c.matched)
+            }
+        }
+    }
+}
+
+/// `RedactSourceMetadata` (`report/finding.go:217-238`): mask attributes and paths of the
+/// findings of one input with all of their values and captures plus `suppressed`.
+pub fn redact_source_metadata(mut findings: Vec<ReportFinding>, percent: u64, suppressed: Vec<str>) {
+    if findings.len() == 0 {
+        return
+    }
+    let secrets = suppressed.clone()
+    for f in findings {
+        for v in credential_values(f) {
+            secrets.push(v.clone())
+        }
+    }
+    let r = secret_replacer(secrets_for_redaction(secrets), percent)
+    for f in mut findings {
+        f.attributes = redact_pairs(r, f.attributes)
+        f.location.path = r.apply(f.location.path)
+        for set in mut f.component_sets {
+            for c in mut set.components {
+                c.location.path = r.apply(c.location.path)
+            }
+        }
+    }
+}
+
+/// `Finding.RedactedCopy(percent)`: the finding with its values, captures and every component's
+/// masked wherever they occur in its text fields. `fingerprint` and `entropy` keep their values.
+/// `percent` is 1..100; the collector skips redaction at 0.
+pub fn redacted_copy(f: ReportFinding, percent: u64) -> ReportFinding {
+    let r = secret_replacer(secrets_for_redaction(credential_values(f)), percent)
+    let sets: Vec<ComponentSet> = []
+    for set in f.component_sets {
+        let comps: Vec<ComponentFinding> = []
+        for c in set.components {
+            comps.push(ComponentFinding {
+                rule_hash: c.rule_hash.clone(),
+                rule_id: r.apply(c.rule_id),
+                optional: c.optional,
+                matched: redact_match(r, c.matched),
+                location: ReportLocation {
+                    path: r.apply(c.location.path),
+                    start_line: c.location.start_line,
+                    end_line: c.location.end_line,
+                    start_column: c.location.start_column,
+                    end_column: c.location.end_column,
+                },
+                encodings: c.encodings.clone(),
+                decode_depth: c.decode_depth,
+            })
+        }
+        sets.push(ComponentSet { components: comps })
+    }
+    let tags: Vec<str> = []
+    for t in f.tags {
+        tags.push(r.apply(t))
+    }
+    ReportFinding {
+        rule_id: r.apply(f.rule_id),
+        rule_hash: f.rule_hash.clone(),
+        description: r.apply(f.description),
+        confidence: r.apply(f.confidence),
+        encodings: f.encodings.clone(),
+        decode_depth: f.decode_depth,
+        matched: redact_match(r, f.matched),
+        attributes: redact_pairs(r, f.attributes),
+        location: ReportLocation {
+            path: r.apply(f.location.path),
+            start_line: f.location.start_line,
+            end_line: f.location.end_line,
+            start_column: f.location.start_column,
+            end_column: f.location.end_column,
+        },
+        component_sets: sets,
+        component_sets_truncated: f.component_sets_truncated,
+        tags: tags,
+    }
+}

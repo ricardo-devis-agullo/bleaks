@@ -1,0 +1,47 @@
+┌─plain──○
+│
+│ 1 │ plain_GITGITGITG
+│   │ ^^^^^^^^^^^^^^^^
+│
+│   path ...... g.txt
+│ attributes:
+│   git.author_email ......... ann&dev@example.com
+│   git.author_name .......... Ann Dev
+│   git.blob_sha ............. 6e7e1004947ace9429ff394cd4581a289c5a5b95
+│   git.committer_date ....... 2024-01-02T02:04:05Z
+│   git.committer_email ...... ann&dev@example.com
+│   git.committer_name ....... Ann Dev
+│   git.date ................. 2024-01-02T02:04:05Z
+│   git.message .............. first line <subject>...
+│   git.platform ............. github
+│   git.remote_url ........... https://github.com/example/repo
+│   git.sha .................. e9a161f22653bec588fa475dbf4729cd39d283b7
+│   resource ................. git.patch_content
+│   url ...................... https://github.com/example/repo/blob/e9a161f22653bec588fa475dbf4729cd39d283b7/g.txt#L1
+└○
+
+
+┌─tok──○
+│
+│ 2 │ SECRET=gitsecret
+│   │        ^^^^^^^^^
+│
+│   path ............ g.txt
+│   confidence ...... HIGH
+│ attributes:
+│   git.author_email ......... ann&dev@example.com
+│   git.author_name .......... Ann Dev
+│   git.blob_sha ............. afdcf908a348f9c41808120e6e052374f9c1aeee
+│   git.committer_date ....... 2024-02-02T03:04:05Z
+│   git.committer_email ...... ann&dev@example.com
+│   git.committer_name ....... Ann Dev
+│   git.date ................. 2024-02-02T03:04:05Z
+│   git.message .............. single
+│   git.platform ............. github
+│   git.remote_url ........... https://github.com/example/repo
+│   git.sha .................. a608fe93a539e49bdf30c2f8a6ed3353fab0cb09
+│   resource ................. git.patch_content
+│   url ...................... https://github.com/example/repo/blob/a608fe93a539e49bdf30c2f8a6ed3353fab0cb09/g.txt#L2
+└○
+
+

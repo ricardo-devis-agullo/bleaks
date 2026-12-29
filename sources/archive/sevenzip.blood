@@ -1,0 +1,751 @@
+namespace bleaks.sources.archive
+
+// 7z archives as bodgit/sevenzip v1.6.2 reads them for mholt/archives: signature and
+// start header, plain or LZMA-encoded headers, folders whose coders form a chain of
+// one-in/one-out coders (copy, LZMA, LZMA2, Delta, BCJ x86, deflate, bzip2, zstd, lz4),
+// and the file list. AES, BCJ2, PPMd and Brotli coders give Status.Unsupported.
+
+priv struct Cur {
+    pos: u64
+    end: u64
+    bad: bool = false
+}
+
+priv fn Cur.byte(mut c: Cur, d: [u8]) -> u64 {
+    if c.pos >= c.end {
+        c.bad = true
+        return 0
+    }
+    let b = d[c.pos].to_u64()
+    c.pos += 1
+    b
+}
+
+/// 7z's variable-length number: leading one bits of the first byte count extra bytes.
+priv fn Cur.num(mut c: Cur, d: [u8]) -> u64 {
+    let first = c.byte(d)
+    let mask: u64 = 0x80
+    let v: u64 = 0
+    for i in 0..8u64 {
+        if first & mask == 0 {
+            return v | ((first & (mask - 1)) << (8 * i))
+        }
+        v |= c.byte(d) << (8 * i)
+        mask = mask >> 1
+    }
+    v
+}
+
+priv fn Cur.skip(mut c: Cur, n: u64) {
+    if n > c.end - c.pos {
+        c.bad = true
+        c.pos = c.end
+        return
+    }
+    c.pos += n
+}
+
+priv fn Cur.bools(mut c: Cur, d: [u8], n: u64) -> Vec<bool> {
+    let out: Vec<bool> = []
+    let b: u64 = 0
+    let mask: u64 = 0
+    for _ in 0..n {
+        if c.bad {
+            break
+        }
+        if mask == 0 {
+            b = c.byte(d)
+            mask = 0x80
+        }
+        out.push(b & mask != 0)
+        mask = mask >> 1
+    }
+    out
+}
+
+priv fn Cur.optional_bools(mut c: Cur, d: [u8], n: u64) -> Vec<bool> {
+    if c.byte(d) == 0 {
+        return c.bools(d, n)
+    }
+    Vec.filled(n, true)
+}
+
+priv fn Cur.digests(mut c: Cur, d: [u8], n: u64) -> Vec<bool> {
+    let defined = c.optional_bools(d, n)
+    for x in defined {
+        if x {
+            c.skip(4)
+        }
+    }
+    defined
+}
+
+priv struct Coder {
+    id: Vec<u8>
+    num_in: u64
+    num_out: u64
+    props: Vec<u8>
+}
+
+priv struct Folder {
+    coders: Vec<Coder> = []
+    binds: Vec<(u64, u64)> = []
+    packed: Vec<u64> = []
+    unpack_sizes: Vec<u64> = []
+    has_crc: bool = false
+}
+
+priv struct Streams {
+    pack_pos: u64 = 0
+    pack_sizes: Vec<u64> = []
+    folders: Vec<Folder> = []
+    sub_counts: Vec<u64> = []
+    sub_sizes: Vec<u64> = []
+}
+
+priv struct SzFile {
+    name: str = ""
+    empty_stream: bool = false
+    attributes: u64 = 0
+}
+
+priv fn read_folder(mut c: Cur, d: [u8]) -> Folder {
+    let f = Folder {}
+    let n = c.num(d)
+    if n == 0 || n > 64 {
+        c.bad = true
+        return f
+    }
+    let total_in: u64 = 0
+    let total_out: u64 = 0
+    for _ in 0..n {
+        let flag = c.byte(d)
+        if flag & 0x80 != 0 {
+            c.bad = true
+            return f
+        }
+        let id: Vec<u8> = []
+        for _ in 0..(flag & 0x0F) {
+            id.push(c.byte(d).to_u8())
+        }
+        let num_in: u64 = 1
+        let num_out: u64 = 1
+        if flag & 0x10 != 0 {
+            num_in = c.num(d)
+            num_out = c.num(d)
+            if num_in > 64 || num_out > 64 {
+                c.bad = true
+                return f
+            }
+        }
+        let props: Vec<u8> = []
+        if flag & 0x20 != 0 {
+            let ps = c.num(d)
+            if ps > c.end - c.pos {
+                c.bad = true
+                return f
+            }
+            for _ in 0..ps {
+                props.push(c.byte(d).to_u8())
+            }
+        }
+        total_in += num_in
+        total_out += num_out
+        f.coders.push(Coder { id, num_in, num_out, props })
+    }
+    if total_out == 0 {
+        c.bad = true
+        return f
+    }
+    for _ in 0..total_out - 1 {
+        let i = c.num(d)
+        let o = c.num(d)
+        f.binds.push((i, o))
+    }
+    if total_in < f.binds.len() + 1 {
+        c.bad = true
+        return f
+    }
+    let n_packed = total_in - f.binds.len()
+    if n_packed == 1 {
+        for i in 0..total_in {
+            let bound = false
+            for b in f.binds {
+                if b.0 == i {
+                    bound = true
+                }
+            }
+            if !bound {
+                f.packed.push(i)
+                break
+            }
+        }
+    } else {
+        for _ in 0..n_packed {
+            f.packed.push(c.num(d))
+        }
+    }
+    f
+}
+
+priv fn read_streams(mut c: Cur, d: [u8]) -> Streams {
+    let s = Streams {}
+    let id = c.byte(d)
+    if id == 0x06 {
+        s.pack_pos = c.num(d)
+        let n = c.num(d)
+        if n > c.end {
+            c.bad = true
+            return s
+        }
+        id = c.byte(d)
+        if id == 0x09 {
+            for _ in 0..n {
+                s.pack_sizes.push(c.num(d))
+            }
+            id = c.byte(d)
+        }
+        if id == 0x0A {
+            let _ = c.digests(d, n)
+            id = c.byte(d)
+        }
+        if id != 0 {
+            c.bad = true
+            return s
+        }
+        id = c.byte(d)
+    }
+    if id == 0x07 {
+        if c.byte(d) != 0x0B {
+            c.bad = true
+            return s
+        }
+        let nf = c.num(d)
+        if nf > c.end || c.byte(d) != 0 {
+            c.bad = true
+            return s
+        }
+        for _ in 0..nf {
+            if c.bad {
+                return s
+            }
+            s.folders.push(read_folder(mut c, d))
+        }
+        if c.byte(d) != 0x0C {
+            c.bad = true
+            return s
+        }
+        for i in 0..s.folders.len() {
+            let outs: u64 = 0
+            for k in s.folders[i].coders {
+                outs += k.num_out
+            }
+            let sizes: Vec<u64> = []
+            for _ in 0..outs {
+                sizes.push(c.num(d))
+            }
+            s.folders[i].unpack_sizes = sizes
+        }
+        id = c.byte(d)
+        if id == 0x0A {
+            let defined = c.digests(d, nf)
+            for i in 0..defined.len() {
+                s.folders[i].has_crc = defined[i]
+            }
+            id = c.byte(d)
+        }
+        if id != 0 {
+            c.bad = true
+            return s
+        }
+        id = c.byte(d)
+    }
+    for _ in 0..s.folders.len() {
+        s.sub_counts.push(1)
+    }
+    if id == 0x08 {
+        id = c.byte(d)
+        if id == 0x0D {
+            for i in 0..s.folders.len() {
+                s.sub_counts[i] = c.num(d)
+            }
+            id = c.byte(d)
+        }
+        let have_sizes = id == 0x09
+        for i in 0..s.folders.len() {
+            let n = s.sub_counts[i]
+            if n == 0 {
+                continue
+            }
+            let total = folder_size(s.folders[i])
+            let sum: u64 = 0
+            if have_sizes {
+                for _ in 0..n - 1 {
+                    let sz = c.num(d)
+                    s.sub_sizes.push(sz)
+                    sum += sz
+                }
+            } else if n > 1 {
+                c.bad = true
+                return s
+            }
+            if sum > total {
+                c.bad = true
+                return s
+            }
+            s.sub_sizes.push(total - sum)
+        }
+        if have_sizes {
+            id = c.byte(d)
+        }
+        if id == 0x0A {
+            let unknown: u64 = 0
+            for i in 0..s.folders.len() {
+                if !(s.sub_counts[i] == 1 && s.folders[i].has_crc) {
+                    unknown += s.sub_counts[i]
+                }
+            }
+            let _ = c.digests(d, unknown)
+            id = c.byte(d)
+        }
+        if id != 0 {
+            c.bad = true
+            return s
+        }
+        id = c.byte(d)
+    } else {
+        for f in s.folders {
+            s.sub_sizes.push(folder_size(f))
+        }
+    }
+    if id != 0 {
+        c.bad = true
+    }
+    s
+}
+
+/// The unpack size of the folder's main (unbound) output stream.
+priv fn folder_size(f: Folder) -> u64 {
+    for i in 0..f.unpack_sizes.len() {
+        let bound = false
+        for b in f.binds {
+            if b.1 == i {
+                bound = true
+            }
+        }
+        if !bound {
+            return f.unpack_sizes[i]
+        }
+    }
+    0
+}
+
+priv fn read_files(mut c: Cur, d: [u8]) -> Vec<SzFile> {
+    let n = c.num(d)
+    if n > c.end {
+        c.bad = true
+        return []
+    }
+    let files: Vec<SzFile> = []
+    for _ in 0..n {
+        files.push(SzFile {})
+    }
+    loop {
+        let prop = c.byte(d)
+        if prop == 0 || c.bad {
+            break
+        }
+        let len = c.num(d)
+        if len > c.end - c.pos {
+            c.bad = true
+            break
+        }
+        let next = c.pos + len
+        if prop == 0x0E {
+            let empty = c.bools(d, n)
+            for i in 0..empty.len() {
+                files[i].empty_stream = empty[i]
+            }
+        } else if prop == 0x11 {
+            if c.byte(d) != 0 {
+                c.bad = true
+                break
+            }
+            let i: u64 = 0
+            let units: Vec<u64> = []
+            while c.pos + 1 < next {
+                let u = d[c.pos].to_u64() | (d[c.pos + 1].to_u64() << 8)
+                c.pos += 2
+                if u == 0 {
+                    if i < files.len() {
+                        files[i].name = utf16_to_str(units)
+                    }
+                    units.clear()
+                    i += 1
+                } else {
+                    units.push(u)
+                }
+            }
+        } else if prop == 0x15 {
+            let defined = c.optional_bools(d, n)
+            if c.byte(d) != 0 {
+                c.bad = true
+                break
+            }
+            for i in 0..defined.len() {
+                if defined[i] {
+                    let a = c.byte(d) | (c.byte(d) << 8) | (c.byte(d) << 16) | (c.byte(d) << 24)
+                    files[i].attributes = a
+                }
+            }
+        } else if prop == 0x0F || prop == 0x12 || prop == 0x13 || prop == 0x14 || prop == 0x19 {
+            // empty-file flags, times and padding do not change what is scanned
+        } else {
+            c.bad = true
+            break
+        }
+        c.pos = next
+    }
+    files
+}
+
+priv fn utf16_to_str(units: Vec<u64>) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        i += 1
+        let cp = u
+        if u >= 0xD800 && u < 0xDC00 && i < units.len() && units[i] >= 0xDC00 && units[i] < 0xE000 {
+            cp = 0x10000 + ((u - 0xD800) << 10) + (units[i] - 0xDC00)
+            i += 1
+        } else if u >= 0xD800 && u < 0xE000 {
+            cp = 0xFFFD
+        }
+        if cp < 0x80 {
+            b.push_byte(cp.to_u8())
+        } else if cp < 0x800 {
+            b.push_byte((0xC0 | (cp >> 6)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else if cp < 0x10000 {
+            b.push_byte((0xE0 | (cp >> 12)).to_u8())
+            b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        } else {
+            b.push_byte((0xF0 | (cp >> 18)).to_u8())
+            b.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+            b.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+            b.push_byte((0x80 | (cp & 0x3F)).to_u8())
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn id_is(id: Vec<u8>, want: [u8]) -> bool {
+    if id.len() != want.len() {
+        return false
+    }
+    for i in 0..id.len() {
+        if id[i] != want[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Run one coder over `input`, producing `size` bytes.
+priv fn run_coder(k: Coder, input: [u8], size: u64) -> Content {
+    let id = k.id.clone()
+    if id_is(id, [0x00]) {
+        let n = std.num.min(size, input.len())
+        return Content { data: std.slice.to_vec(input[0..n]), status: if n < size { .Truncated } else { .Ok } }
+    }
+    if id_is(id, [0x21]) {
+        if k.props.len() < 1 || k.props[0] > 40 {
+            return Content { data: [], status: .Corrupt }
+        }
+        let b = k.props[0].to_u64()
+        let dict = if b == 40 { 0xFFFFFFFF } else { (2 | (b & 1)) << (b / 2 + 11) }
+        let out: Vec<u8> = Vec.with_capacity(std.num.min(size, 1 << 28))
+        let (st, _) = lzma2_decode(input, 0, dict, mut out)
+        return Content { data: out, status: st }
+    }
+    if id_is(id, [0x03, 0x01, 0x01]) {
+        if k.props.len() < 5 {
+            return Content { data: [], status: .Corrupt }
+        }
+        return lzma1_decode(input, k.props[0].to_u64(), std.num.max(rd_le32(k.props, 1), 4096), size)
+    }
+    if id_is(id, [0x03]) {
+        let dist = if k.props.len() > 0 { k.props[0].to_u64() + 1 } else { 1 }
+        let out = std.slice.to_vec(input[0..std.num.min(size, input.len())])
+        delta_decode(mut out, 0, dist)
+        return Content { data: out, status: .Ok }
+    }
+    if id_is(id, [0x03, 0x03, 0x01, 0x03]) {
+        let out = std.slice.to_vec(input[0..std.num.min(size, input.len())])
+        bcj_x86_decode(mut out)
+        return Content { data: out, status: .Ok }
+    }
+    if id_is(id, [0x04, 0x01, 0x08]) {
+        return inflate_stream(input)
+    }
+    if id_is(id, [0x04, 0x02, 0x02]) {
+        return decode_bzip2(input)
+    }
+    if id_is(id, [0x04, 0xF7, 0x11, 0x01]) {
+        return decode_zstd(input)
+    }
+    if id_is(id, [0x04, 0xF7, 0x11, 0x04]) {
+        return decode_lz4(input)
+    }
+    Content { data: [], status: .Unsupported }
+}
+
+/// Decode folder `fi` whose first packed stream is pack stream `pack_index`.
+priv fn decode_folder(data: [u8], s: Streams, fi: u64, pack_index: u64) -> Content {
+    let f = s.folders[fi].clone()
+    if f.packed.len() != 1 {
+        return Content { data: [], status: .Unsupported }
+    }
+    for k in f.coders {
+        if k.num_in != 1 || k.num_out != 1 {
+            return Content { data: [], status: .Unsupported }
+        }
+    }
+    let start: u64 = 32 + s.pack_pos
+    for i in 0..pack_index {
+        start += s.pack_sizes.get_cloned(i) ?? 0
+    }
+    let psize = s.pack_sizes.get_cloned(pack_index) ?? 0
+    if start > data.len() {
+        return Content { data: [], status: .Truncated }
+    }
+    let end = if data.len() - start < psize { data.len() } else { start + psize }
+    let cur = f.packed[0]
+    if cur >= f.coders.len() {
+        return Content { data: [], status: .Corrupt }
+    }
+    let content = run_coder(f.coders[cur], data[start..end], f.unpack_sizes.get_cloned(cur) ?? 0)
+    if end - start < psize && content.status is .Ok {
+        content.status = .Truncated
+    }
+    let steps: u64 = 0
+    loop {
+        let next: Option<u64> = .None
+        for b in f.binds {
+            if b.1 == cur {
+                next = .Some(b.0)
+            }
+        }
+        let .Some(n) = next else { break }
+        steps += 1
+        if n >= f.coders.len() || steps > f.coders.len() || !(content.status is .Ok) {
+            if content.status is .Ok {
+                content.status = .Corrupt
+            }
+            break
+        }
+        content = run_coder(f.coders[n], content.data, f.unpack_sizes.get_cloned(n) ?? 0)
+        cur = n
+    }
+    content
+}
+
+/// One regular 7z entry: its inner name and content.
+pub struct SzEntry {
+    pub name: str
+    pub content: Content
+}
+
+/// Read a 7z archive. None when bodgit's `NewReader` would fail.
+pub fn sevenzip_entries(data: [u8]) -> Option<Vec<SzEntry>> {
+    if data.len() < 32 || match_archive_header(data) != .Some(.SevenZip) {
+        return .None
+    }
+    if std.hash.crc32(data[12..32]).to_u64() != rd_le32(data, 8) {
+        return .None
+    }
+    let next_off = rd_le32(data, 12) | (rd_le32(data, 16) << 32)
+    let next_size = rd_le32(data, 20) | (rd_le32(data, 24) << 32)
+    if next_off > data.len() || data.len() - 32 < next_off || data.len() - 32 - next_off < next_size {
+        return .None
+    }
+    let hstart = 32 + next_off
+    let hend = hstart + next_size
+    if std.hash.crc32(data[hstart..hend]).to_u64() != rd_le32(data, 28) {
+        return .None
+    }
+    let header: Vec<u8> = std.slice.to_vec(data[hstart..hend])
+    let c = Cur { pos: 0, end: header.len() }
+    let id = c.byte(header)
+    if id == 0x17 {
+        let s = read_streams(mut c, header)
+        if c.bad || c.pos != c.end || s.folders.len() != 1 {
+            return .None
+        }
+        let dec = decode_folder(data, s, 0, 0)
+        if !(dec.status is .Ok) {
+            return .None
+        }
+        header = dec.data
+        c = Cur { pos: 0, end: header.len() }
+        id = c.byte(header)
+    }
+    if id != 0x01 {
+        return .None
+    }
+    let streams = Streams {}
+    let files: Vec<SzFile> = []
+    id = c.byte(header)
+    if id == 0x02 || id == 0x03 {
+        return .None
+    }
+    if id == 0x04 {
+        streams = read_streams(mut c, header)
+        id = c.byte(header)
+    }
+    if id == 0x05 {
+        files = read_files(mut c, header)
+        id = c.byte(header)
+    }
+    if c.bad || id != 0 {
+        return .None
+    }
+    // Pack stream index of each folder.
+    let pack_index: Vec<u64> = []
+    let pi: u64 = 0
+    for f in streams.folders {
+        pack_index.push(pi)
+        pi += f.packed.len()
+    }
+    let decoded: Vec<Content> = []
+    let done: Vec<bool> = []
+    for _ in 0..streams.folders.len() {
+        decoded.push(Content { data: [], status: .Ok })
+        done.push(false)
+    }
+    let out: Vec<SzEntry> = []
+    let folder: u64 = 0
+    let in_folder: u64 = 0
+    let offset: u64 = 0
+    let sub: u64 = 0
+    for f in files {
+        let kind = sz_mode_kind(f.attributes)
+        if f.empty_stream {
+            if kind == 0 {
+                out.push(SzEntry { name: f.name.clone(), content: Content { data: [], status: .Ok } })
+            }
+            continue
+        }
+        while folder < streams.folders.len() && in_folder >= streams.sub_counts[folder] {
+            folder += 1
+            in_folder = 0
+            offset = 0
+        }
+        if folder >= streams.folders.len() || sub >= streams.sub_sizes.len() {
+            return .Some(out)
+        }
+        let size = streams.sub_sizes[sub]
+        sub += 1
+        in_folder += 1
+        let start = offset
+        offset += size
+        if kind != 0 {
+            continue
+        }
+        if !done[folder] {
+            decoded[folder] = decode_folder(data, streams, folder, pack_index[folder])
+            done[folder] = true
+        }
+        let fd = decoded[folder].data.len()
+        let a = std.num.min(start, fd)
+        let b = std.num.min(start + size, fd)
+        let st = decoded[folder].status
+        let status = if b - a == size { Status.Ok } else if st is .Ok { Status.Truncated } else { st }
+        out.push(SzEntry { name: f.name.clone(), content: Content { data: decoded[folder].data.slice(a, b), status } })
+    }
+    .Some(out)
+}
+
+/// `FileHeader.Mode()`: 0 regular, 1 directory, 2 symlink, 3 other irregular.
+priv fn sz_mode_kind(attrs: u64) -> u8 {
+    if attrs & 0xF0000000 != 0 {
+        let m = (attrs >> 16) & 0xF000
+        if m == 0x4000 {
+            return 1
+        }
+        if m == 0xA000 {
+            return 2
+        }
+        if m == 0x6000 || m == 0x2000 || m == 0x1000 || m == 0xC000 {
+            return 3
+        }
+        return 0
+    }
+    if attrs & 0x10 != 0 { 1 } else { 0 }
+}
+
+/// The x86 BCJ filter's decoder (XZ Embedded `bcj_x86`), over a whole buffer at offset 0.
+pub fn bcj_x86_decode(mut buf: Vec<u8>) {
+    if buf.len() <= 4 {
+        return
+    }
+    let allowed = [true, true, true, false, true, false, false, false]
+    let bit_num: [u64; 8] = [0, 1, 2, 2, 3, 3, 3, 3]
+    let size = buf.len() - 4
+    let prev_pos: u64 = std.u64.MAX
+    let prev_mask: u64 = 0
+    let i: u64 = 0
+    while i < size {
+        if buf[i] & 0xFE != 0xE8 {
+            i += 1
+            continue
+        }
+        let gap = if prev_pos == std.u64.MAX { std.u64.MAX } else { i - prev_pos }
+        if gap > 3 {
+            prev_mask = 0
+        } else {
+            prev_mask = (prev_mask << (gap - 1)) & 7
+            if prev_mask != 0 {
+                let b = buf[i + 4 - bit_num[prev_mask]]
+                if !allowed[prev_mask] || b == 0 || b == 0xFF {
+                    prev_pos = i
+                    prev_mask = (prev_mask << 1) | 1
+                    i += 1
+                    continue
+                }
+            }
+        }
+        prev_pos = i
+        let b4 = buf[i + 4]
+        if b4 == 0 || b4 == 0xFF {
+            let src = buf[i + 1].to_u64() | (buf[i + 2].to_u64() << 8) | (buf[i + 3].to_u64() << 16) | (b4.to_u64() << 24)
+            let dest: u64 = 0
+            loop {
+                dest = (src + 0x100000000 - ((i + 5) & 0xFFFFFFFF)) & 0xFFFFFFFF
+                if prev_mask == 0 {
+                    break
+                }
+                let j = bit_num[prev_mask] * 8
+                let b = (dest >> (24 - j)) & 0xFF
+                if !(b == 0 || b == 0xFF) {
+                    break
+                }
+                src = dest ^ ((1 << (32 - j)) - 1)
+            }
+            dest = dest & 0x01FFFFFF
+            if dest & 0x01000000 != 0 {
+                dest = dest | 0xFE000000
+            }
+            buf[i + 1] = (dest & 0xFF).to_u8()
+            buf[i + 2] = ((dest >> 8) & 0xFF).to_u8()
+            buf[i + 3] = ((dest >> 16) & 0xFF).to_u8()
+            buf[i + 4] = ((dest >> 24) & 0xFF).to_u8()
+            i += 5
+        } else {
+            prev_mask = (prev_mask << 1) | 1
+            i += 1
+        }
+    }
+}

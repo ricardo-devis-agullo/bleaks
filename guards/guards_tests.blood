@@ -1,0 +1,330 @@
+namespace bleaks.guards
+
+// Unit tests of the guards runtime. Expected values are worked out from the Go code each
+// function cites; guards/equivalence_tests.blood checks the whole table against betterleaks.
+
+priv fn bytes_plan(before: i64, after: i64) -> Plan {
+    Plan { before, before_newlines: 0, after, newlines: 0 }
+}
+
+priv fn line_plan(before_newlines: i64, newlines: i64) -> Plan {
+    Plan { before: -1, before_newlines, after: -1, newlines }
+}
+
+priv fn span(start: u64, end: u64) -> Span {
+    Span { start, end }
+}
+
+priv fn repeat(c: str, n: u64) -> str {
+    let s = ""
+    for _ in 0..n {
+        s.push(c)
+    }
+    s
+}
+
+/// The ASCII bytes of `chars`, with `a-z` ranges.
+priv fn set_of(chars: str) -> ByteSet {
+    let b: [u8] = chars
+    let s = ByteSet {}
+    let i: u64 = 0
+    while i < b.len() {
+        let lo = b[i]
+        let hi = lo
+        if i + 2 < b.len() && b[i + 1] == '-' {
+            hi = b[i + 2]
+            i += 2
+        }
+        for c in lo.to_u64()..=hi.to_u64() {
+            if c < 64 { s.lo = s.lo | (1u64 << c) } else { s.hi = s.hi | (1u64 << (c - 64)) }
+        }
+        i += 1
+    }
+    s
+}
+
+/// A guard DFA in table form: `class_of` gives the class of each listed byte (others are class
+/// 0), `rows[s][c]` the next state.
+priv fn dfa_of(class_of: Vec<(u8, u64)>, rows: Vec<Vec<u64>>, accept: Vec<bool>, start: u64) -> Dfa {
+    let classes = std.bytes.Bytes.new()
+    for b in 0..128 {
+        let c: u64 = 0
+        for e in class_of {
+            if e.0.to_u64() == b { c = e.1 }
+        }
+        classes.push_byte((48 + c).to_u8())
+    }
+    let next = std.bytes.Bytes.new()
+    for row in rows {
+        for v in row {
+            next.push_byte((48 + v / 64).to_u8())
+            next.push_byte((48 + v % 64).to_u8())
+        }
+    }
+    let acc = ""
+    for a in accept {
+        acc.push(if a { "1" } else { "0" })
+    }
+    Dfa { classes: classes.to_str() ?? "", stride: rows[0].len(), next: next.to_str() ?? "", accept: acc, start }
+}
+
+test "byte windows are padded, clamped and merged" {
+    let text = repeat("x", 100)
+    let t: [u8] = text
+    let w = Windows {}
+    w.add(t, 10, 14, bytes_plan(2, 3))
+    assert w.spans == [span(4, 21)]
+    w.add(t, 20, 22, bytes_plan(2, 3))
+    assert w.spans == [span(4, 29)]
+    w.add(t, 60, 62, bytes_plan(2, 3))
+    w.add(t, 97, 99, bytes_plan(2, 3))
+    assert w.spans == [span(4, 29), span(54, 69), span(91, 100)]
+    w.reset()
+    w.add(t, 0, 2, bytes_plan(2, 3))
+    assert w.spans == [span(0, 9)]
+}
+
+test "touching windows merge, separated ones do not" {
+    let text = repeat("x", 40)
+    let t: [u8] = text
+    let w = Windows {}
+    w.add(t, 10, 10, bytes_plan(0, 0))
+    w.add(t, 18, 18, bytes_plan(0, 0))
+    assert w.spans == [span(6, 22)]
+    w.add(t, 27, 27, bytes_plan(0, 0))
+    assert w.spans == [span(6, 22), span(23, 31)]
+}
+
+test "line windows reach the bounded number of lines" {
+    let text = "aaaaaaaa\nbbbbbbbb\ncc KEY cc\ndddddddd\neeeeeeee\nffffffff\n"
+    let t: [u8] = text
+    let w = Windows {}
+    w.add(t, 21, 24, line_plan(1, 1))
+    assert w.spans == [span(5, 41)]
+    let w2 = Windows {}
+    w2.add(t, 21, 24, line_plan(0, 0))
+    assert w2.spans == [span(14, 32)]
+    // A second hit on the same line reuses the cached line bounds.
+    w2.add(t, 24, 26, line_plan(0, 0))
+    assert w2.spans == [span(14, 32)]
+    // Without enough lines before or after, the window runs to the fragment's edges.
+    let w3 = Windows {}
+    w3.add(t, 21, 24, line_plan(5, 9))
+    assert w3.spans == [span(0, 55)]
+}
+
+test "windows widen to UTF-8 rune boundaries" {
+    let text = "aaaaa\u{e9}bbbbKEYccc\u{e9}zz"
+    let t: [u8] = text
+    let w = Windows {}
+    w.add(t, 11, 14, bytes_plan(1, 0))
+    assert w.spans == [span(5, 19)]
+}
+
+test "more than 256 windows search the whole fragment" {
+    let text = repeat("x", 3000)
+    let t: [u8] = text
+    let w = Windows {}
+    for i in 1..=256 {
+        w.add(t, 10 * i, 10 * i + 1, bytes_plan(0, 0))
+    }
+    assert w.spans.len() == 256
+    w.add(t, 2570, 2571, bytes_plan(0, 0))
+    assert w.spans == [span(0, 3000)]
+    w.add(t, 2990, 2991, bytes_plan(0, 0))
+    assert w.spans == [span(0, 3000)]
+}
+
+test "assignment guard needs an operator after identifier and padding bytes" {
+    let g = AssignGuard { identifier: set_of("a-z_"), identifier_max: 3, padding: set_of(" \t"), padding_max: 2, operator: set_of("=:") }
+    let ok = "key_ab = x"
+    assert g.possible(ok, 3)
+    let too_long = "keyabcd=1"
+    assert !g.possible(too_long, 3)
+    let padded = "key \t:1"
+    assert g.possible(padded, 3)
+    let wide = "key   =1"
+    assert !g.possible(wide, 3)
+    let unicode = "key\u{e9}"
+    assert g.possible(unicode, 3)
+    let at_end = "key_"
+    assert !g.possible(at_end, 3)
+}
+
+test "guard DFAs walk forward and backward, accepting non-ASCII and long contexts" {
+    // States: 0 dead, 1 start, 2 accept. `=` moves from start to accept; `a` loops on start.
+    let d = dfa_of([('=', 1u64), ('a', 2u64)], [[0u64, 0, 0], [0u64, 2, 1], [2u64, 2, 2]], [false, false, true], 1)
+    assert d.forward("x=", 1)
+    assert d.forward("xaaa=y", 1)
+    assert !d.forward("xb", 1)
+    assert !d.forward("xaa", 1)
+    assert d.forward("x\u{e9}", 1)
+    let long = "x"
+    long.push(repeat("a", 600))
+    assert d.forward(long, 1)
+    assert d.backward("=aaK", 3)
+    assert !d.backward("aaK", 2)
+    assert !d.backward("baK", 2)
+    assert d.backward("\u{e9}aK", 3)
+    let before = repeat("a", 600)
+    assert d.backward(before, 600)
+}
+
+test "required literals are found ignoring ASCII case" {
+    assert contains_fold_ascii("my Api_Key here", "api_key")
+    assert !contains_fold_ascii("my api-key here", "api_key")
+    assert contains_fold_ascii("x SeCrEt", "secret")
+    assert !contains_fold_ascii("x secre", "secret")
+    // A non-ASCII byte could be the fold of `s` or `k`.
+    assert contains_fold_ascii("x \u{17f}ecret", "secret")
+    assert contains_fold_ascii("x api_\u{212a}ey", "api_key")
+    assert !contains_fold_ascii("x \u{e9}", "token")
+    assert contains_fold_ascii("anything", "")
+}
+
+test "requirements check the byte, exact and folded literals" {
+    let r = Rule { id: "r", required_byte: ':', required_exact: ["AB"], required_folded: ["xy"] }
+    assert requirements(r, "AB: Xy")
+    assert !requirements(r, "AB Xy")
+    assert !requirements(r, "ab: Xy")
+    assert !requirements(r, "AB: X")
+}
+
+test "a hit's folded text must be one of its branch words" {
+    assert matches_word(["key"], "a KEY b", 2, 5)
+    assert !matches_word(["key"], "a KEX b", 2, 5)
+    assert matches_word(["secret"], "\u{17f}ecret", 0, 7)
+    assert matches_word(["kid"], "\u{212a}id", 0, 5)
+    assert matches_word([], "anything", 0, 3)
+    // Other non-ASCII text, or more than 64 folded bytes, is accepted.
+    assert matches_word(["key"], "k\u{e9}y", 0, 4)
+    let long = repeat("k", 65)
+    assert matches_word(["key"], long, 0, 65)
+}
+
+test "keyword hits come in end order, longer patterns first" {
+    let m = Matcher.build(["api", "api_key", "key", "pi_key", "z\u{e9}"])
+    let hits: Vec<Hit> = []
+    m.visit("an API_KEY, key", mut hits)
+    assert hits == [
+        Hit { pattern: 0, start: 3, end: 6 },
+        Hit { pattern: 1, start: 3, end: 10 },
+        Hit { pattern: 3, start: 4, end: 10 },
+        Hit { pattern: 2, start: 7, end: 10 },
+        Hit { pattern: 2, start: 12, end: 15 },
+    ]
+    m.visit("z\u{e9}", mut hits)
+    assert hits.is_empty()
+    // `ſ` and `K` read as `s` and `k`; offsets stay in the original text.
+    let m2 = Matcher.build(["key", "secret"])
+    m2.visit("\u{e9}\u{17f}ecret \u{212a}EY", mut hits)
+    assert hits == [Hit { pattern: 1, start: 2, end: 9 }, Hit { pattern: 0, start: 10, end: 15 }]
+}
+
+priv fn one_branch(move patterns: Vec<u32>, after: Option<u32>, plan: Option<Plan>, has_plans: bool) -> ContextGuard {
+    ContextGuard { has_plans, branches: [Branch { words: [], patterns, before: .None, after, plan }] }
+}
+
+test "context guards add the accepting branch's window or the fallback" {
+    // DFA 0 accepts text starting with `=`.
+    let eq = dfa_of([('=', 1u64)], [[0u64, 0], [0u64, 2], [2u64, 2]], [false, false, true], 1)
+    let t = Table.new(["key"], [], [eq])
+    let text = "xxxxxxxxxx key=1 xxxxxxxxxx key 2 xxxxxxxx"
+    let b: [u8] = text
+    let g = one_branch([0u32], .Some(0), .Some(bytes_plan(0, 2)), true)
+    let w = Windows {}
+    assert t.context_add(g, 0, b, 11, 14, mut w, .None)
+    assert !t.context_add(g, 0, b, 28, 31, mut w, .None)
+    assert w.spans == [span(7, 20)]
+    // A branch only sees its own patterns.
+    assert !t.context_add(g, 1, b, 11, 14, mut w, .None)
+    // Without plans on every branch, every hit keeps the fallback window.
+    let g2 = one_branch([0u32], .Some(0), .None, false)
+    let w2 = Windows {}
+    assert !t.context_add(g2, 0, b, 28, 31, mut w2, .Some(bytes_plan(0, 0)))
+    assert w2.spans == [span(24, 35)]
+    assert t.context_possible(g2, b, 11, 14)
+    assert !t.context_possible(g2, b, 28, 31)
+}
+
+/// A table of hand-made rules over the patterns `key`, `tok_`, `token`.
+priv fn small_table() -> Table {
+    let eq = dfa_of([('=', 1u64)], [[0u64, 0], [0u64, 2], [2u64, 2]], [false, false, true], 1)
+    let rules: Vec<Rule> = [
+        // 0: windows around `key`, which must contain `=`.
+        Rule { id: "windowed", keywords: [0u32], span: .Some(bytes_plan(0, 4)), required_byte: '=' },
+        // 1: no keywords, literal guard `AKIA` with a plan.
+        Rule { id: "literal", literal: LiteralGuard { lit: "AKIA", plan: .Some(bytes_plan(0, 6)) } },
+        // 2: admitted by `token`, windows only from the anchor `tok_`.
+        Rule { id: "anchored", keywords: [2u32], anchors: [1u32], span: .Some(bytes_plan(0, 3)) },
+        // 3: assignment guard after `key`.
+        Rule { id: "assign", keywords: [0u32], guard: .Assign, assign: AssignGuard { operator: set_of("=") }, span: .Some(bytes_plan(0, 2)) },
+        // 4: context guard on `key` without a span: the whole fragment once a hit passes.
+        Rule { id: "context", keywords: [0u32], guard: .Context, context: one_branch([0u32], .Some(0), .None, false) },
+        // 5: path-only.
+        Rule { id: "path-only", keywords: [0u32], has_regex: false },
+        // 6: a component: never dispatched, searched whole when asked.
+        Rule { id: "component", skip_report: true, required_exact: ["zz"] },
+    ]
+    Table.new(["key", "tok_", "token"], move rules, [eq])
+}
+
+priv fn ranges_of(t: Table, id: str, text: str, sc: Scratch) -> Option<Vec<Span>> {
+    let out = Ranges {}
+    let ri = t.index(id) ?? 0
+    if t.ranges(ri, text, sc, mut out) { .Some(out.spans.clone()) } else { .None }
+}
+
+test "the dispatch admits rules and the search keeps windows that meet requirements" {
+    let t = small_table()
+    let sc = t.scratch()
+    let text = "aaaa key=1 aaaaaaaaaaaaaaaaaaaa key 2 aaaaaaaaaa AKIA123456 aaaaaaa"
+    t.prepare(text, mut sc)
+    assert sc.marked(0) && sc.marked(1) && !sc.marked(2) && sc.marked(3) && sc.marked(4)
+    // Both `key` windows exist, only the first contains `=`.
+    assert sc.windows(0) == [span(1, 16), span(28, 43)]
+    assert ranges_of(t, "windowed", text, sc) == .Some([span(1, 16)])
+    assert ranges_of(t, "literal", text, sc) == .Some([span(45, 63)])
+    assert ranges_of(t, "anchored", text, sc) == .None
+    // The rejected `key 2` hit adds no window for the assignment rule.
+    assert ranges_of(t, "assign", text, sc) == .Some([span(1, 14)])
+    assert ranges_of(t, "context", text, sc) == .Some([span(0, text.len())])
+    assert ranges_of(t, "path-only", text, sc) == .None
+    assert ranges_of(t, "component", text, sc) == .None
+    let out = Ranges {}
+    assert !t.search(t.index("component") ?? 0, text, [], mut out)
+    assert t.search(t.index("component") ?? 0, "a zz b", [], mut out) && out.spans == [span(0, 6)]
+}
+
+test "anchors place windows without admitting, and scratch resets between texts" {
+    let t = small_table()
+    let sc = t.scratch()
+    let text = "aaaaaaaaaaaaaaa token aaaaaaaaaaaaaaaaaaaaaaa tok_ab aaaaaaaaa"
+    t.prepare(text, mut sc)
+    assert sc.marked(2)
+    assert ranges_of(t, "anchored", text, sc) == .Some([span(42, 57)])
+    let only_anchor = "aaaaaaaa tok_ab aaaa"
+    t.prepare(only_anchor, mut sc)
+    assert !sc.marked(2) && !sc.marked(0)
+    assert ranges_of(t, "anchored", only_anchor, sc) == .None
+    // The literal rule has no keyword: a candidate on every text, skipped without `AKIA`.
+    assert sc.marked(1)
+    assert ranges_of(t, "literal", only_anchor, sc) == .None
+}
+
+test "the default table is betterleaks' analysis of its default rules" {
+    let t = default_table()
+    assert t.rules.len() == 506
+    assert t.patterns.len() == 566
+    let ri = t.index("github-pat") ?? 9999
+    assert ri < t.rules.len() && t.rules[ri].keywords.len() > 0
+    let sc = t.scratch()
+    let text = "nothing to see here\nconst token = \"ghp_000000000000000000000000000000000000\"\nmore text\n"
+    t.prepare(text, mut sc)
+    let out = Ranges {}
+    assert t.ranges(ri, text, sc, mut out)
+    assert out.spans.len() == 1 && out.spans[0].start <= 35 && out.spans[0].end >= 75
+    let plain = "nothing to see here\n"
+    t.prepare(plain, mut sc)
+    assert !t.ranges(ri, plain, sc, mut out)
+}

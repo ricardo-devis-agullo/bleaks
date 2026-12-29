@@ -1,0 +1,349 @@
+namespace bleaks.sources
+
+// The filesystem source (SPEC §2.2, §2.3, §5; `sources/filesystem/files.go`, `file.go`): walk a
+// target like betterleaks' walker, then read each regular file, expand archives and cut the
+// content into betterleaks' chunks.
+
+/// Walk and read settings (`filesystem.Files`).
+@derive(Copy)
+pub struct FsOptions {
+    pub follow_symlinks: bool = false
+    /// `--max-target-megabytes` × 10⁶; 0 is unlimited.
+    pub max_file_size: u64 = 0
+    pub max_archive_depth: u64 = 8
+}
+
+/// A file the walker yields: the path to read and report, and the link it was found through.
+pub struct WalkEntry {
+    pub path: str
+    pub symlink: str = ""
+}
+
+/// Go `filepath.Clean` for slash paths.
+pub fn go_clean(p: str) -> str {
+    if p.is_empty() {
+        return "."
+    }
+    let rooted = p.starts_with("/")
+    let parts: Vec<str> = []
+    for part in p.split("/") {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if parts.len() > 0 && parts[parts.len() - 1] != ".." {
+                let _ = parts.pop() ?? ""
+            } else if !rooted {
+                parts.push("..")
+            }
+            continue
+        }
+        parts.push(part.clone())
+    }
+    let body = std.text.join(parts, "/")
+    if rooted {
+        return "/$body"
+    }
+    if body.is_empty() { "." } else { body }
+}
+
+/// Go `filepath.Join(dir, name)` for a cleaned `dir` and a plain entry name.
+priv fn join_child(dir: str, name: str) -> str {
+    if dir == "/" { "/$name" } else { "$dir/$name" }
+}
+
+/// Start walking `root` (SPEC §2.2): visit the root itself. Every visited path, directories
+/// included, goes through the prefilter; a skipped directory is pruned. `skip(paths)` answers
+/// for a batch of paths (one directory's entries), so a caller can keep evaluation state per
+/// call. Files the root yields go to `r.files`; when the root is a directory to descend, its
+/// cleaned path is in `r.dirs`: list it, and every directory found, with `list_dir` (in any
+/// order, in parallel). Fails with the `lstat` error when `root` cannot be read at all, which
+/// makes the scan incomplete.
+pub fn walk_root(root: str, options: FsOptions, skip: [str] -> Vec<bool>, mut r: DirResult) -> Option<str> needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(root)
+    let .Ok(info) = st else {
+        return .Some("lstat $root: no such file or directory")
+    }
+    let root_is_dir = info.kind is .Dir
+    if !root_is_dir && options.follow_symlinks && info.kind is .Symlink {
+        if (try std.sys.Fs.resolve(root)) is .Ok(real) {
+            if (try std.sys.Fs.lstat(real)) is .Ok(t) {
+                root_is_dir = t.kind is .Dir
+            }
+        }
+    }
+    let root_list: Vec<str> = [root.clone()]
+    let root_skip = skip(root_list)[0]
+    let descend = visit(root, info.kind, root_skip, options, skip, mut r)
+    if root_is_dir && descend {
+        r.dirs.push(go_clean(root))
+    }
+    .None
+}
+
+/// What visiting a directory found: files to scan, subdirectories to list, and non-fatal
+/// problems as `(message, path)`.
+pub struct DirResult {
+    pub files: Vec<WalkEntry> = []
+    pub dirs: Vec<str> = []
+    pub warnings: Vec<(str, str)> = []
+}
+
+/// List one directory of the walk.
+pub fn list_dir(dir: str, options: FsOptions, skip: [str] -> Vec<bool>) -> DirResult needs { std.sys.Fs } {
+    let r = DirResult {}
+    let listed = try std.sys.Fs.list(dir)
+    let .Ok(entries) = listed else {
+        r.warnings.push(("skipping directory", dir.clone()))
+        return r
+    }
+    let paths: Vec<str> = []
+    for e in entries {
+        paths.push(join_child(dir, e.name))
+    }
+    let skipped = skip(paths)
+    for i in 0..entries.len() {
+        let kind = entries[i].kind
+        // A followed link to a directory is walked under the link's spelling.
+        if visit(paths[i], kind, skipped[i], options, skip, mut r) {
+            r.dirs.push(paths[i].clone())
+        }
+    }
+    r
+}
+
+/// The walker's callback for one entry, given whether the prefilter skips its path. Returns
+/// whether a directory should be descended.
+priv fn visit(path: str, kind: std.sys.FileKind, skipped: bool, options: FsOptions, skip: [str] -> Vec<bool>, mut r: DirResult) -> bool needs { std.sys.Fs } {
+    let real_kind = kind
+    let entry = WalkEntry { path: path.clone() }
+    if kind is .Symlink {
+        if !options.follow_symlinks {
+            return false
+        }
+        let .Some(real) = eval_symlinks(path) else {
+            r.warnings.push(("skipping symlink", path.clone()))
+            return false
+        }
+        let st = try std.sys.Fs.resolve(real)
+        let .Ok(target) = st else {
+            r.warnings.push(("skipping symlink", path.clone()))
+            return false
+        }
+        let .Ok(tst) = try std.sys.Fs.lstat(target) else {
+            r.warnings.push(("skipping symlink", path.clone()))
+            return false
+        }
+        real_kind = tst.kind
+        entry = WalkEntry { path: real, symlink: path.clone() }
+    }
+    if skipped {
+        return false
+    }
+    if !entry.symlink.is_empty() {
+        let again: Vec<str> = [entry.path.clone()]
+        if skip(again)[0] {
+            return false
+        }
+    }
+    if real_kind is .Dir {
+        return true
+    }
+    if !(real_kind is .File) {
+        return false
+    }
+    if options.max_file_size > 0 {
+        let st = try std.sys.Fs.lstat(entry.path)
+        let .Ok(info) = st else {
+            r.warnings.push(("skipping file", path.clone()))
+            return false
+        }
+        if info.len == 0 {
+            return false
+        }
+        if info.len > options.max_file_size {
+            r.warnings.push(("skipping file: too large\tmax_size_mb=${options.max_file_size / 1_000_000}\tsize_mb=${info.len / 1_000_000}", path.clone()))
+            return false
+        }
+    }
+    r.files.push(entry)
+    false
+}
+
+/// Go `filepath.EvalSymlinks`: absolute inputs resolve to absolute canonical paths; relative
+/// inputs stay relative while their links are relative.
+pub fn eval_symlinks(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.starts_with("/") {
+        let resolved = try std.sys.Fs.resolve(path)
+        return match resolved {
+            .Ok(p) => .Some(p),
+            .Err(_) => .None,
+        }
+    }
+    eval_relative(path)
+}
+
+priv fn eval_relative(path: str) -> Option<str> needs { std.sys.Fs } {
+    let pending = std.VecDeque.new<str>()
+    for part in path.split("/") {
+        pending.push_back(part.clone())
+    }
+    let out: Vec<str> = []
+    let links: u64 = 0
+    while pending.pop_front() is .Some(part) {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if part == ".." {
+            if out.len() > 0 && out[out.len() - 1] != ".." {
+                let _ = out.pop() ?? ""
+            } else {
+                out.push(part.clone())
+            }
+            continue
+        }
+        out.push(part.clone())
+        let current = join_parts(out)
+        let .Ok(st) = try std.sys.Fs.lstat(current) else { return .None }
+        if st.kind is .Symlink {
+            links += 1
+            if links > 255 {
+                return .None
+            }
+            let .Ok(target) = try std.sys.Fs.read_link(current) else { return .None }
+            if target.is_empty() {
+                return .None
+            }
+            if target.starts_with("/") {
+                let resolved = try std.sys.Fs.resolve(path)
+                return match resolved {
+                    .Ok(p) => .Some(p),
+                    .Err(_) => .None,
+                }
+            }
+            let _ = out.pop() ?? ""
+            let target_parts = target.split("/")
+            let i = target_parts.len()
+            while i > 0 {
+                i -= 1
+                pending.push_front(target_parts[i].clone())
+            }
+        }
+    }
+    .Some(join_parts(out))
+}
+
+priv fn join_parts(parts: Vec<str>) -> str {
+    if parts.len() == 0 { "." } else { std.text.join(parts, "/") }
+}
+
+/// One chunk of a piece of content (SPEC §2.3): its byte range and where it starts.
+@derive(Copy)
+pub struct ChunkSpec {
+    pub lo: u64
+    pub hi: u64
+    pub line: i64
+    pub column: i64
+    pub first: bool
+}
+
+/// The chunks of `data` with their start lines and columns. `block` is 0 for files and archive
+/// members, `STDIN_BLOCK` for stdin.
+pub fn chunk_specs(data: [u8], block: u64) -> Vec<ChunkSpec> {
+    let out: Vec<ChunkSpec> = []
+    let cur = ChunkCursor {}
+    while cur.next(data, block) is .Some(c) {
+        out.push(c)
+    }
+    out
+}
+
+/// The fragment of one chunk, with `attrs` copied onto it (`path` is the `Fragment.path`, never
+/// an attribute). With `first_fragment`, it gets `fs.first_fragment`. Each chunk is checked for
+/// ill-formed UTF-8 on its own, as betterleaks hands each chunk to the regex engine.
+pub fn chunk_fragment(data: [u8], c: ChunkSpec, path: str, attrs: Map<str, str>, first_fragment: bool) -> bleaks.Fragment {
+    let (raw, invalid) = bleaks.sanitize_utf8_flagged(data[c.lo..c.hi])
+    let a = attrs.clone()
+    if first_fragment {
+        a.insert(bleaks.ATTR_FS_FIRST_FRAGMENT.clone(), if c.first { "true" } else { "false" })
+    }
+    bleaks.Fragment { raw, start_line: c.line, start_column: c.column, path: path.clone(), attributes: a, invalid_utf8: invalid }
+}
+
+/// Cut `data` into fragments (`chunk_specs` + `chunk_fragment`).
+pub fn chunk_fragments(data: [u8], path: str, attrs: Map<str, str>, first_fragment: bool, block: u64, mut out: Vec<bleaks.Fragment>) {
+    for c in chunk_specs(data, block) {
+        out.push(chunk_fragment(data, c, path, attrs, first_fragment))
+    }
+}
+
+/// Content to chunk: a file, a decompressed stream or an archive member, with its attributes.
+pub struct Piece {
+    pub path: str
+    pub data: Vec<u8>
+    pub attrs: Map<str, str>
+}
+
+/// Read one walked file into the pieces to chunk: archives expanded (SPEC §5), every piece with
+/// `resource=fs.content` (and `fs.symlink` for the file itself). `skip` is the prefilter on
+/// archive member paths. Unreadable files are skipped (a warning for permission errors), as are
+/// empty ones.
+pub fn file_pieces(e: WalkEntry, options: FsOptions, skip: str -> bool, mut out: Vec<Piece>, mut warnings: Vec<(str, str)>) needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    if !read_file(e, mut buf, mut warnings) {
+        return
+    }
+    // Content that cannot be an archive is scanned as it is (`expand` would hand it back whole).
+    if !bleaks.sources.archive.maybe_archive(e.path, buf.view_of()) {
+        out.push(Piece { path: e.path.clone(), data: std.bytes.Bytes.into_vec(move buf), attrs: file_attrs(e) })
+        return
+    }
+    archive_pieces(e, buf.view_of(), options, skip, mut out, mut warnings)
+}
+
+/// Read a walked file into `buf`, replacing what it held (so one buffer serves a worker's
+/// files). False when there is nothing to scan: the file is empty, or unreadable (a warning for
+/// permission errors).
+pub fn read_file(e: WalkEntry, mut buf: std.bytes.Bytes, mut warnings: Vec<(str, str)>) -> bool needs { std.sys.Fs } {
+    buf.clear()
+    let read = try std.sys.Fs.read_into(e.path, mut buf)
+    if read is .Err(err) {
+        if err.kind is .Denied {
+            warnings.push(("skipping file: permission denied", e.path.clone()))
+        }
+        return false
+    }
+    buf.len() > 0
+}
+
+/// The attributes of a walked file's own content: `resource=fs.content` and `fs.symlink`.
+pub fn file_attrs(e: WalkEntry) -> Map<str, str> {
+    let a: Map<str, str> = Map.new()
+    a.insert(bleaks.ATTR_RESOURCE.clone(), "fs.content")
+    if !e.symlink.is_empty() {
+        a.insert(bleaks.ATTR_FS_SYMLINK.clone(), e.symlink.clone())
+    }
+    a
+}
+
+/// The pieces of a file that may be an archive (`maybe_archive`): its members expanded, or the
+/// file itself when it is not one.
+pub fn archive_pieces(e: WalkEntry, data: [u8], options: FsOptions, skip: str -> bool, mut out: Vec<Piece>, mut warnings: Vec<(str, str)>) {
+    archive_each(e, data, options, skip, mut warnings, { p, bytes, attrs =>
+        out.push(Piece { path: p.clone(), data: bytes.to_vec(), attrs: attrs.clone() })
+    })
+}
+
+/// `archive_pieces`, handing each piece to `each(path, bytes, attrs)` as expansion yields it;
+/// `bytes` lives only for the call.
+pub fn archive_each(e: WalkEntry, data: [u8], options: FsOptions, skip: str -> bool, mut warnings: Vec<(str, str)>, each: (str, [u8], Map<str, str>) -> ()) {
+    let base: Map<str, str> = Map.new()
+    base.insert(bleaks.ATTR_RESOURCE.clone(), "fs.content")
+    let linked = file_attrs(e)
+    let report = bleaks.sources.archive.expand(data, e.path, bleaks.sources.archive.Options { max_depth: options.max_archive_depth }, skip, { p, bytes =>
+        each(p, bytes, if p == e.path { linked } else { base })
+    })
+    for w in report.warnings {
+        warnings.push((w.clone(), e.path.clone()))
+    }
+}

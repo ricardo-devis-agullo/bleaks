@@ -1,0 +1,362 @@
+namespace bleaks.sources.archive
+
+// bzip2 decoding (the format dsnet/compress/bzip2 reads for mholt/archives): Huffman +
+// MTF/RLE2 symbols, the inverse BWT, the RLE1 run expansion and both CRCs. Concatenated
+// streams are decoded in turn.
+
+priv struct BitReader {
+    pos: u64 = 0
+    bits: u64 = 0
+    nbits: u64 = 0
+    overrun: bool = false
+}
+
+priv fn BitReader.read(mut r: BitReader, data: [u8], n: u64) -> u64 {
+    while r.nbits < n {
+        let b: u64 = if r.pos < data.len() {
+            let v = data[r.pos].to_u64()
+            r.pos += 1
+            v
+        } else {
+            r.overrun = true
+            0
+        }
+        r.bits = ((r.bits << 8) | b) & 0xFFFFFFFFFFFF
+        r.nbits += 8
+    }
+    r.nbits -= n
+    (r.bits >> r.nbits) & ((1 << n) - 1)
+}
+
+priv fn BitReader.bit(mut r: BitReader, data: [u8]) -> u64 {
+    r.read(data, 1)
+}
+
+priv fn BitReader.align(mut r: BitReader) {
+    r.nbits -= r.nbits % 8
+}
+
+/// Bytes not yet consumed after byte alignment.
+priv fn BitReader.byte_pos(r: BitReader) -> u64 {
+    r.pos - r.nbits / 8
+}
+
+priv struct Huff {
+    min_len: u64 = 0
+    max_len: u64 = 0
+    limit: Vec<i64> = []
+    base: Vec<i64> = []
+    perm: Vec<u64> = []
+}
+
+priv fn huff_build(lengths: [u64]) -> Huff {
+    let h = Huff { limit: Vec.filled(22, 0i64), base: Vec.filled(23, 0i64) }
+    h.min_len = 32
+    for l in lengths {
+        h.min_len = std.num.min(h.min_len, l)
+        h.max_len = std.num.max(h.max_len, l)
+    }
+    for i in h.min_len..h.max_len + 1 {
+        for j in 0..lengths.len() {
+            if lengths[j] == i {
+                h.perm.push(j)
+            }
+        }
+    }
+    for l in lengths {
+        h.base[l + 1] += 1
+    }
+    for i in 1..23 {
+        h.base[i] += h.base[i - 1]
+    }
+    let vec: i64 = 0
+    for i in h.min_len..h.max_len + 1 {
+        vec += h.base[i + 1] - h.base[i]
+        h.limit[i] = vec - 1
+        vec = vec << 1
+    }
+    for i in h.min_len + 1..h.max_len + 1 {
+        h.base[i] = ((h.limit[i - 1] + 1) << 1) - h.base[i]
+    }
+    h
+}
+
+priv fn huff_decode(h: Huff, mut r: BitReader, data: [u8]) -> Option<u64> {
+    let n = h.min_len
+    let v = r.read(data, n).to_i64()
+    while v > h.limit[n] {
+        n += 1
+        if n > h.max_len {
+            return .None
+        }
+        v = (v << 1) | r.bit(data).to_i64()
+    }
+    let idx = v - h.base[n]
+    if idx < 0 || idx.to_u64() >= h.perm.len() {
+        return .None
+    }
+    .Some(h.perm[idx.to_u64()])
+}
+
+/// The MSB-first CRC-32 (polynomial 0x04C11DB7) bzip2 uses.
+priv fn bz_crc_table() -> Vec<u64> {
+    let t: Vec<u64> = Vec.with_capacity(256)
+    for i in 0..256u64 {
+        let c = i << 24
+        for _ in 0..8 {
+            c = if c & 0x80000000 != 0 { ((c << 1) ^ 0x04C11DB7) & 0xFFFFFFFF } else { (c << 1) & 0xFFFFFFFF }
+        }
+        t.push(c)
+    }
+    t
+}
+
+pub fn decode_bzip2(data: [u8]) -> Content {
+    let out: Vec<u8> = []
+    let r = BitReader {}
+    let table = bz_crc_table()
+    let streams: u64 = 0
+    loop {
+        if streams > 0 {
+            r.align()
+            if r.byte_pos() >= data.len() {
+                return Content { data: out, status: .Ok }
+            }
+        }
+        let level: u64 = 0
+        if r.read(data, 8) != 'B' || r.read(data, 8) != 'Z' || r.read(data, 8) != 'h' {
+            return Content { data: out, status: if r.overrun { .Truncated } else { .Corrupt } }
+        }
+        let lv = r.read(data, 8)
+        if r.overrun {
+            return Content { data: out, status: .Truncated }
+        }
+        if lv < '1' || lv > '9' {
+            return Content { data: out, status: .Corrupt }
+        }
+        level = lv - '0'
+        streams += 1
+        let combined: u64 = 0
+        loop {
+            let magic = (r.read(data, 24) << 24) | r.read(data, 24)
+            let want_crc = (r.read(data, 16) << 16) | r.read(data, 16)
+            if r.overrun {
+                return Content { data: out, status: .Truncated }
+            }
+            if magic == 0x177245385090 {
+                if want_crc != combined {
+                    return Content { data: out, status: .Corrupt }
+                }
+                break
+            }
+            if magic != 0x314159265359 {
+                return Content { data: out, status: .Corrupt }
+            }
+            let start = out.len()
+            let st = bz_block(data, mut r, level * 100000, mut out)
+            if !(st is .Ok) {
+                return Content { data: out, status: st }
+            }
+            let crc: u64 = 0xFFFFFFFF
+            for i in start..out.len() {
+                crc = ((crc << 8) & 0xFFFFFFFF) ^ table[((crc >> 24) ^ out[i].to_u64()) & 0xFF]
+            }
+            crc = crc ^ 0xFFFFFFFF
+            if crc != want_crc {
+                return Content { data: out, status: .Corrupt }
+            }
+            combined = (((combined << 1) | (combined >> 31)) & 0xFFFFFFFF) ^ crc
+        }
+    }
+}
+
+/// One block after its magic and CRC: decode, invert the BWT, expand RLE1 into `out`.
+priv fn bz_block(data: [u8], mut r: BitReader, max_block: u64, mut out: Vec<u8>) -> Status {
+    if r.bit(data) != 0 {
+        return .Corrupt
+    }
+    let orig_ptr = r.read(data, 24)
+    let used_groups = r.read(data, 16)
+    let seq_to_unseq: Vec<u8> = []
+    for g in 0..16u64 {
+        if used_groups & (0x8000 >> g) != 0 {
+            let bits = r.read(data, 16)
+            for k in 0..16u64 {
+                if bits & (0x8000 >> k) != 0 {
+                    seq_to_unseq.push((g * 16 + k).to_u8())
+                }
+            }
+        }
+    }
+    if r.overrun {
+        return .Truncated
+    }
+    if seq_to_unseq.len() == 0 {
+        return .Corrupt
+    }
+    let alpha = seq_to_unseq.len() + 2
+    let n_tables = r.read(data, 3)
+    if n_tables < 2 || n_tables > 6 {
+        return if r.overrun { .Truncated } else { .Corrupt }
+    }
+    let n_selectors = r.read(data, 15)
+    if n_selectors == 0 {
+        return if r.overrun { .Truncated } else { .Corrupt }
+    }
+    let mtf_tables: Vec<u64> = []
+    for i in 0..n_tables {
+        mtf_tables.push(i)
+    }
+    let selectors: Vec<u64> = Vec.with_capacity(n_selectors)
+    for _ in 0..n_selectors {
+        let j: u64 = 0
+        while r.bit(data) == 1 {
+            j += 1
+            if j >= n_tables || r.overrun {
+                return if r.overrun { .Truncated } else { .Corrupt }
+            }
+        }
+        let v = mtf_tables[j]
+        let k = j
+        while k > 0 {
+            mtf_tables[k] = mtf_tables[k - 1]
+            k -= 1
+        }
+        mtf_tables[0] = v
+        selectors.push(v)
+    }
+    let tables: Vec<Huff> = []
+    for _ in 0..n_tables {
+        let lens: Vec<u64> = Vec.with_capacity(alpha)
+        let cur = r.read(data, 5)
+        for _ in 0..alpha {
+            loop {
+                if cur < 1 || cur > 20 || r.overrun {
+                    return if r.overrun { .Truncated } else { .Corrupt }
+                }
+                if r.bit(data) == 0 {
+                    break
+                }
+                if r.bit(data) == 0 {
+                    cur += 1
+                } else {
+                    cur -= 1
+                }
+            }
+            lens.push(cur)
+        }
+        tables.push(huff_build(lens))
+    }
+    // Symbols: RUNA/RUNB runs of the front byte, MTF indices, end of block.
+    let mtf: Vec<u8> = []
+    for i in 0..256u64 {
+        mtf.push(i.to_u8())
+    }
+    let tt: Vec<u64> = Vec.with_capacity(std.num.min(max_block, 1048576))
+    let counts: Vec<u64> = Vec.filled(256, 0u64)
+    let eob = alpha - 1
+    let sel: u64 = 0
+    let left: u64 = 0
+    let run: u64 = 0
+    let power: u64 = 1
+    let table_idx: u64 = 0
+    loop {
+        if left == 0 {
+            if sel >= selectors.len() {
+                return .Corrupt
+            }
+            table_idx = selectors[sel]
+            sel += 1
+            left = 50
+        }
+        left -= 1
+        let .Some(sym) = huff_decode(tables[table_idx], mut r, data) else {
+            return if r.overrun { .Truncated } else { .Corrupt }
+        }
+        if r.overrun {
+            return .Truncated
+        }
+        if sym <= 1 {
+            if power > max_block {
+                return .Corrupt
+            }
+            run += (sym + 1) * power
+            power = power << 1
+            continue
+        }
+        if run > 0 {
+            if run > max_block - tt.len() {
+                return .Corrupt
+            }
+            let b = seq_to_unseq[mtf[0].to_u64()]
+            counts[b.to_u64()] += run
+            for _ in 0..run {
+                tt.push(b.to_u64())
+            }
+            run = 0
+            power = 1
+        }
+        if sym == eob {
+            break
+        }
+        let idx = sym - 1
+        if idx >= seq_to_unseq.len() || tt.len() >= max_block {
+            return .Corrupt
+        }
+        let v = mtf[idx]
+        let k = idx
+        while k > 0 {
+            mtf[k] = mtf[k - 1]
+            k -= 1
+        }
+        mtf[0] = v
+        let b = seq_to_unseq[v.to_u64()]
+        counts[b.to_u64()] += 1
+        tt.push(b.to_u64())
+    }
+    let n = tt.len()
+    if n == 0 {
+        return .Ok
+    }
+    if orig_ptr >= n {
+        return .Corrupt
+    }
+    // Inverse BWT: each entry keeps its byte in the low 8 bits and the next index above.
+    let cum: Vec<u64> = Vec.filled(256, 0u64)
+    let sum: u64 = 0
+    for i in 0..256u64 {
+        cum[i] = sum
+        sum += counts[i]
+    }
+    for i in 0..n {
+        let b = tt[i] & 0xFF
+        let at = cum[b]
+        tt[at] = tt[at] | (i << 8)
+        cum[b] = at + 1
+    }
+    // RLE1: four equal bytes are followed by a repeat count.
+    let t = tt[orig_ptr] >> 8
+    let last: u64 = 256
+    let same: u64 = 0
+    for _ in 0..n {
+        let e = tt[t]
+        let b = e & 0xFF
+        t = e >> 8
+        if same == 4 {
+            for _ in 0..b {
+                out.push(last.to_u8())
+            }
+            same = 0
+            last = 256
+            continue
+        }
+        if b == last {
+            same += 1
+        } else {
+            last = b
+            same = 1
+        }
+        out.push(b.to_u8())
+    }
+    .Ok
+}

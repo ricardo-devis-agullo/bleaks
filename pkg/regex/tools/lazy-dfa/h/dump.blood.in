@@ -1,0 +1,60 @@
+namespace h.dump
+
+/// Every match of every pattern on every input, as `p i lo hi g1lo g1hi ...` (`-1` unset), the way
+/// bleaks reads them: `find_bytes_at` for the span, then `captures_at(span.lo)` for the groups.
+/// Ill-formed inputs get spans from `find_all_bytes` and no groups.
+/// Args: patterns.hex inputs.list
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let pats = std.sys.Fs.read_text(args[0]) catch { _ => return 2 }
+        let list = std.sys.Fs.read_text(args[1]) catch { _ => return 2 }
+        let inputs: Vec<Vec<u8>> = []
+        for p in list.lines() {
+            if p.is_empty() { continue }
+            let data = std.sys.Fs.read(p) catch { _ => continue }
+            inputs.push(data)
+        }
+        let out = std.bytes.Bytes.with_capacity(1 << 20)
+        let pi: u64 = 0
+        for line in pats.lines() {
+            if line.is_empty() { continue }
+            let idx = pi
+            pi += 1
+            let .Ok(m) = try h.compile_regex(h.unhex(line)) else {
+                out.push_str("$idx ERR\n")
+                continue
+            }
+            let sc = m.scratch()
+            for ii in 0..inputs.len() {
+                let d: [u8] = inputs[ii]
+                let spans: buf<regex.Span> = std.buf.new<regex.Span>()
+                m.find_all_bytes_into_scratch(d, mut sc, mut spans)
+                let text: Option<str> = (try std.text.from_utf8_slice(d)).ok()
+                for k in 0..spans.len() {
+                    let sp = spans.get(k)
+                    out.push_str("$idx $ii ${sp.lo} ${sp.hi}")
+                    if text is .Some(t) {
+                        if m.captures_at_scratch(t, sp.lo, mut sc) is .Some(caps) {
+                            for g in 1..caps.len() {
+                                match caps.group(g) {
+                                    .Some((a, b)) => out.push_str(" $a $b"),
+                                    .None => out.push_str(" -1 -1"),
+                                }
+                            }
+                        } else {
+                            out.push_str(" NOCAPS")
+                        }
+                    }
+                    out.push_str("\n")
+                }
+                if out.len() > (1 << 19) {
+                    std.sys.Stdio.write_out(out.view_of()) catch { _ => return 3 }
+                    out.clear()
+                }
+            }
+        }
+        std.sys.Stdio.write_out(out.view_of()) catch { _ => return 3 }
+        0
+    }
+}

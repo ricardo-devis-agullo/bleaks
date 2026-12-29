@@ -1,0 +1,195 @@
+namespace bleaks.sources
+
+// The filesystem walker, file reading and chunk fragments (SPEC §2.2-2.4), on temporary trees.
+
+/// A whole walk, sequentially; returns sorted `path|symlink` lines and the root error.
+priv fn walk_all(root: str, options: FsOptions, skipped: Vec<str>) -> (Vec<str>, Option<str>) needs { std.sys.Fs } {
+    let r = DirResult {}
+    let err = walk_root(root, options, { ps => skip_in(ps, skipped) }, mut r)
+    let files: Vec<str> = []
+    let pending = r.dirs.clone()
+    for f in r.files {
+        files.push("${f.path}|${f.symlink}")
+    }
+    while pending.len() > 0 {
+        let dir = pending.pop() ?? ""
+        let d = list_dir(dir, options, { ps => skip_in(ps, skipped) })
+        for f in d.files {
+            files.push("${f.path}|${f.symlink}")
+        }
+        pending.append_move(move d.dirs)
+    }
+    files.sort()
+    (files, err)
+}
+
+priv fn skip_in(ps: [str], skipped: Vec<str>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for p in ps {
+        out.push(skipped.contains(p))
+    }
+    out
+}
+
+priv fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, text)?
+}
+
+priv fn case_walk_spells_descendants_as_clean_root_re(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "sub/deep"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, ".git"))?
+    std.sys.Fs.make_dir_all(std.path.join(root, "node_modules"))?
+    write(std.path.join(root, "a.txt"), "a")?
+    write(std.path.join(root, "sub/deep/b.bin"), "b\u{0}c")?
+    write(std.path.join(root, ".git/config"), "[core]\n")?
+    write(std.path.join(root, "node_modules/x.js"), "x")?
+    let (files, err) = walk_all("$root/", FsOptions {}, ["$root/node_modules"])
+    assert err.is_none()
+    // .git and binary files are scanned (no gitleaks-style exclusions).
+    assert files == ["$root/.git/config|", "$root/a.txt|", "$root/sub/deep/b.bin|"]
+    // A file root is reported as typed.
+    let (one, _e) = walk_all("$root//sub/../a.txt", FsOptions {}, [])
+    assert one == ["$root//sub/../a.txt|"]
+}
+
+test "walk spells descendants as Clean(root)/relative and prunes skipped directories" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleaks-walk")?
+        let r = try case_walk_spells_descendants_as_clean_root_re(t.path())
+        std.r#test.TempDir.close(move t)?
+        assert r.is_ok()
+    }
+}
+
+test "a missing root is a source error" {
+    provide { std.sys.Host } {
+        let (files, err) = walk_all("/nonexistent-bleaks-root", FsOptions {}, [])
+        assert files.len() == 0
+        assert err == .Some("lstat /nonexistent-bleaks-root: no such file or directory")
+    }
+}
+
+priv fn case_symlinks_are_ignored_unless_followed(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.join(root, "d"))?
+    write(std.path.join(root, "d/real.txt"), "secret")?
+    std.sys.Fs.symlink("real.txt", std.path.join(root, "d/link.txt"))?
+    std.sys.Fs.symlink("d", std.path.join(root, "dirlink"))?
+    let (plain, _e1) = walk_all(root, FsOptions {}, [])
+    assert plain == ["$root/d/real.txt|"]
+    // A symlinked root is ignored too.
+    let (lroot, _e2) = walk_all(std.path.join(root, "dirlink"), FsOptions {}, [])
+    assert lroot.len() == 0
+    let real = std.sys.Fs.resolve(std.path.join(root, "d/real.txt"))?
+    let (followed, _e3) = walk_all(std.path.join(root, "d"), FsOptions { follow_symlinks: true }, [])
+    assert followed.contains("$real|$root/d/link.txt")
+    assert followed.contains("$root/d/real.txt|")
+    // A followed symlinked root directory is walked under its link spelling.
+    let (via, _e4) = walk_all(std.path.join(root, "dirlink"), FsOptions { follow_symlinks: true }, [])
+    assert via.contains("$root/dirlink/real.txt|")
+}
+
+test "symlinks are ignored unless followed" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleaks-link")?
+        let r = try case_symlinks_are_ignored_unless_followed(t.path())
+        std.r#test.TempDir.close(move t)?
+        assert r.is_ok()
+    }
+}
+
+priv fn case_the_size_limit_skips_large_and_empty_fil(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    write(std.path.join(root, "empty.txt"), "")?
+    write(std.path.join(root, "small.txt"), "x")?
+    let big = std.text.repeat("y", 1_000_001)
+    write(std.path.join(root, "big.txt"), big)?
+    let (unlimited, _e1) = walk_all(root, FsOptions {}, [])
+    assert unlimited.len() == 3
+    let (limited, _e2) = walk_all(root, FsOptions { max_file_size: 1_000_000 }, [])
+    assert limited == ["$root/small.txt|"]
+}
+
+test "the size limit skips large and empty files" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleaks-size")?
+        let r = try case_the_size_limit_skips_large_and_empty_fil(t.path())
+        std.r#test.TempDir.close(move t)?
+        assert r.is_ok()
+    }
+}
+
+priv fn case_file_fragments_carry_fs_attributes_and_a(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(root, "f.txt")
+    write(path, "one\ntwo\n")?
+    let pieces: Vec<Piece> = []
+    let warnings: Vec<(str, str)> = []
+    file_pieces(WalkEntry { path: path.clone(), symlink: "l.txt" }, FsOptions {}, { _p => false }, mut pieces, mut warnings)
+    assert pieces.len() == 1
+    let frags: Vec<bleaks.Fragment> = []
+    chunk_fragments(pieces[0].data.view_of(), pieces[0].path, pieces[0].attrs, true, 0, mut frags)
+    assert frags.len() == 1
+    assert frags[0].raw == "one\ntwo\n"
+    assert frags[0].path == path
+    assert frags[0].attr("resource") == "fs.content"
+    assert frags[0].attr("fs.first_fragment") == "true"
+    assert frags[0].attr("fs.symlink") == "l.txt"
+    // An empty file yields nothing.
+    let empty = std.path.join(root, "e.txt")
+    write(empty, "")?
+    let none: Vec<Piece> = []
+    file_pieces(WalkEntry { path: empty }, FsOptions {}, { _p => false }, mut none, mut warnings)
+    assert none.len() == 0
+}
+
+test "file fragments carry fs attributes and archives expand" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bleaks-read")?
+        let r = try case_file_fragments_carry_fs_attributes_and_a(t.path())
+        std.r#test.TempDir.close(move t)?
+        assert r.is_ok()
+    }
+}
+
+test "chunk fragments track lines, columns and ill-formed UTF-8 per chunk" {
+    let data = std.bytes.Bytes.new()
+    for _ in 0..99_998 { data.push_byte('a') }
+    data.push_str("\n\nbb")
+    data.push_byte(0xFF)
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("resource", "fs.content")
+    let out: Vec<bleaks.Fragment> = []
+    chunk_fragments(data.view_of(), "x.txt", attrs, true, 0, mut out)
+    assert out.len() == 2
+    assert out[0].raw.len() == 100_000 && !out[0].invalid_utf8
+    assert out[0].attr("fs.first_fragment") == "true"
+    assert out[1].start_line == 3 && out[1].start_column == 0
+    assert out[1].attr("fs.first_fragment") == "false"
+    assert out[1].invalid_utf8
+    assert out[1].raw.len() == 3
+}
+
+test "stdin fragments: 32 KiB reads, no fs attributes, set attributes copied" {
+    let data = std.bytes.Bytes.new()
+    for _ in 0..70_000 { data.push_byte('z') }
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("k", "v")
+    let out: Vec<bleaks.Fragment> = []
+    chunk_fragments(data.view_of(), "", attrs, false, STDIN_BLOCK, mut out)
+    assert out[0].raw.len() == (STDIN_BLOCK + MAX_PEEK)
+    assert out[0].attr("fs.first_fragment") == ""
+    assert out[0].attr("k") == "v"
+    assert out[1].start_column == (STDIN_BLOCK + MAX_PEEK).to_i64()
+    let total: u64 = 0
+    for f in out {
+        total += f.raw.len()
+    }
+    assert total == 70_000
+}
+
+test "filepath.Clean" {
+    assert go_clean("") == "."
+    assert go_clean("./t1") == "t1"
+    assert go_clean("t1//sub/../a.txt") == "t1/a.txt"
+    assert go_clean("/../x/") == "/x"
+    assert go_clean("../../a") == "../../a"
+    assert go_clean(".") == "."
+}

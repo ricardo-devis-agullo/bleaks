@@ -1,0 +1,77 @@
+namespace tok
+
+// Token counting and the token-efficiency filters of betterleaks v2.0.3
+// (internal/tokenizer/tokenizer.go, internal/words and
+// internal/exprruntime/bindings_filter.go). Every result equals betterleaks'
+// for any input bytes, invalid UTF-8 included.
+
+/// The number of cl100k_base tokens in `text` (betterleaks' `Counter.Count`).
+/// Special tokens such as `<|endoftext|>` count as ordinary text. Invalid UTF-8
+/// counts as if each bad byte were U+FFFD, as Go's `[]rune` conversion does.
+pub fn count_tokens(text: [u8]) -> u64 {
+    if text.is_empty() {
+        return 0
+    }
+    if (try std.bytes.validate_utf8(text)).is_ok() {
+        return count_valid(text)
+    }
+    let clean = replace_invalid_utf8(text)
+    count_valid(clean)
+}
+
+/// Bytes per token of `secret` (betterleaks' `tokenRatio`): 0 for empty input.
+/// A secret shorter than 20 bytes is measured without its `\n` and `\r`.
+pub fn token_ratio(secret: [u8]) -> f64 {
+    let buf: [u8; 20] = [0; 20]
+    let analyzed: [u8] = strip_short_newlines(secret, mut buf)
+    let count = count_tokens(analyzed)
+    if count == 0 {
+        return 0.0
+    }
+    analyzed.len().to_f64() / count.to_f64()
+}
+
+/// betterleaks' `failsTokenEfficiency`: true when `secret` reads like text
+/// rather than a random secret. That is, it contains a dictionary word of 5+
+/// letters, or its bytes-per-token ratio reaches 2.5 (2.1 when it is shorter
+/// than 12 bytes and contains a word of 4 letters).
+pub fn fails_token_efficiency(secret: [u8]) -> bool {
+    let buf: [u8; 20] = [0; 20]
+    let analyzed: [u8] = strip_short_newlines(secret, mut buf)
+    if analyzed.is_empty() {
+        return false
+    }
+    let longest = longest_word(analyzed, 5)
+    if longest >= 5 {
+        return true
+    }
+    let threshold: f64 = if analyzed.len() < 12 && longest >= 4 { 2.1 } else { 2.5 }
+    let ratio = analyzed.len().to_f64() / count_tokens(analyzed).to_f64()
+    ratio >= threshold
+}
+
+/// betterleaks' `words.ContainsWord`: whether `text`, lowercased, contains a
+/// word of the embedded NLTK list at least `min_len` bytes long, anywhere.
+pub fn contains_word(text: [u8], min_len: u64) -> bool {
+    let longest = longest_word(text, std.num.max(min_len, 1))
+    longest > 0 && longest >= min_len
+}
+
+/// `calculateTokenRatio`'s input: a secret shorter than 20 bytes loses its
+/// `\n` and `\r` bytes (written to `buf`).
+priv fn strip_short_newlines(secret: [u8], mut buf: [u8; 20]) -> [u8] {
+    if secret.len() >= 20 {
+        return secret
+    }
+    let k: u64 = 0
+    for c in secret {
+        if c != '\n' && c != '\r' {
+            buf[k] = c
+            k += 1
+        }
+    }
+    if k == secret.len() {
+        return secret
+    }
+    buf[0..k]
+}

@@ -1,0 +1,987 @@
+namespace bleaks.codec
+
+// A port of betterleaks' internal/codec (SPEC §4): tokenize a pass's text into percent, unicode,
+// hex and base64 candidates, decode them, and keep the segment mappings that take a decoded
+// range back to the original text.
+
+pub const PERCENT_KIND: u64 = 1
+pub const UNICODE_KIND: u64 = 2
+pub const HEX_KIND: u64 = 4
+pub const BASE64_KIND: u64 = 8
+
+priv const MIN_BASE64_RUN: u64 = 16
+
+/// One decoded span of one pass (`codec.EncodedSegment`). `encoded_*` index the previous pass's
+/// text, `decoded_*` this pass's text.
+@derive(Copy, std.Eq, std.Show)
+pub struct Segment {
+    pub encoded_start: u64
+    pub encoded_end: u64
+    pub decoded_start: u64
+    pub decoded_end: u64
+    /// The OR of this segment's kind and the kinds of the previous pass's segments it touches.
+    pub kinds: u64
+    /// The pass number: 1 for the first decode pass.
+    pub depth: u64
+}
+
+/// A candidate that decoded: its kind and encoded range, and its decoded bytes in `Chain.values`.
+@derive(Copy)
+priv struct Decoded {
+    priv kind: u64
+    priv start: u64
+    priv end: u64
+    priv value_start: u64
+    priv value_end: u64
+}
+
+/// Every decode pass of one fragment so far: `passes[k]` holds the segments of pass `k + 1`.
+/// Keep one per worker and `reset` it per fragment: the work buffers keep their capacity.
+pub struct Chain {
+    pub passes: Vec<Vec<Segment>> = []
+    priv none: Vec<Segment> = []
+    priv candidates: Vec<Candidate> = []
+    priv decoded: Vec<Decoded> = []
+    priv dirty: Vec<(u64, u64)> = []
+    priv values: std.bytes.Bytes
+}
+
+pub fn Chain.new() -> Chain { Chain { values: std.bytes.Bytes.new() } }
+
+/// Forget every pass, for the next fragment.
+pub fn Chain.reset(mut c: Chain) { c.passes.clear() }
+
+pub fn Chain.depth(c: Chain) -> u64 { c.passes.len() }
+
+/// The current (latest) pass's segments, empty before the first decode.
+pub fn Chain.current(c: Chain) -> [Segment] {
+    if c.passes.len() == 0 {
+        return c.none.view_of()
+    }
+    c.passes[c.passes.len() - 1].view_of()
+}
+
+/// Decode `text` (the current pass's text) one more pass (`DecodeInto`). Returns the decoded
+/// text, or `.None` when no segment decodes, which ends decoding. Pass 2 and later tokenize only
+/// the lines the previous pass changed (`appendEncodingMatchesAfterPass`).
+pub fn Chain.decode(mut c: Chain, text: str) -> Option<str> {
+    let depth = c.passes.len() + 1
+    let b: [u8] = text
+    c.candidates.clear()
+    if depth == 1 {
+        append_matches(mut c.candidates, b, 0)
+    } else {
+        append_matches_after_pass(mut c.candidates, mut c.dirty, b, c.passes[depth - 2].view_of())
+    }
+    if c.candidates.is_empty() {
+        return .None
+    }
+    c.decoded.clear()
+    c.values.clear()
+    let out_len = b.len()
+    for k in 0..c.candidates.len() {
+        let m = c.candidates[k]
+        let at = c.values.len()
+        if !decode_into(m.kind, b[m.start..m.end], mut c.values) {
+            c.values.truncate(at)
+            continue
+        }
+        let len = c.values.len() - at
+        if len == 0 {
+            continue
+        }
+        out_len = out_len + len - (m.end - m.start)
+        c.decoded.push(Decoded { kind: m.kind, start: m.start, end: m.end, value_start: at, value_end: c.values.len() })
+    }
+    if c.decoded.is_empty() {
+        return .None
+    }
+    let segments: Vec<Segment> = Vec.with_capacity(c.decoded.len())
+    let out = std.bytes.Bytes.with_capacity(out_len)
+    let values = c.values.view_of()
+    let copied: u64 = 0
+    for m in c.decoded {
+        let kinds = m.kind
+        if depth > 1 {
+            let prev = c.passes[depth - 2].view_of()
+            let (lo, hi) = overlapping(prev, m.start, m.end)
+            for i in lo..hi {
+                kinds |= prev[i].kinds
+            }
+        }
+        out.push_bytes(b[copied..m.start])
+        let dstart = out.len()
+        out.push_bytes(values[m.value_start..m.value_end])
+        segments.push(Segment { encoded_start: m.start, encoded_end: m.end, decoded_start: dstart, decoded_end: out.len(), kinds, depth })
+        copied = m.end
+    }
+    out.push_bytes(b[copied..b.len()])
+    c.passes.push(segments)
+    .Some(out.into_str() ?? text.clone())
+}
+
+/// `SegmentsWithDecodedOverlap`: the index range of `segs` whose decoded range intersects or
+/// touches `[start, end]`.
+pub fn overlapping(segs: [Segment], start: u64, end: u64) -> (u64, u64) {
+    let lo: u64 = 0
+    let hi = segs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if segs[mid].decoded_end >= start { hi = mid } else { lo = mid + 1 }
+    }
+    let last = lo
+    while last < segs.len() && segs[last].decoded_start <= end {
+        last += 1
+    }
+    (lo, last)
+}
+
+/// `encodedOffset`: map `offset` in one pass's text back to the previous pass's text. A boundary
+/// strictly inside a decoded segment rounds out to its encoded edge.
+priv fn encoded_offset(segs: [Segment], offset: u64, round_up: bool) -> u64 {
+    let lo: u64 = 0
+    let hi = segs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if segs[mid].decoded_start >= offset { hi = mid } else { lo = mid + 1 }
+    }
+    if lo == 0 {
+        return offset
+    }
+    let prev = segs[lo - 1]
+    if offset >= prev.decoded_end {
+        return prev.encoded_end + (offset - prev.decoded_end)
+    }
+    if round_up { prev.encoded_end } else { prev.encoded_start }
+}
+
+/// `OriginalRange`: map `[start, end)` in the current pass's text to the original text.
+pub fn Chain.original_range(c: Chain, start: u64, end: u64) -> (u64, u64) {
+    c.original_range_from(c.passes.len(), start, end)
+}
+
+/// `original_range` for a range in the text of pass `pass` (0 is the original text).
+pub fn Chain.original_range_from(c: Chain, pass: u64, start: u64, end: u64) -> (u64, u64) {
+    let s = start
+    let e = end
+    let k = pass
+    while k > 0 {
+        let segs = c.passes[k - 1].view_of()
+        e = encoded_offset(segs, e, e > s)
+        s = encoded_offset(segs, s, false)
+        k -= 1
+    }
+    (s, e)
+}
+
+/// `EarlierSegments`: walk back through earlier passes until `[start, end)` (in the current
+/// pass's text) overlaps a decoded segment. Returns the pass index (1-based) and the index range
+/// of its overlapping segments, or `.None` when the range stayed plain text throughout.
+pub fn Chain.earlier_segments(c: Chain, start: u64, end: u64) -> Option<(u64, u64, u64)> {
+    let s = start
+    let e = end
+    let k = c.passes.len()
+    while k > 0 {
+        let segs = c.passes[k - 1].view_of()
+        let (lo, hi) = overlapping(segs, s, e)
+        if hi > lo {
+            return .Some((k, lo, hi))
+        }
+        e = encoded_offset(segs, e, e > s)
+        s = encoded_offset(segs, s, false)
+        k -= 1
+    }
+    .None
+}
+
+/// `Decoding`: the distinct encoding names (fixed order percent, unicode, hex, base64) and the
+/// depth of the first segment.
+pub fn decoding(segs: [Segment]) -> (Vec<str>, u64) {
+    if segs.len() == 0 {
+        return ([], 0)
+    }
+    let kinds: u64 = 0
+    for s in segs {
+        kinds |= s.kinds
+    }
+    let names: Vec<str> = []
+    if kinds & PERCENT_KIND != 0 { names.push("percent") }
+    if kinds & UNICODE_KIND != 0 { names.push("unicode") }
+    if kinds & HEX_KIND != 0 { names.push("hex") }
+    if kinds & BASE64_KIND != 0 { names.push("base64") }
+    (names, segs[0].depth)
+}
+
+/// `CurrentLine`: from the `\n` at or before the merged decoded start (included, or from 0) to
+/// the next `\n` at or after the merged decoded end (excluded).
+pub fn current_line(segs: [Segment], current: str) -> str {
+    if segs.len() == 0 {
+        return current.clone()
+    }
+    let ds = segs[0].decoded_start
+    let de = segs[0].decoded_end
+    for s in segs {
+        ds = std.num.min(ds, s.decoded_start)
+        de = std.num.max(de, s.decoded_end)
+    }
+    let b: [u8] = current
+    let start: u64 = 0
+    let i = std.num.min(ds, b.len())
+    loop {
+        if i < b.len() && b[i] == '\n' {
+            start = i
+            break
+        }
+        if i == 0 {
+            break
+        }
+        i -= 1
+    }
+    let end = b.len()
+    let j = de
+    while j < b.len() {
+        if b[j] == '\n' {
+            end = j
+            break
+        }
+        j += 1
+    }
+    sub(current, start, end)
+}
+
+/// One decoding candidate.
+@derive(Copy, std.Eq, std.Show)
+pub struct Candidate {
+    pub kind: u64
+    pub start: u64
+    pub end: u64
+}
+
+priv fn precedence(kind: u64) -> u64 {
+    if kind == PERCENT_KIND { 4 } else if kind == UNICODE_KIND { 3 } else if kind == HEX_KIND { 2 } else { 1 }
+}
+
+priv const B64: u8 = 1
+priv const HEX: u8 = 2
+priv const SPACE: u8 = 4
+
+/// Byte classes: `B64` for `[0-9A-Za-z_/+-]`, `HEX` for `[0-9A-Fa-f]`, `SPACE` for ` \t\n\r\f\v`.
+priv const CLASSES: [u8; 256] = [
+    0u8, 0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1,
+    3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 0, 0, 0, 0, 0, 0,
+    0, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 1,
+    0, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+/// The value of a hex digit, or 255 (`hexMap`).
+priv const HEX_VALUES: [u8; 256] = [
+    255u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 255, 255, 255, 255, 255, 255,
+    255, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 10, 11, 12, 13, 14, 15, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+
+/// The value of a base64 byte in either alphabet, or 255 (`base64Values`).
+priv const B64_VALUES: [u8; 256] = [
+    255u8, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 62, 255, 62, 255, 63,
+    52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 255, 255, 255, 255, 255, 255,
+    255, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
+    15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 255, 255, 255, 255, 63,
+    255, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40,
+    41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+    255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
+]
+
+@inline(always)
+priv fn is_hex(c: u8) -> bool { CLASSES[c.to_u64()] & HEX != 0 }
+
+@inline(always)
+priv fn is_b64(c: u8) -> bool { CLASSES[c.to_u64()] & B64 != 0 }
+
+@inline(always)
+priv fn is_space(c: u8) -> bool { CLASSES[c.to_u64()] & SPACE != 0 }
+
+@inline(always)
+priv fn hex4(b: [u8], at: u64) -> bool {
+    at + 4 <= b.len() && is_hex(b[at]) && is_hex(b[at + 1]) && is_hex(b[at + 2]) && is_hex(b[at + 3])
+}
+
+/// `encodingMarkers`: the next possible start of each escape syntax at or after the position
+/// last asked for, cached until the scan passes it. -1 means not searched yet.
+priv struct Markers {
+    priv percent: i64 = -1
+    priv backslash: i64 = -1
+    priv code_point: i64 = -1
+}
+
+priv fn Markers.next(mut m: Markers, b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let f = from.to_i64()
+    if m.percent < f {
+        m.percent = std.bytes.find_byte(b, from, n, '%').to_i64()
+    }
+    if m.backslash < f {
+        m.backslash = std.bytes.find_byte(b, from, n, '\\').to_i64()
+    }
+    if m.code_point < f {
+        // '+' is rarer than 'U' in source code.
+        m.code_point = n.to_i64()
+        let pos = from + 1
+        while pos < n {
+            let j = std.bytes.find_byte(b, pos, n, '+')
+            if j >= n {
+                break
+            }
+            if b[j - 1] == 'U' {
+                m.code_point = (j - 1).to_i64()
+                break
+            }
+            pos = j + 1
+        }
+    }
+    std.num.min(std.num.min(m.percent, m.backslash), m.code_point).to_u64()
+}
+
+/// `findEncodingMatches` (SPEC §4.2): the candidates of one pass, left to right, after the
+/// precedence filter.
+pub fn encoding_matches(data: str) -> Vec<Candidate> {
+    let out: Vec<Candidate> = []
+    let b: [u8] = data
+    append_matches(mut out, b, 0)
+    out
+}
+
+/// `appendEncodingMatches`: append the candidates of `b`, shifted by `offset`. Away from `%`,
+/// `\` and `U+`, only an uninterrupted run of 16 Base64 bytes can start a token (hex needs 32 and
+/// is a subset), so the scan looks at every sixteenth byte and back from it, and jumps to the next
+/// marker when the bytes before it are too few for a run.
+priv fn append_matches(mut all: Vec<Candidate>, b: [u8], offset: u64) {
+    let n = b.len()
+    if n == 0 {
+        return
+    }
+    let base_len = all.len()
+    let markers = Markers {}
+    let marker = n
+    let stale = n >= MIN_BASE64_RUN
+    let i: u64 = 0
+    while i < n {
+        if stale || i > marker {
+            marker = markers.next(b, i)
+            stale = false
+        }
+        if i + MIN_BASE64_RUN <= marker {
+            i = skip_short_runs(b, i, marker)
+        }
+        // Neither '%' nor '\' is a Base64 byte, so a run starting within the last 16 bytes before
+        // one is too short to decode.
+        if n >= MIN_BASE64_RUN && marker - i < MIN_BASE64_RUN && (marker == n || b[marker] == '%' || b[marker] == '\\') {
+            i = marker
+        }
+        if i == n {
+            break
+        }
+        let c = b[i]
+        if c == '%' && i + 2 < n && is_hex(b[i + 1]) && is_hex(b[i + 2]) {
+            // To the last %XX on this line.
+            let last = i + 3
+            let j = i + 3
+            while j < n && b[j] != '\n' {
+                if b[j] == '%' && j + 2 < n && is_hex(b[j + 1]) && is_hex(b[j + 2]) {
+                    last = j + 3
+                }
+                j += 1
+            }
+            all.push(Candidate { kind: PERCENT_KIND, start: offset + i, end: offset + last })
+            i = last
+            continue
+        }
+        if c == 'U' && i + 5 < n && b[i + 1] == '+' && hex4(b, i + 2) {
+            let after = i + 6
+            if after >= n || is_space(b[after]) {
+                let end = after
+                let j = after
+                while j < n && is_space(b[j]) {
+                    let ws = j
+                    while ws < n && is_space(b[ws]) { ws += 1 }
+                    if ws + 5 < n && b[ws] == 'U' && b[ws + 1] == '+' && hex4(b, ws + 2) {
+                        let next = ws + 6
+                        if next >= n || is_space(b[next]) {
+                            end = next
+                            j = next
+                            continue
+                        }
+                    }
+                    break
+                }
+                all.push(Candidate { kind: UNICODE_KIND, start: offset + i, end: offset + end })
+                i = end
+                continue
+            }
+        }
+        if c == '\\' {
+            let end: u64 = 0
+            if i + 7 < n && b[i + 1] == '\\' && (b[i + 2] == 'u' || b[i + 2] == 'U') && hex4(b, i + 3) {
+                end = escapes_end(b, i + 7)
+            } else if i + 5 < n && (b[i + 1] == 'u' || b[i + 1] == 'U') && hex4(b, i + 2) {
+                end = escapes_end(b, i + 6)
+            }
+            if end > 0 {
+                all.push(Candidate { kind: UNICODE_KIND, start: offset + i, end: offset + end })
+                i = end
+                continue
+            }
+        }
+        if is_b64(c) {
+            let start = i
+            let all_hex = is_hex(c)
+            i += 1
+            if all_hex {
+                while i < n && is_hex(b[i]) { i += 1 }
+            }
+            if i < n && is_b64(b[i]) {
+                all_hex = false
+                while i < n && is_b64(b[i]) { i += 1 }
+            }
+            let run = i - start
+            let end = i
+            let eq: u64 = 0
+            while eq < 2 && end < n && b[end] == '=' {
+                eq += 1
+                end += 1
+            }
+            if all_hex && run >= 32 {
+                all.push(Candidate { kind: HEX_KIND, start: offset + start, end: offset + start + run })
+            } else if run >= MIN_BASE64_RUN && possible_base64_prefix(b[start..end]) {
+                all.push(Candidate { kind: BASE64_KIND, start: offset + start, end: offset + end })
+            }
+            continue
+        }
+        i += 1
+    }
+    let total = all.len() - base_len
+    if total <= 1 {
+        return
+    }
+    // Compact after checking neighbours; writes never reach an unread candidate.
+    let w = base_len
+    for k in base_len..all.len() {
+        let m = all[k]
+        if k > base_len {
+            let p = all[k - 1]
+            if touches(m, p) && precedence(p.kind) > precedence(m.kind) {
+                continue
+            }
+        }
+        if k + 1 < all.len() {
+            let q = all[k + 1]
+            if touches(m, q) && precedence(q.kind) > precedence(m.kind) {
+                continue
+            }
+        }
+        all[w] = m
+        w += 1
+    }
+    all.truncate(w)
+}
+
+/// betterleaks' skip from `i` towards `marker`: look back from every sixteenth byte; a non-Base64
+/// byte proves every run through it too short, so continue after the last one in the window.
+/// That walk stops at the first window of 16 Base64 bytes starting at most at `marker - 16`, if
+/// any, which bit masks find directly. Otherwise it stops within 16 bytes of `marker`, where the
+/// caller jumps to a `%` or `\` marker, or to the end, whatever the exact stop. Only before a
+/// `U+` marker does the exact stop matter; there the walk runs step by step.
+priv fn skip_short_runs(b: [u8], from: u64, marker: u64) -> u64 {
+    let last = marker - MIN_BASE64_RUN
+    let pos = from
+    loop {
+        let starts = run16_starts(base64_mask64(b, pos))
+        let span = std.num.min(last - pos, 48)
+        let hits = starts & ((1u64 << (span + 1)) - 1)
+        if hits != 0 {
+            return pos + hits.trailing_zeros()
+        }
+        if pos + 48 >= last {
+            break
+        }
+        pos += 49
+    }
+    if marker == b.len() || b[marker] == '%' || b[marker] == '\\' {
+        return marker
+    }
+    let i = from
+    while i + MIN_BASE64_RUN <= marker {
+        let window = (base64_mask64(b, i) ^ std.u64.MAX) & 0xFFFF
+        if window == 0 {
+            break
+        }
+        i += 64 - window.leading_zeros()
+    }
+    i
+}
+
+/// Bit k set when bits k..k+15 of `m` are all set.
+@inline(always)
+priv fn run16_starts(m: u64) -> u64 {
+    let r1 = m & (m >> 1)
+    let r2 = r1 & (r1 >> 2)
+    let r4 = r2 & (r2 >> 4)
+    r4 & (r4 >> 8)
+}
+
+/// Bit k is set when `b[at + k]` is in `[0-9A-Za-z_/+-]`, for the 64 bytes from `at`; bytes past
+/// the end count as not Base64.
+priv fn base64_mask64(b: [u8], at: u64) -> u64 {
+    base64_mask32(b, at).to_u64() | (base64_mask32(b, at + 32).to_u64() << 32)
+}
+
+@inline(always)
+priv fn base64_mask32(b: [u8], at: u64) -> u32 {
+    let v = if at + 32 <= b.len() {
+        std.simd.u8x32.load(b, at)
+    } else if at < b.len() {
+        std.simd.u8x32.load_tail(b, at, 0)
+    } else {
+        std.simd.u8x32.splat(0)
+    }
+    let letters = std.simd.u8x32.in_range(v | std.simd.u8x32.splat(0x20), 'a', 'z')
+    let digits = std.simd.u8x32.in_range(v, '0', '9')
+    // '+', '-' and '/' are the odd bytes of 0x2B..0x2F.
+    let signs = std.simd.u8x32.in_range(v, '+', '/') & ((v & std.simd.u8x32.splat(1)) == std.simd.u8x32.splat(1))
+    let underscore = v == std.simd.u8x32.splat('_')
+    std.simd.boolx32.bitmask(letters | digits | signs | underscore)
+}
+
+/// `appendEncodingMatchesAfterPass`: on pass 2 and later, tokenize only the lines the previous
+/// pass's segments touched. Unmodified lines produced no decodable segment last pass, and no
+/// token crosses `\n` except `U+XXXX` runs, so a dirty range holding `U+` falls back to a full
+/// scan, as does a dirty total of half the text.
+priv fn append_matches_after_pass(mut all: Vec<Candidate>, mut dirty: Vec<(u64, u64)>, b: [u8], preds: [Segment]) {
+    let n = b.len()
+    if n == 0 {
+        return
+    }
+    dirty.clear()
+    let dirty_bytes: u64 = 0
+    let covered_end: u64 = 0
+    for p in preds {
+        // At equality the segment ends just after a newline, so decoding may also expose a token
+        // on the next line.
+        if p.decoded_end < covered_end {
+            continue
+        }
+        let lo = covered_end
+        if p.decoded_start > covered_end {
+            if std.bytes.rfind_byte(b[covered_end..p.decoded_start], '\n') is .Some(k) {
+                lo += k + 1
+            }
+        }
+        let nl = std.bytes.find_byte(b, p.decoded_end, n, '\n')
+        let hi = if nl < n { nl + 1 } else { n }
+        if dirty.len() > 0 && lo == covered_end {
+            let last = dirty.len() - 1
+            dirty[last] = (dirty[last].0, hi)
+        } else {
+            dirty.push((lo, hi))
+        }
+        dirty_bytes += hi - lo
+        if dirty_bytes >= n / 2 {
+            append_matches(mut all, b, 0)
+            return
+        }
+        covered_end = hi
+        if covered_end == n {
+            break
+        }
+    }
+    let base_len = all.len()
+    for k in 0..dirty.len() {
+        let (lo, hi) = dirty[k]
+        let sub = b[lo..hi]
+        if std.bytes.find(sub, 0, sub.len(), "U+") < sub.len() {
+            all.truncate(base_len)
+            append_matches(mut all, b, 0)
+            return
+        }
+        append_matches(mut all, sub, lo)
+    }
+}
+
+/// Absorb `\\uXXXX` and `\uXXXX` items directly following `at`.
+priv fn escapes_end(b: [u8], at: u64) -> u64 {
+    let n = b.len()
+    let j = at
+    loop {
+        if j + 6 < n && b[j] == '\\' && b[j + 1] == '\\' && (b[j + 2] == 'u' || b[j + 2] == 'U') && hex4(b, j + 3) {
+            j += 7
+            continue
+        }
+        if j + 5 < n && b[j] == '\\' && (b[j + 1] == 'u' || b[j + 1] == 'U') && hex4(b, j + 2) {
+            j += 6
+            continue
+        }
+        break
+    }
+    j
+}
+
+/// `startEnd.overlaps`: intersecting or touching.
+priv fn touches(a: Candidate, b: Candidate) -> bool { b.start <= a.end && b.end >= a.start }
+
+/// Append the decoding of one candidate to `out`. `false` when it fails; the caller drops what
+/// was appended.
+priv fn decode_into(kind: u64, encoded: [u8], mut out: std.bytes.Bytes) -> bool {
+    if kind == PERCENT_KIND {
+        percent_into(encoded, mut out)
+    } else if kind == UNICODE_KIND {
+        unicode_into(encoded, mut out)
+        true
+    } else if kind == HEX_KIND {
+        hex_into(encoded, mut out)
+    } else {
+        base64_into(encoded, mut out)
+    }
+}
+
+/// "Printable": a byte in `0x09..0x7E`.
+@inline(always)
+priv fn printable(b: u8) -> bool { b > 8 && b < 127 }
+
+priv fn as_str(move out: std.bytes.Bytes, ok: bool) -> str {
+    if !ok {
+        return ""
+    }
+    out.into_str() ?? ""
+}
+
+/// Replace each `%XX`; every decoded byte must be printable, or the token fails (`""`).
+pub fn decode_percent(encoded: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let ok = percent_into(encoded, mut out)
+    as_str(move out, ok)
+}
+
+priv fn percent_into(b: [u8], mut out: std.bytes.Bytes) -> bool {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        let p = std.bytes.find_byte(b, i, n, '%')
+        out.push_bytes(b[i..p])
+        if p >= n {
+            break
+        }
+        if p + 2 < n {
+            let n1 = HEX_VALUES[b[p + 1].to_u64()]
+            let n2 = HEX_VALUES[b[p + 2].to_u64()]
+            if n1 != 255 && n2 != 255 {
+                let v = (n1 << 4) | n2
+                if !printable(v) {
+                    return false
+                }
+                out.push_byte(v)
+                i = p + 3
+                continue
+            }
+        }
+        out.push_byte('%')
+        i = p + 1
+    }
+    true
+}
+
+/// Even length, at least one digit, every decoded byte printable.
+pub fn decode_hex(encoded: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let ok = hex_into(encoded, mut out)
+    as_str(move out, ok)
+}
+
+priv fn hex_into(b: [u8], mut out: std.bytes.Bytes) -> bool {
+    if b.len() % 2 != 0 {
+        return false
+    }
+    let digit = false
+    for c in b {
+        if c >= '0' && c <= '9' {
+            digit = true
+            break
+        }
+    }
+    if !digit {
+        return false
+    }
+    let i: u64 = 0
+    while i < b.len() {
+        let n1 = HEX_VALUES[b[i].to_u64()]
+        let n2 = HEX_VALUES[b[i + 1].to_u64()]
+        if n1 == 255 || n2 == 255 {
+            return false
+        }
+        let v = (n1 << 4) | n2
+        if !printable(v) {
+            return false
+        }
+        out.push_byte(v)
+        i += 2
+    }
+    true
+}
+
+/// `possibleBase64Prefix`: a first quartet of known bytes must decode to three printable bytes.
+pub fn possible_base64_prefix(v: [u8]) -> bool {
+    if v.len() < 4 {
+        return true
+    }
+    let a = B64_VALUES[v[0].to_u64()]
+    let b = B64_VALUES[v[1].to_u64()]
+    let c = B64_VALUES[v[2].to_u64()]
+    let d = B64_VALUES[v[3].to_u64()]
+    if a == 255 || b == 255 || c == 255 || d == 255 {
+        return true
+    }
+    printable((a << 2) | (b >> 4)) && printable(((b & 15) << 4) | (c >> 2)) && printable(((c & 3) << 6) | d)
+}
+
+/// Needs one of `0-9 + / - _`; then Go's `StdEncoding`, `RawURLEncoding`, `RawStdEncoding` and
+/// `URLEncoding` in that order, the first that decodes to printable bytes.
+pub fn decode_base64(encoded: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let ok = base64_into(encoded, mut out)
+    as_str(move out, ok)
+}
+
+priv fn base64_into(b: [u8], mut out: std.bytes.Bytes) -> bool {
+    let likely = false
+    for c in b {
+        if (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '-' || c == '_' {
+            likely = true
+            break
+        }
+    }
+    if !likely {
+        return false
+    }
+    let at = out.len()
+    if go_base64(b, false, true, mut out) { return true }
+    out.truncate(at)
+    if go_base64(b, true, false, mut out) { return true }
+    out.truncate(at)
+    if go_base64(b, false, false, mut out) { return true }
+    out.truncate(at)
+    if go_base64(b, true, true, mut out) { return true }
+    out.truncate(at)
+    false
+}
+
+/// The value of `c` in the URL or standard alphabet, or 255.
+@inline(always)
+priv fn b64_value(c: u8, url: bool) -> u8 {
+    let v = B64_VALUES[c.to_u64()]
+    if v >= 62 && (c == '+' || c == '/') == url {
+        return 255
+    }
+    v
+}
+
+/// Go `encoding/base64` decoding (non-strict: padding bits may be non-zero; `\r` and `\n` are
+/// skipped) with the URL or standard alphabet, padded or raw, appended to `out`. `true` when it
+/// decodes and every decoded byte is printable.
+priv fn go_base64(input: [u8], url: bool, padded: bool, mut out: std.bytes.Bytes) -> bool {
+    let count: u64 = 0
+    let pads: u64 = 0
+    for c in input {
+        if c == '\r' || c == '\n' {
+            continue
+        }
+        if c == '=' {
+            if !padded {
+                return false
+            }
+            pads += 1
+            continue
+        }
+        if pads > 0 || b64_value(c, url) == 255 {
+            return false
+        }
+        count += 1
+    }
+    let rem = count % 4
+    if padded {
+        if (count + pads) % 4 != 0 || pads > 2 {
+            return false
+        }
+        if pads > 0 && rem + pads != 4 {
+            return false
+        }
+        if pads == 0 && rem != 0 {
+            return false
+        }
+    }
+    if rem == 1 {
+        return false
+    }
+    let acc: u32 = 0
+    let k: u64 = 0
+    for c in input {
+        if c == '\r' || c == '\n' || c == '=' {
+            continue
+        }
+        acc = (acc << 6) | b64_value(c, url).to_u32()
+        k += 1
+        if k == 4 {
+            let x = ((acc >> 16) & 255).to_u8()
+            let y = ((acc >> 8) & 255).to_u8()
+            let z = (acc & 255).to_u8()
+            if !printable(x) || !printable(y) || !printable(z) {
+                return false
+            }
+            out.push_byte(x)
+            out.push_byte(y)
+            out.push_byte(z)
+            acc = 0
+            k = 0
+        }
+    }
+    if k >= 2 {
+        let n = acc << (6 * (4 - k)).to_u32()
+        let x = ((n >> 16) & 255).to_u8()
+        if !printable(x) {
+            return false
+        }
+        out.push_byte(x)
+        if k == 3 {
+            let y = ((n >> 8) & 255).to_u8()
+            if !printable(y) {
+                return false
+            }
+            out.push_byte(y)
+        }
+    }
+    true
+}
+
+/// `decodeUnicode`: `U+XXXX` code points when the token has `U+`, else `\uXXXX`/`\\uXXXX`
+/// escapes. Output is not checked for printability; surrogates become U+FFFD.
+pub fn decode_unicode(encoded: str) -> str {
+    let out = std.bytes.Bytes.new()
+    unicode_into(encoded, mut out)
+    as_str(move out, true)
+}
+
+priv fn unicode_into(b: [u8], mut out: std.bytes.Bytes) {
+    if std.bytes.find(b, 0, b.len(), "U+") < b.len() {
+        code_points_into(b, mut out)
+    } else if std.bytes.find(b, 0, b.len(), "\\u") < b.len() || std.bytes.find(b, 0, b.len(), "\\U") < b.len() {
+        escapes_into(b, mut out)
+    } else {
+        out.push_bytes(b)
+    }
+}
+
+priv fn parse_hex4(b: [u8], at: u64) -> Option<u32> {
+    if at + 4 > b.len() {
+        return .None
+    }
+    let v: u32 = 0
+    for k in 0..4 {
+        let n = HEX_VALUES[b[at + k].to_u64()]
+        if n == 255 {
+            return .None
+        }
+        v = (v << 4) | n.to_u32()
+    }
+    .Some(v)
+}
+
+/// Go `utf8.EncodeRune`: surrogates encode as U+FFFD.
+priv fn push_rune(mut out: std.bytes.Bytes, r: u32) {
+    let v = if r >= 0xD800 && r <= 0xDFFF { 0xFFFD } else { r }
+    let _ = out.push_scalar(v)
+}
+
+priv fn code_points_into(b: [u8], mut out: std.bytes.Bytes) {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 5 < n && b[i] == 'U' && b[i + 1] == '+' {
+            if parse_hex4(b, i + 2) is .Some(r) {
+                push_rune(mut out, r)
+                i += 6
+                if i < n && (b[i] == ' ' || b[i] == '\t') && i + 6 < n && b[i + 1] == 'U' && b[i + 2] == '+' {
+                    i += 1
+                }
+                continue
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+}
+
+priv fn escapes_into(b: [u8], mut out: std.bytes.Bytes) {
+    let n = b.len()
+    let i: u64 = 0
+    while i < n {
+        if b[i] == '\\' {
+            if i + 6 < n && b[i + 1] == '\\' && (b[i + 2] == 'u' || b[i + 2] == 'U') {
+                if parse_hex4(b, i + 3) is .Some(r) {
+                    push_rune(mut out, r)
+                    i += 7
+                    continue
+                }
+            }
+            if i + 5 < n && (b[i + 1] == 'u' || b[i + 1] == 'U') {
+                if parse_hex4(b, i + 2) is .Some(r) {
+                    push_rune(mut out, r)
+                    i += 6
+                    continue
+                }
+            }
+        }
+        out.push_byte(b[i])
+        i += 1
+    }
+}
+
+/// `s[lo..hi]`, widened to character boundaries so it never traps.
+pub fn sub(s: str, lo: u64, hi: u64) -> str {
+    let n = s.len()
+    let a = s.floor_char_boundary(std.num.min(lo, n))
+    let z = std.num.min(std.num.max(hi, a), n)
+    while z < n && !s.is_char_boundary(z) { z += 1 }
+    let v: view str = s[a..z]
+    v.to_owned()
+}

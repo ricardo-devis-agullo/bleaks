@@ -1,0 +1,87 @@
+namespace tok
+
+// Dictionary-word search over the DAWG in data_words.blood.
+//
+// betterleaks lowercases with Go's `strings.ToLower` and looks every substring
+// up in a set of `a`..`z` words, so only runs of lowercased ASCII letters can
+// match. Under Go 1.26 the only non-ASCII characters that lowercase to ASCII
+// are U+0130 (to `i`) and U+212A (to `k`); every other non-ASCII byte, valid
+// or not, breaks a run. Those two sequences start with a lead byte, so they
+// decode the same wherever they appear, even after invalid bytes.
+
+priv const NOT_LETTER: u8 = 0xFF
+priv const STACK_TEXT: u64 = 256
+
+/// The length of the longest word in `text`, scanning only until one of at
+/// least `enough` letters is found (then that one's length); 0 if none.
+priv fn longest_word(text: [u8], enough: u64) -> u64 {
+    if text.len() <= STACK_TEXT {
+        let codes: [u8; 256] = [0; 256]
+        let n = letter_codes(text, mut codes)
+        return scan_words(codes[0..n], enough)
+    }
+    let codes = Vec.filled<u8>(text.len(), 0)
+    let n = letter_codes(text, mut codes)
+    scan_words(codes[0..n], enough)
+}
+
+/// Writes each character of `text`, lowercased, as a letter index 0..25 or
+/// NOT_LETTER, and returns how many were written.
+priv fn letter_codes(text: [u8], mut codes: [u8]) -> u64 {
+    let n = text.len()
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < n {
+        let c = text[i]
+        let code = NOT_LETTER
+        if c >= 'a' && c <= 'z' {
+            code = c - 'a'
+        } else if c >= 'A' && c <= 'Z' {
+            code = c - 'A'
+        } else if c == 0xC4 && i + 1 < n && text[i + 1] == 0xB0 {
+            code = 'i' - 'a'
+            i += 1
+        } else if c == 0xE2 && i + 2 < n && text[i + 1] == 0x84 && text[i + 2] == 0xAA {
+            code = 'k' - 'a'
+            i += 2
+        }
+        codes[k] = code
+        k += 1
+        i += 1
+    }
+    k
+}
+
+priv fn scan_words(codes: [u8], enough: u64) -> u64 {
+    let nodes: [u64] = DAWG_NODES
+    let edges: [u16] = DAWG_EDGES
+    let root = nodes[DAWG_ROOT]
+    let n = codes.len()
+    let best: u64 = 0
+    for start in 0..n {
+        let node = root
+        let j = start
+        while j < n {
+            let c = codes[j]
+            if c == NOT_LETTER {
+                break
+            }
+            let bit: u64 = 1 << c.to_u64()
+            if node & bit == 0 {
+                break
+            }
+            node = nodes[edges[(node >> 32) + (node & (bit - 1)).popcount()].to_u64()]
+            j += 1
+            if node & 0x4000000 != 0 {
+                let len = j - start
+                if len >= enough {
+                    return len
+                }
+                if len > best {
+                    best = len
+                }
+            }
+        }
+    }
+    best
+}

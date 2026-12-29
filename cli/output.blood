@@ -1,0 +1,261 @@
+namespace bleaks.cli
+
+// Finding output (SPEC §6.1-6.3; `cmd/findings_collector.go`): pretty findings or JSONL on
+// stdout, a JSON or JSONL report file (or `-o -`), the scan block and the finding counts.
+// Findings are written in batches as the scan produces them.
+
+priv fn pairs(m: Map<str, str>) -> Vec<bleaks.report.v2.Pair> {
+    let out: Vec<bleaks.report.v2.Pair> = []
+    m.for_each { k, v => out.push(bleaks.report.v2.Pair { key: k.clone(), value: v.clone() }) }
+    out
+}
+
+priv fn u(x: i64) -> u64 { if x < 0 { 0 } else { x.to_u64() } }
+
+priv fn report_match(m: bleaks.Match) -> bleaks.report.v2.ReportMatch {
+    bleaks.report.v2.ReportMatch {
+        full: m.full.clone(),
+        value: m.value.clone(),
+        entropy: m.entropy.clone(),
+        fingerprint: m.fingerprint.clone(),
+        captures: pairs(m.captures),
+        context: m.context.clone(),
+        line: m.line.clone(),
+        line_column_offset: u(m.line_column_offset),
+        value_offset: u(m.value_offset),
+    }
+}
+
+priv fn report_location(l: bleaks.Location) -> bleaks.report.v2.ReportLocation {
+    bleaks.report.v2.ReportLocation { path: l.path.clone(), start_line: u(l.start_line), end_line: u(l.end_line), start_column: u(l.start_column), end_column: u(l.end_column) }
+}
+
+/// A detector finding as a report finding, with every attribute.
+pub fn to_report(f: bleaks.Finding) -> bleaks.report.v2.ReportFinding {
+    let sets: Vec<bleaks.report.v2.ComponentSet> = []
+    for s in f.component_sets {
+        let comps: Vec<bleaks.report.v2.ComponentFinding> = []
+        for c in s.components {
+            comps.push(bleaks.report.v2.ComponentFinding {
+                rule_hash: c.rule_hash.clone(),
+                rule_id: c.rule_id.clone(),
+                optional: c.optional,
+                matched: report_match(c.matched),
+                location: report_location(c.location),
+                encodings: c.encodings.clone(),
+                decode_depth: u(c.decode_depth),
+            })
+        }
+        sets.push(bleaks.report.v2.ComponentSet { components: comps })
+    }
+    bleaks.report.v2.ReportFinding {
+        rule_id: f.rule_id.clone(),
+        rule_hash: f.rule_hash.clone(),
+        description: f.description.clone(),
+        confidence: f.confidence.clone(),
+        encodings: f.encodings.clone(),
+        decode_depth: u(f.decode_depth),
+        matched: report_match(f.matched),
+        attributes: pairs(f.attributes),
+        location: report_location(f.location),
+        component_sets: sets,
+        component_sets_truncated: f.component_sets_truncated,
+        tags: f.tags.clone(),
+    }
+}
+
+/// Where findings go and what has been written so far.
+pub struct Output {
+    /// Pretty findings on stdout.
+    pub pretty: bool = false
+    /// JSONL envelopes on stdout.
+    pub stdout_jsonl: bool = false
+    pub color: bool = true
+    pub redact: u64 = 0
+    pub width: u64 = 100
+    /// `-o` path: `""` none, `-` stdout.
+    pub report_path: str = ""
+    pub report_format: bleaks.report.v2.OutputFormat = .Json
+    /// Findings written to the report so far (JSON comma placement).
+    pub report_count: u64 = 0
+    pub summary: bleaks.report.v2.ScanSummary = bleaks.report.v2.ScanSummary {}
+    priv stdout_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv report_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// A write failed: later findings are no longer delivered.
+    pub failed: str = ""
+}
+
+/// `newFindingCollector`: choose the destinations and start the report document. Fails with
+/// betterleaks' message for a bad `-o` path.
+pub fn Output.open(c: Cli, no_color: bool) -> Output needs { std.sys.Fs, std.sys.Env } fails { OutputError } {
+    let o = Output { color: !no_color, redact: c.redact, report_path: c.output.clone() }
+    o.width = bleaks.report.v2.pretty_width(std.sys.Env.var("COLUMNS") ?? "")
+    if !c.silent && c.output != "-" {
+        if c.jsonl {
+            o.stdout_jsonl = true
+        } else {
+            o.pretty = true
+        }
+    }
+    if c.output.is_empty() {
+        return o
+    }
+    o.report_format = bleaks.report.v2.output_format(c.output, c.jsonl) catch { e => fail OutputError { msg: e.msg } }
+    if c.output != "-" {
+        let fd = std.sys.Fs.open(c.output, .Truncate) catch {
+            e => fail OutputError { msg: "create output ${quote_go(c.output)}: open ${c.output}: ${io_reason(e)}" }
+        }
+        std.sys.Fs.close(move fd) catch { _ => {} }
+    }
+    if o.report_format == .Json {
+        bleaks.report.v2.json_begin(mut o.report_buf)
+    }
+    o
+}
+
+/// A finding destination that cannot be set up (exit 1).
+pub struct OutputError {
+    pub msg: str
+}
+
+pub fn quote_go(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    bleaks.report.v2.push_go_quoted(mut out, s)
+    out.push_byte('"')
+    out.to_str() ?? s.clone()
+}
+
+/// The `os.PathError` text of an I/O failure.
+pub fn io_reason(e: std.sys.IoError) -> str {
+    match e.kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .IsDir => "is a directory",
+        .NotDir => "not a directory",
+        _ => "input/output error",
+    }
+}
+
+/// `findingCollector.Add` for a batch: pretty output, redacted copies for JSON writers, counts.
+pub fn Output.add(mut o: Output, findings: Vec<bleaks.report.v2.ReportFinding>) {
+    if !o.failed.is_empty() {
+        return
+    }
+    o.add_rendered(o.renderer().render(findings))
+}
+
+/// What `Output.add` needs to turn findings into output text, so workers can render their own
+/// findings and the output only appends the text.
+@derive(Copy)
+pub struct Renderer {
+    priv pretty: bool
+    priv stdout_jsonl: bool
+    priv report: bool
+    priv json: bool
+    priv opts: bleaks.report.v2.PrettyOptions
+    priv redact: u64
+}
+
+/// Findings rendered for one output: the text for each destination and the counts.
+pub struct Rendered {
+    priv stdout: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// JSON findings each start with `,\n ` (the first finding of a report drops the comma).
+    priv report: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv report_count: u64 = 0
+    priv summary: bleaks.report.v2.ScanSummary = bleaks.report.v2.ScanSummary {}
+}
+
+pub fn Output.renderer(o: Output) -> Renderer {
+    Renderer {
+        pretty: o.pretty,
+        stdout_jsonl: o.stdout_jsonl,
+        report: !o.report_path.is_empty(),
+        json: o.report_format == .Json,
+        opts: bleaks.report.v2.PrettyOptions { color: o.color, redact: o.redact, width: o.width },
+        redact: o.redact,
+    }
+}
+
+pub fn Renderer.render(r: Renderer, findings: [bleaks.report.v2.ReportFinding]) -> Rendered {
+    let out = Rendered {}
+    for f in findings {
+        if r.pretty {
+            bleaks.report.v2.write_pretty(mut out.stdout, f, r.opts)
+        }
+        if r.stdout_jsonl || r.report {
+            let g = if r.redact > 0 { bleaks.report.v2.redacted_copy(f, r.redact) } else { f.clone() }
+            if r.stdout_jsonl {
+                bleaks.report.v2.jsonl_finding(mut out.stdout, g)
+            }
+            if r.report {
+                if r.json {
+                    bleaks.report.v2.json_finding(mut out.report, 1, g)
+                } else {
+                    bleaks.report.v2.jsonl_finding(mut out.report, g)
+                }
+                out.report_count += 1
+            }
+            out.summary.count(g)
+        } else {
+            out.summary.count(f)
+        }
+    }
+    out
+}
+
+/// Append rendered findings.
+pub fn Output.add_rendered(mut o: Output, r: Rendered) {
+    if !o.failed.is_empty() {
+        return
+    }
+    o.stdout_buf.push_bytes(r.stdout.view_of())
+    let rb: [u8] = r.report.view_of()
+    if o.report_format == .Json && o.report_count == 0 && rb.len() > 0 {
+        o.report_buf.push_bytes(rb[1..rb.len()])
+    } else {
+        o.report_buf.push_bytes(rb)
+    }
+    o.report_count += r.report_count
+    o.summary.merge(r.summary)
+}
+
+/// Write what the buffers hold.
+pub fn Output.flush(mut o: Output) needs { std.sys.Fs, std.sys.Stdio } {
+    if o.stdout_buf.len() > 0 {
+        std.sys.Stdio.write_out(o.stdout_buf.view_of()) catch { _ => o.failed = "write stdout" }
+        o.stdout_buf.clear()
+    }
+    if o.report_buf.len() > 0 {
+        if o.report_path == "-" {
+            std.sys.Stdio.write_out(o.report_buf.view_of()) catch { _ => o.failed = "write stdout" }
+        } else {
+            append_file(o.report_path, o.report_buf.view_of()) catch { e => o.failed = "write ${o.report_path}: ${io_reason(e)}" }
+        }
+        o.report_buf.clear()
+    }
+}
+
+priv fn append_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    let r = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if r is .Err(e) {
+        fail e
+    }
+}
+
+/// `findingCollector.Close`: the scan block after the findings (JSONL line or JSON tail).
+pub fn Output.close(mut o: Output) needs { std.sys.Fs, std.sys.Stdio } {
+    if o.stdout_jsonl {
+        bleaks.report.v2.jsonl_scan(mut o.stdout_buf, o.summary)
+    }
+    if !o.report_path.is_empty() {
+        if o.report_format == .Json {
+            bleaks.report.v2.json_end(mut o.report_buf, o.report_count, o.summary)
+        } else {
+            bleaks.report.v2.jsonl_scan(mut o.report_buf, o.summary)
+        }
+    }
+    o.flush()
+}

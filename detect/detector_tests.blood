@@ -1,0 +1,638 @@
+namespace bleaks.detect
+
+// Ported from betterleaks scan/scanner_test.go, scan/specificity_test.go,
+// scan/components_test.go and scan/location_test.go.
+
+priv fn scanner(rules: Vec<bleaks.config.Rule>, options: Options) -> Detector fails { bleaks.config.ConfigError, FilterError } {
+    scanner_with(rules, "", options)?
+}
+
+priv fn scanner_with(rules: Vec<bleaks.config.Rule>, filter: str, options: Options) -> Detector fails { bleaks.config.ConfigError, FilterError } {
+    let cfg = bleaks.config.prepare(bleaks.config.Config { rules: rules.clone(), filter: filter.clone() })?
+    Detector.new(cfg, options.clone())?
+}
+
+/// Whether building the scanner fails.
+priv fn refused(rules: Vec<bleaks.config.Rule>, options: Options) -> bool {
+    let r: Option<Detector> = try scanner(rules, options)
+    r.is_none()
+}
+
+priv fn toml_scanner(text: str, options: Options) -> Detector fails { bleaks.config.ConfigError, FilterError } {
+    let cfg = provide { std.sys.MemFs } { bleaks.config.load_text(text, "")? }
+    Detector.new(cfg, options.clone())?
+}
+
+/// `ScanString`: one fragment, no attributes.
+priv fn scan(d: Detector, text: str) -> Vec<bleaks.Finding> {
+    let sc = d.scratch()
+    d.detect(bleaks.Fragment { raw: text.clone() }, mut sc)
+}
+
+priv fn scan_fragment(d: Detector, f: bleaks.Fragment) -> Vec<bleaks.Finding> {
+    let sc = d.scratch()
+    d.detect(f, mut sc)
+}
+
+priv fn ids(findings: Vec<bleaks.Finding>) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in findings {
+        out.push(f.rule_id.clone())
+    }
+    out
+}
+
+priv fn rule(id: str, regex: str) -> bleaks.config.Rule { bleaks.config.Rule { id: id.clone(), regex_source: regex.clone() } }
+
+/// Standard padded base64.
+priv fn b64(s: str) -> str {
+    let alphabet: [u8] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let b: [u8] = s
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        let n = std.num.min(3, b.len() - i)
+        let v: u32 = b[i].to_u32() << 16
+        if n > 1 { v = v | (b[i + 1].to_u32() << 8) }
+        if n > 2 { v = v | b[i + 2].to_u32() }
+        out.push_byte(alphabet[((v >> 18) & 63).to_u64()])
+        out.push_byte(alphabet[((v >> 12) & 63).to_u64()])
+        out.push_byte(if n > 1 { alphabet[((v >> 6) & 63).to_u64()] } else { '=' })
+        out.push_byte(if n > 2 { alphabet[(v & 63).to_u64()] } else { '=' })
+        i += 3
+    }
+    out.to_str() ?? ""
+}
+
+priv fn repeat(s: str, n: u64) -> str {
+    let out = ""
+    for _i in 0..n { out.push(s) }
+    out
+}
+
+test "specificity uses source ranges" {
+    let cases: Vec<(str, str, str, Vec<str>)> = [
+        ("keys:\n child: VALUE", "VALUE", "keys:\\n child: (VALUE)", ["specific"]),
+        ("provider:\n VALUE", "provider:\\n (VALUE)", "VALUE", ["specific"]),
+        ("provider=VALUE other=VALUE", "provider=(VALUE)", "other=(VALUE)", ["specific", "generic"]),
+        ("provider=VALUE\nother=VALUE", "provider=(VALUE)", "other=(VALUE)", ["specific", "generic"]),
+        ("provider=FIRST other=VALUE", "provider=(FIRST) other=VALUE", "other=(VALUE)", ["specific", "generic"]),
+        ("provider=prefix-VALUE-suffix", "provider=(prefix-VALUE-suffix)", "VALUE", ["specific"]),
+        ("%70rovider=VALUE", "provider=(VALUE)", "VALUE", ["specific"]),
+        ("prefix%31=VALUE", "prefix1=(VALUE)", "VALUE", ["specific"]),
+        ("%2570rovider=VALUE", "provider=(VALUE)", "VALUE", ["specific"]),
+        ("%70rovider=VALUE; other=VALUE", "provider=(VALUE)", "VALUE", ["generic", "specific"]),
+        ("%70rovider=VALUE; suffix%31", "provider=(VALUE)", "VALUE", ["specific"]),
+        (b64("provider=VALUE padding for decoding"), "provider=(VALUE)", "VALUE", ["specific"]),
+        (b64("%70rovider=VALUE padding for decoding"), "provider=(VALUE)", "VALUE", ["specific"]),
+    ]
+    for c in cases {
+        let s = bleaks.config.Rule { id: "specific", regex_source: c.1.clone(), specificity: 100 }
+        let d = scanner([s, rule("generic", c.2)], Options { max_decode_depth: 2 })?
+        assert ids(scan(d, c.0)) == c.3
+    }
+}
+
+test "specificity source range limitations" {
+    for c in [("provider=VALUE other=VALUE", "provider=(VALUE) other=VALUE"), (b64("provider=VALUE other=VALUE"), "provider=(VALUE)")] {
+        let s = bleaks.config.Rule { id: "specific", regex_source: c.1.clone(), specificity: 100 }
+        let d = scanner([s, rule("generic", "other=(VALUE)")], Options { max_decode_depth: 1 })?
+        assert ids(scan(d, c.0)) == ["specific"]
+    }
+}
+
+test "specificity uses component source ranges" {
+    let owner = bleaks.config.Rule { id: "owner", regex_source: "owner=(ROOT)", specificity: -10, components: [bleaks.config.Component { rule_id: "part", within: "5L" }] }
+    let part = bleaks.config.Rule { id: "part", regex_source: "credential:\\n (prefix-VALUE-suffix)", specificity: 100, skip_report: true }
+    let d = scanner([owner, part, rule("generic", "VALUE")], Options {})?
+    let f = scan(d, "owner=ROOT\ncredential:\n prefix-VALUE-suffix\nother=VALUE")
+    assert ids(f) == ["generic", "owner"]
+    assert f[0].location.start_line == 4
+    assert f[1].component_sets.len() == 1
+}
+
+test "locations overlap" {
+    let a = bleaks.Location { path: "config", start_line: 2, end_line: 3, start_column: 5, end_column: 10 }
+    let cases: Vec<(bleaks.Location, bool)> = [
+        (a.clone(), true),
+        (bleaks.Location { path: "config", start_line: 3, end_line: 3, start_column: 2, end_column: 8 }, true),
+        (bleaks.Location { path: "config", start_line: 3, end_line: 3, start_column: 10, end_column: 15 }, true),
+        (bleaks.Location { path: "config", start_line: 3, end_line: 3, start_column: 11, end_column: 15 }, false),
+        (bleaks.Location { path: "config", start_line: 2, end_line: 2, start_column: 1, end_column: 4 }, false),
+        (bleaks.Location { path: "config", start_line: 1, end_line: 1, start_column: 1, end_column: 100 }, false),
+        (bleaks.Location { path: "other", start_line: 2, end_line: 3, start_column: 5, end_column: 10 }, false),
+        (bleaks.Location { path: "config" }, false),
+    ]
+    for c in cases {
+        assert overlap(a, c.0) == c.1
+        assert overlap(c.0, a) == c.1
+    }
+}
+
+test "equal or filtered specific rules do not suppress" {
+    let cases: Vec<(str, i64, Vec<str>)> = [("", 0, ["specific", "generic"]), ("true", 100, ["generic"])]
+    for c in cases {
+        let s = bleaks.config.Rule { id: "specific", regex_source: "VALUE", specificity: c.1, filter_expr: c.0.clone() }
+        let d = scanner([s, rule("generic", "key=(VALUE)")], Options {})?
+        assert ids(scan(d, "key=VALUE")) == c.2
+    }
+}
+
+test "specificity over long and block-crossing ranges" {
+    let broad = "(?s)provider:\\n.*(VALUE)"
+    for pair in [(broad.clone(), "VALUE"), ("VALUE", broad.clone())] {
+        let s = bleaks.config.Rule { id: "specific", regex_source: pair.0.clone(), specificity: 100 }
+        let d = scanner([s, rule("generic", pair.1)], Options {})?
+        assert ids(scan(d, "provider:\n${repeat("padding\n", 64)}VALUE")) == ["specific"]
+    }
+    let s = bleaks.config.Rule { id: "specific", regex_source: "(?s)provider:\\n.*?(VALUE)\\nEND", specificity: 100 }
+    let d = scanner([s, rule("generic", "VALUE")], Options {})?
+    for prefix in [0u64, 63, 64, 65] {
+        for lines in [61u64, 62, 63, 128] {
+            let raw = "${repeat("padding\n", prefix)}provider:\n${repeat("padding\n", lines)}VALUE\nEND\nVALUE"
+            let f = scan(d, raw)
+            assert ids(f) == ["specific", "generic"]
+            assert f[1].location.start_line == (prefix + lines + 4).to_i64()
+        }
+    }
+    let owner = bleaks.config.Rule { id: "owner", regex_source: "ROOT", specificity: -10, components: [bleaks.config.Component { rule_id: "part" }] }
+    let part = bleaks.config.Rule { id: "part", regex_source: "(?s)credential:\\n.*?(VALUE)\\nEND", specificity: 100, skip_report: true }
+    let e = scanner([owner, part, rule("generic", "VALUE")], Options {})?
+    let f = scan(e, "ROOT\ncredential:\n${repeat("padding\n", 128)}VALUE\nEND\nVALUE")
+    assert ids(f) == ["generic", "owner"]
+    assert f[0].location.start_line == 133
+}
+
+test "ignored fingerprints use the extracted value" {
+    let r = bleaks.config.Rule { id: "token", regex_source: "token=(secret-[a-z]+)", value_group: 1 }
+    for key in ["", "primary test key"] {
+        for input in ["token=secret-ignored token=secret-visible", b64("token=secret-ignored token=secret-visible")] {
+            let base = scanner([r.clone()], Options { max_decode_depth: 2 })?
+            assert scan(base, input).len() == 2
+            let d = scanner([r.clone()], Options { max_decode_depth: 2, hmac_key: key.clone(), ignored: [fingerprint("secret-ignored", key)] })?
+            let f = scan(d, input)
+            assert f.len() == 1
+            assert f[0].matched.value == "secret-visible"
+            assert f[0].matched.fingerprint == fingerprint("secret-visible", key)
+        }
+    }
+    let whole = scanner([r.clone()], Options { ignored: [fingerprint("token=secret-ignored", "")] })?
+    assert scan(whole, "token=secret-ignored").len() == 1
+    assert refused([r.clone()], Options { ignored: [fingerprint("x", "k")] })
+    assert refused([r.clone()], Options { hmac_key: "k", ignored: [fingerprint("x", "")] })
+}
+
+test "ignoring a value removes every rule's finding with it" {
+    let d = scanner([rule("specific", "token-[a-z]+"), bleaks.config.Rule { id: "generic", regex_source: "key=(token-[a-z]+)", specificity: -100 }], Options { ignored: [fingerprint("token-abc", "")] })?
+    assert scan(d, "key=token-abc").len() == 0
+    let e = scanner([rule("specific", "token-[a-z]+"), bleaks.config.Rule { id: "generic", regex_source: "key=(token-[a-z]+)", specificity: -100 }], Options {})?
+    assert ids(scan(e, "key=token-abc")) == ["specific"]
+}
+
+test "ignored fingerprints filter components" {
+    for key in ["", "component test key"] {
+        for optional in [false, true] {
+            for skip in [false, true] {
+                let primary = bleaks.config.Rule { id: "primary", regex_source: "primary-token", components: [bleaks.config.Component { rule_id: "component", within: "1L", optional }] }
+                let component = bleaks.config.Rule { id: "component", regex_source: "companion=(?P<secret>ignored|visible)", skip_report: skip }
+                let d = scanner([primary, component], Options { hmac_key: key.clone(), ignored: [fingerprint("ignored", key)] })?
+                let cases: Vec<(str, Vec<u64>, Vec<u64>)> = [
+                    ("primary-token companion=ignored", [], [0]),
+                    ("primary-token companion=ignored companion=visible", [1], [1]),
+                    ("primary-token", [], [0]),
+                    ("primary-token\ncompanion=ignored", [], [0]),
+                    ("primary-token companion=ignored\nprimary-token companion=visible", [1], [0, 1]),
+                ]
+                for c in cases {
+                    let want = if optional { c.2.clone() } else { c.1.clone() }
+                    let counts: Vec<u64> = []
+                    for f in scan(d, c.0) {
+                        assert f.matched.value != "ignored"
+                        if f.rule_id == "primary" {
+                            counts.push(f.component_sets.len())
+                        }
+                    }
+                    assert counts == want
+                }
+            }
+        }
+    }
+}
+
+test "allow signatures" {
+    let r = rule("test-secret", "secret-[a-z]+")
+    let cases: Vec<(str, Option<Vec<str>>, u64)> = [
+        ("secret-alpha # betterleaks:allow", .None, 0),
+        ("secret-alpha # gitleaks:allow", .None, 0),
+        ("secret-alpha // gitleaks:allow", .None, 0),
+        ("secret-alpha #nosec", .None, 1),
+        ("secret-alpha #nosec", .Some(["#nosec"]), 0),
+        ("secret-alpha # betterleaks:allow", .Some(["#nosec"]), 1),
+        ("secret-alpha betterleaks:allow gitleaks:allow", .Some([]), 1),
+        ("secret-alpha #NOSEC", .Some(["#nosec"]), 1),
+        ("secret-alpha prefix[x],y_suffix", .Some(["unused", "[x],y"]), 0),
+        ("secret-alpha\n#nosec", .Some(["#nosec"]), 1),
+    ]
+    for c in cases {
+        let options = Options {}
+        if c.1 is .Some(sigs) {
+            options.allow_signatures = sigs.clone()
+        }
+        let d = scanner([r.clone()], options)?
+        assert scan(d, c.0).len() == c.2
+    }
+    assert refused([r.clone()], Options { allow_signatures: ["#nosec", ""] })
+    // The marker may sit on any line the match spans.
+    let multi = scanner([rule("block", "BEGIN\\nsecret-[a-z]+")], Options {})?
+    assert scan(multi, "BEGIN # betterleaks:allow\nsecret-alpha").len() == 0
+}
+
+test "path-only rules run once per file on the first fragment" {
+    let d = scanner([bleaks.config.Rule { id: "path-only", path_source: "\\.p12$" }], Options {})?
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("fs.first_fragment", "true")
+    let f = scan_fragment(d, bleaks.Fragment { raw: "aa\n\n", path: "bundle.p12", attributes: attrs.clone() })
+    assert f.len() == 1
+    assert f[0].location == bleaks.Location { path: "bundle.p12" }
+    assert f[0].matched.full == "file detected: bundle.p12"
+    assert f[0].matched.value == "" && f[0].matched.fingerprint == "" && f[0].matched.entropy == ""
+    attrs.insert("fs.first_fragment", "false")
+    assert scan_fragment(d, bleaks.Fragment { raw: "aa\n\n", path: "bundle.p12", attributes: attrs }).len() == 0
+    assert scan_fragment(d, bleaks.Fragment { raw: "aa", path: "bundle.txt" }).len() == 0
+    assert scan(d, "aa").len() == 0
+    // Decoded passes never repeat a path finding.
+    assert scan_fragment(d, bleaks.Fragment { raw: b64("some text that decodes again"), path: "x.p12" }).len() == 1
+}
+
+test "path-only findings honor filters" {
+    let expression = "attributes.path == \"skip.env\" && finding.fragment_raw == \"\" && finding.match_start_idx == 0"
+    for global in [false, true] {
+        let r = bleaks.config.Rule { id: "path", path_source: "\\.env$", filter_expr: if global { "" } else { expression.clone() } }
+        let d = scanner_with([r], if global { expression.clone() } else { "" }, Options {})?
+        for path in ["skip.env", "keep.env"] {
+            for raw in ["content", ""] {
+                let f = scan_fragment(d, bleaks.Fragment { raw: raw.clone(), path: path.clone() })
+                assert f.len() == if path == "skip.env" { 0 } else { 1 }
+                for x in f {
+                    assert x.location.path == path
+                    assert !x.attributes.contains("path")
+                }
+            }
+        }
+    }
+}
+
+test "required and optional components" {
+    let d = toml_scanner("[[rules]]\nid = \"primary\"\nregex = '''primary=([a-z]+)'''\ncomponents = [\n  { id = \"required-component\" },\n  { id = \"optional-component\", optional = true },\n]\n\n[[rules]]\nid = \"required-component\"\nregex = '''required=([a-z]+)'''\nskipReport = true\n\n[[rules]]\nid = \"optional-component\"\nregex = '''optional=([a-z]+)'''\nskipReport = true\n", Options {})?
+    assert scan(d, "primary=secret\noptional=session").len() == 0
+    let one = scan(d, "primary=secret\nrequired=account")
+    assert one.len() == 1
+    assert one[0].component_sets.len() == 1
+    assert one[0].component_sets[0].components.len() == 1
+    let c = one[0].component_sets[0].components[0]
+    assert c.rule_id == "required-component" && !c.optional
+    assert c.matched.value == "account"
+    assert c.matched.fingerprint == fingerprint("account", "")
+    assert c.location.start_line == 2 && c.location.start_column == 1
+    assert c.rule_hash == d.rule_hash(d.config.rule_index("required-component") ?? 0)
+    let two = scan(d, "primary=secret\nrequired=account\noptional=first\noptional=second")
+    assert two.len() == 1
+    assert two[0].component_sets.len() == 2
+    for s in two[0].component_sets {
+        assert s.components.len() == 2
+        assert !s.components[0].optional && s.components[1].optional
+    }
+    assert two[0].component_sets[0].components[1].matched.value == "first"
+    assert two[0].component_sets[1].components[1].matched.value == "second"
+}
+
+test "optional-only components" {
+    let d = toml_scanner("[[rules]]\nid = \"primary\"\nregex = '''primary=([a-z]+)'''\nspecificity = 20\ncomponents = [{ id = \"optional-component\", optional = true }]\n\n[[rules]]\nid = \"optional-component\"\nregex = '''optional=([a-z]+)'''\nspecificity = 100\nskipReport = true\n", Options {})?
+    let a = scan(d, "primary=secret")
+    assert a.len() == 1 && a[0].component_sets.len() == 0
+    let b = scan(d, "primary=secret\noptional=session")
+    assert b.len() == 1 && b[0].component_sets.len() == 1 && b[0].component_sets[0].components[0].optional
+    let c = scan(d, "primary=shared optional=shared")
+    assert c.len() == 1
+    assert c[0].component_sets[0].components[0].matched.value == "shared"
+}
+
+test "directional within" {
+    let d = toml_scanner("[[rules]]\nid = \"primary\"\nregex = '''primary=([a-z]+)'''\ncomponents = [{ id = \"optional-component\", optional = true, within = \"-2L\" }]\n\n[[rules]]\nid = \"optional-component\"\nregex = '''optional=([a-z]+)'''\nskipReport = true\n", Options {})?
+    assert scan(d, "optional=session\nprimary=secret")[0].component_sets.len() == 1
+    assert scan(d, "primary=secret\noptional=session")[0].component_sets.len() == 0
+}
+
+priv fn loc_finding(sl: i64, el: i64, sc: i64, ec: i64) -> bleaks.Finding {
+    bleaks.Finding { rule_id: "x", location: bleaks.Location { start_line: sl, end_line: el, start_column: sc, end_column: ec } }
+}
+
+test "component proximity" {
+    let cases: Vec<(str, i64, bleaks.Finding, bleaks.Finding, str, bool)> = [
+        ("", 1, loc_finding(10, 10, 10, 16), loc_finding(14, 14, 10, 14), "5L", true),
+        ("", 1, loc_finding(10, 10, 10, 16), loc_finding(15, 15, 10, 14), "5L", false),
+        ("", 1, loc_finding(10, 10, 10, 16), loc_finding(9, 9, 10, 14), "-2L", true),
+        ("", 1, loc_finding(10, 10, 10, 16), loc_finding(11, 11, 10, 14), "-2L", false),
+        ("COMP PRIMARY", 1, loc_finding(1, 1, 6, 12), loc_finding(1, 1, 1, 4), "-5C", true),
+        ("COMP PRIMARY", 1, loc_finding(1, 1, 6, 12), loc_finding(1, 1, 1, 4), "-4C", false),
+        ("", 1, loc_finding(10, 10, 10, 16), loc_finding(9, 9, 7, 11), "-2L,-3C", true),
+        ("", 1, loc_finding(10, 10, 10, 16), loc_finding(9, 9, 7, 11), "-2L,-2C", false),
+    ]
+    for c in cases {
+        let offsets: Vec<u64> = []
+        line_offsets(c.0, mut offsets)
+        let w = bleaks.config.parse_window(c.4)?
+        let frag = bleaks.Fragment { raw: c.0.clone(), start_line: c.1 }
+        assert within(frag, offsets.view_of(), c.2, c.3, w) == c.5
+    }
+}
+
+test "component sets are a capped Cartesian product" {
+    let comps: Vec<bleaks.ComponentFinding> = []
+    for i in 0..3 {
+        comps.push(bleaks.ComponentFinding { rule_id: "a", matched: bleaks.Match { value: "a$i" } })
+    }
+    for i in 0..2 {
+        comps.push(bleaks.ComponentFinding { rule_id: "b", matched: bleaks.Match { value: "b$i" } })
+    }
+    let (sets, truncated) = component_sets(comps)
+    assert !truncated
+    assert sets.len() == 6
+    assert sets[0].components[0].matched.value == "a0" && sets[0].components[1].matched.value == "b0"
+    assert sets[1].components[0].matched.value == "a0" && sets[1].components[1].matched.value == "b1"
+    assert sets[2].components[0].matched.value == "a1"
+    let many: Vec<bleaks.ComponentFinding> = []
+    for i in 0..11 {
+        many.push(bleaks.ComponentFinding { rule_id: "a", matched: bleaks.Match { value: "a$i" } })
+        many.push(bleaks.ComponentFinding { rule_id: "b", matched: bleaks.Match { value: "b$i" } })
+    }
+    let (capped, cut) = component_sets(many)
+    assert cut && capped.len() == 100
+    let (none, no_cut) = component_sets([])
+    assert none.len() == 0 && !no_cut
+}
+
+test "confidence attribute, rule and filter promotion" {
+    let low = bleaks.config.Rule { id: "specific-low", regex_source: "[A-Z0-9]{20}", specificity: 1, confidence: "low" }
+    let promoted = bleaks.config.Rule { id: "promoted", regex_source: "[A-Z0-9]{20}", confidence: "medium", filter_expr: "let _ = setConfidence(\"high\"); false" }
+    let d = scanner([low, promoted], Options { min_confidence: "high" })?
+    let f = scan(d, "ABCDEFGHIJKLMNOPQRST")
+    assert ids(f) == ["promoted"]
+    assert f[0].confidence == "high"
+    // The source attribute is the default, and a rule confidence overrides it.
+    let plain = scanner([rule("plain", "TOKEN")], Options {})?
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("confidence", "custom")
+    let g = scan_fragment(plain, bleaks.Fragment { raw: "TOKEN", attributes: attrs.clone() })
+    assert g[0].confidence == "custom" && !g[0].attributes.contains("confidence")
+    let ruled = scanner([bleaks.config.Rule { id: "r", regex_source: "TOKEN", confidence: "low" }], Options { min_confidence: "medium" })?
+    assert scan_fragment(ruled, bleaks.Fragment { raw: "TOKEN", attributes: attrs }).len() == 0
+}
+
+test "captures use the original match" {
+    let cases: Vec<(str, str, i64, str, str, Vec<(str, str)>)> = [
+        ("^(?P<start>secret)|(?P<later>secret)", "xsecret", 0, "secret", "secret", [("later", "secret")]),
+        ("(?P<end>secret)$|(?P<before>secret)", "secretx", 0, "secret", "secret", [("before", "secret")]),
+        ("\\b(?P<word>secret)|(?P<inside>secret)", "xsecret", 0, "secret", "secret", [("inside", "secret")]),
+        ("^(?P<start>a)b|a(?P<later>b)", "xab", 2, "ab", "b", [("later", "b")]),
+        ("(?P<optional>missing)?(?P<token>secret)", "secret", 1, "secret", "", [("token", "secret")]),
+        ("(missing)?(?P<token>secret)", "secret", 0, "secret", "secret", [("token", "secret")]),
+        ("(?P<empty>)(?P<token>secret)", "secret", 0, "secret", "secret", [("token", "secret")]),
+        ("secret", "secret", 0, "secret", "secret", []),
+        ("(missing)?()secret", "secret", 0, "secret", "secret", []),
+        ("(?P<token>secret)\\n", "secret\n", 0, "secret", "secret", [("token", "secret")]),
+        ("(?P<token>secret\\n)", "secret\n", 0, "secret", "secret\n", [("token", "secret\n")]),
+    ]
+    for c in cases {
+        let d = scanner([bleaks.config.Rule { id: "token", regex_source: c.0.clone(), value_group: c.2 }], Options {})?
+        let f = scan(d, c.1)
+        assert f.len() == 1
+        assert f[0].matched.full == c.3
+        assert f[0].matched.value == c.4
+        assert f[0].matched.captures.len() == c.5.len()
+        for kv in c.5 {
+            assert f[0].matched.captures.lookup(kv.0) == .Some(kv.1.clone())
+        }
+    }
+    let r = bleaks.config.Rule {
+        id: "token",
+        regex_source: "^(?P<start>secret)|(?P<later>secret)",
+        filter_expr: "finding.captures.later != \"secret\" || finding.match_start_idx != 1 || finding.match_end_idx != 7",
+    }
+    let d = scanner([r], Options { max_decode_depth: 2 })?
+    let encoded = b64(b64("xsecret padding-1234567890"))
+    let f = scan_fragment(d, bleaks.Fragment { raw: encoded.clone(), start_line: 9 })
+    assert f.len() == 1
+    assert f[0].matched.captures.lookup("later") == .Some("secret")
+    assert f[0].location == bleaks.Location { start_line: 9, end_line: 9, start_column: 1, end_column: encoded.len().to_i64() }
+    assert f[0].encodings == ["base64"] && f[0].decode_depth == 2
+}
+
+test "filters receive named captures" {
+    let filter = "finding.captures[\"username\"] == \"example\" && finding.secret == \"key-fixture\""
+    for global in [true, false] {
+        let r = bleaks.config.Rule { id: "connection", regex_source: "(?P<username>[a-z]+):(?P<password>key-[a-z]+)", value_group: 2, filter_expr: if global { "" } else { filter.clone() } }
+        let d = scanner_with([r], if global { filter.clone() } else { "" }, Options {})?
+        let f = scan(d, "example:key-fixture alice:key-live")
+        assert f.len() == 1
+        assert f[0].matched.value == "key-live"
+        assert f[0].matched.captures.lookup("username") == .Some("alice")
+    }
+    // Pending: betterleaks passes a nil map when nothing was captured, so
+    // `finding.captures?.missing ?? "fallback"` gives "fallback"; the expr package has no nil-map
+    // state yet and reads a missing capture as "". Only the length is checked here.
+    for pattern in ["key", "(?P<optional>prefix)?key"] {
+        let r = bleaks.config.Rule { id: "empty", regex_source: pattern.clone(), filter_expr: "len(finding.captures) == 0" }
+        assert scan(scanner([r], Options {})?, "key").len() == 0
+    }
+}
+
+test "decoded filters see the decoded pass text" {
+    let raw = b64("provider decoded-secret-ABCDEFGHIJKLMNOPQRST")
+    for c in [(9u64, 0u64), (8, 1)] {
+        let r = bleaks.config.Rule {
+            id: "decoded-near-match",
+            regex_source: "decoded-secret-[A-Z]{20}",
+            filter_expr: "let matchContext = finding[\"fragment_raw\"][max(finding[\"match_start_idx\"] - ${c.0}, 0):finding[\"match_end_idx\"]]; containsAny(matchContext, [\"provider\"])",
+        }
+        assert scan(scanner([r], Options { max_decode_depth: 1 })?, raw).len() == c.1
+    }
+    let bounds = bleaks.config.Rule {
+        id: "original-match-bounds",
+        regex_source: "\\nSECRET",
+        filter_expr: "let matchContext = finding[\"fragment_raw\"][finding[\"match_start_idx\"]:finding[\"match_end_idx\"]]; matchesAny(matchContext, [`\\nSECRET$`])",
+    }
+    assert scan(scanner([bounds], Options {})?, "prefix\nSECRET").len() == 0
+}
+
+test "filter evaluation errors keep the finding" {
+    let r = bleaks.config.Rule { id: "t", regex_source: "TOKEN", filter_expr: "fromBase64(\"%%%\") == \"x\"" }
+    assert scan(scanner([r], Options {})?, "TOKEN").len() == 1
+    let bad = bleaks.config.Rule { id: "t", regex_source: "TOKEN", filter_expr: "finding[" }
+    assert refused([bad], Options {})
+}
+
+test "locations follow the original fragment" {
+    let cases: Vec<(str, str, bleaks.Location)> = [
+        ("é TOKEN", "TOKEN", bleaks.Location { start_line: 7, end_line: 7, start_column: 104, end_column: 108 }),
+        ("prefix\r\né TOKEN", "TOKEN", bleaks.Location { start_line: 8, end_line: 8, start_column: 4, end_column: 8 }),
+        ("é TOKEN\nEND", "TOKEN\\nEND", bleaks.Location { start_line: 7, end_line: 8, start_column: 104, end_column: 3 }),
+        (b64("TOKEN12345678901234567890"), "TOKEN12345678901234567890", bleaks.Location { start_line: 7, end_line: 7, start_column: 101, end_column: 136 }),
+    ]
+    for c in cases {
+        let d = scanner([rule("token", c.1)], Options { max_decode_depth: 1 })?
+        let f = scan_fragment(d, bleaks.Fragment { raw: c.0.clone(), start_line: 7, start_column: 100 })
+        assert f.len() == 1
+        assert f[0].location == c.2
+    }
+    // A match that starts with newlines keeps its start (a gitleaks quirk) and trims its end.
+    let nl = scanner([rule("nl", "\\n+TOKEN\\n+")], Options {})?
+    let g = scan(nl, "a\n\nTOKEN\n\nb")
+    assert g[0].location == bleaks.Location { start_line: 1, end_line: 3, start_column: 2, end_column: 3 }
+    assert g[0].matched.full == "TOKEN"
+    assert g[0].matched.line == "a\n\nTOKEN\n"
+}
+
+test "line offsets and locate" {
+    let offsets: Vec<u64> = []
+    line_offsets("ab\ncd\n", mut offsets)
+    assert offsets == [0, 3]
+    let l = locate(offsets.view_of(), 6, 3, 5)
+    assert l == MatchLocation { start_line: 2, end_line: 2, start_column: 1, end_column: 2, start_line_index: 3, end_line_index: 6 }
+    let e = locate(offsets.view_of(), 6, 0, 3)
+    assert e.start_line == 1 && e.end_line == 2 && e.end_column == 0
+}
+
+test "decoded findings report encodings and the encoded columns" {
+    let d = scanner([rule("github-pat", "ghp_[0-9a-zA-Z]{36}")], Options {})?
+    let token = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    let enc = b64(token)
+    let f = scan(d, "x = '$enc'")
+    assert f.len() == 1
+    assert f[0].matched.value == token && f[0].matched.full == token
+    assert f[0].location.start_column == 6 && f[0].location.end_column == (5 + enc.len()).to_i64()
+    assert f[0].encodings == ["base64"] && f[0].decode_depth == 1
+    assert f[0].matched.line == "x = '$enc'"
+    // Plain and percent-encoded copies of one value are two findings.
+    let p = scan(d, "$token %67hp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8")
+    assert p.len() == 2
+    assert p[1].encodings == ["percent"]
+    assert scan(scanner([rule("github-pat", "ghp_[0-9a-zA-Z]{36}")], Options { max_decode_depth: 0 })?, "x = '$enc'").len() == 0
+}
+
+test "entropy and fingerprints are set on reported values" {
+    let d = scanner([bleaks.config.Rule { id: "t", regex_source: "key=(\\w*)", value_group: 1 }], Options {})?
+    let f = scan(d, "key=abcd key=")
+    assert f.len() == 2
+    assert f[0].matched.entropy == "2.00" && f[0].matched.fingerprint == fingerprint("abcd", "")
+    assert f[1].matched.value == "" && f[1].matched.entropy == "" && f[1].matched.fingerprint == ""
+}
+
+test "rule hashes and attributes reach findings" {
+    let d = scanner([rule("t", "TOKEN")], Options {})?
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("resource", "fs.content")
+    attrs.insert("fs.first_fragment", "true")
+    let f = scan_fragment(d, bleaks.Fragment { raw: "TOKEN", path: "a/b.txt", attributes: attrs })
+    assert f[0].rule_hash == d.config.rule_hash(d.config.rules[0])
+    assert f[0].location.path == "a/b.txt"
+    assert f[0].attributes.lookup("resource") == .Some("fs.content")
+    assert !f[0].attributes.contains("path")
+}
+
+test "match context is extracted from the original fragment" {
+    let d = scanner([rule("alpha", "alpha-[a-z]+"), rule("beta", "beta-[a-z]+")], Options { match_context: "1L" })?
+    let f = scan(d, "alpha-one beta-two\nbeta-three")
+    assert f.len() == 3
+    assert f[0].matched.context == "alpha-one beta-two"
+    assert f[2].matched.context == "beta-three"
+    assert refused([rule("a", "a")], Options { match_context: "10X" })
+}
+
+test "redaction masks neighbours in source text but keeps values" {
+    let d = scanner([rule("alpha", "alpha-[a-z]+"), rule("beta", "beta-[a-z]+")], Options { match_context: "1L", redact: 100 })?
+    let f = scan(d, "alpha-one beta-two\nbeta-three")
+    assert f.len() == 3
+    for x in f {
+        let values: Vec<str> = ["alpha-one", "beta-two", "beta-three"]
+        assert values.contains(x.matched.value)
+        for v in values {
+            assert !x.matched.line.contains(v)
+            assert !x.matched.context.contains(v)
+            assert !x.matched.full.contains(v)
+        }
+    }
+    // Values suppressed by --confidence are masked too.
+    let low = bleaks.config.Rule { id: "low", regex_source: "low-[a-z]+", confidence: "low" }
+    let e = scanner([low, rule("other", "other-[a-z]+")], Options { min_confidence: "high", redact: 100, match_context: "1L" })?
+    let g = scan(e, "low-one other-two")
+    assert g.len() == 1 && g[0].matched.context == "REDACTED REDACTED"
+}
+
+test "a scm link is added for git findings with a known platform" {
+    let d = scanner([rule("t", "TOKEN")], Options {})?
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert("git.sha", "abc123")
+    attrs.insert("git.platform", "github")
+    attrs.insert("git.remote_url", "https://github.com/o/r")
+    let f = scan_fragment(d, bleaks.Fragment { raw: "x\nTOKEN", path: "dir/a file.md", start_line: 10, attributes: attrs.clone() })
+    assert f[0].attributes.lookup("url") == .Some("https://github.com/o/r/blob/abc123/dir/a%20file.md?plain=1#L11")
+    attrs.insert("git.platform", "unknown")
+    assert !scan_fragment(d, bleaks.Fragment { raw: "TOKEN", path: "a", attributes: attrs })[0].attributes.contains("url")
+}
+
+test "scm links follow each platform" {
+    let f = bleaks.Finding { rule_id: "r", location: bleaks.Location { path: "p/f.go", start_line: 3, end_line: 4 } }
+    f.attributes.insert("git.sha", "s")
+    assert scm_link("gitlab", "https://gl/o/r", f) == "https://gl/o/r/blob/s/p/f.go#L3-4"
+    assert scm_link("azuredevops", "https://az/o", f) == "https://az/o/commit/s?path=/p/f.go&line=3&lineEnd=4&lineStartColumn=1&lineEndColumn=10000000&type=2&lineStyle=plain&_a=files"
+    assert scm_link("gitea", "https://g/o", f) == "https://g/o/src/commit/s/p/f.go#L3-L4"
+    assert scm_link("bitbucket", "https://b/o", f) == "https://b/o/src/s/p/f.go#lines-3:4"
+    f.location.path = "a.zip!inner.txt"
+    assert scm_link("github", "https://gh/o", f) == "https://gh/o/blob/s/a.zip"
+    f.attributes.insert("resource", "git.commit_message")
+    assert scm_link("gitlab", "https://gl/o", f) == "https://gl/o/-/commit/s"
+    f.attributes.insert("resource", "git.tag_message")
+    f.attributes.insert("git.tag_ref", "refs/tags/v1 beta")
+    assert scm_link("github", "https://gh/o", f) == "https://gh/o/releases/tag/v1%20beta"
+}
+
+test "the invalid-byte stand-in breaks matches like RE2" {
+    let d = scanner([rule("s", "secret[^\\s\"]*")], Options {})?
+    let text = bleaks.sanitize_utf8([0x73, 0x65, 0x63, 0x72, 0x65, 0x74, 0xFF, 0x61, 0x62, 0x63])
+    let f = scan(d, text)
+    assert f.len() == 1 && f[0].matched.value == "secret"
+}
+
+test "Unicode folds admit keyword rules" {
+    let d = scanner([bleaks.config.Rule { id: "k", regex_source: "(?i)secret=\\w+", keywords: ["secret"] }], Options {})?
+    assert scan(d, "\u{17f}ecret = x secret=abc").len() == 1
+    let none = scanner([bleaks.config.Rule { id: "k", regex_source: "(?i)secret=\\w+", keywords: ["secret"] }], Options {})?
+    assert scan(none, "other=abc").len() == 0
+}
+
+test "the default configuration searches betterleaks' keyword windows" {
+    let d = Detector.new(bleaks.config.load_default()?, Options {})?
+    assert d.uses_guards()
+    let token = "ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    let filler = std.bytes.Bytes.new()
+    for _ in 0..300 {
+        filler.push_str("lorem ipsum dolor sit amet\n")
+    }
+    let pad = filler.to_str()?
+    let text = "${pad}t = '$token'\n${pad}e = '${b64(token)}'\n$pad"
+    let found: Vec<bleaks.Finding> = []
+    for f in move scan(d, text) {
+        if f.rule_id == "github-pat" {
+            found.push(move f)
+        }
+    }
+    assert found.len() == 2
+    assert found[0].matched.value == token && found[0].location.start_line == 301 && found[0].location.start_column == 6
+    assert found[1].matched.value == token && found[1].location.start_line == 602 && found[1].encodings == ["base64"]
+}
+
+test "custom configurations keep the keyword gate" {
+    let d = scanner([bleaks.config.Rule { id: "k", regex_source: "(?i)secret=\\w+", keywords: ["secret"] }], Options {})?
+    assert !d.uses_guards()
+}

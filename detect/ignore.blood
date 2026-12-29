@@ -1,0 +1,123 @@
+namespace bleaks.detect
+
+/// One invalid line of an ignore file (`fingerprint.Diagnostic`): 1-based line and reason.
+@derive(std.Eq, std.Show)
+pub struct IgnoreDiagnostic {
+    pub line: u64
+    pub reason: str
+}
+
+/// A parsed ignore file (SPEC §3.10): fingerprints formatted as the report writes them
+/// (lowercase hex, `hmac-sha256:` + hex for keyed entries), deduplicated in input order.
+pub struct IgnoreList {
+    pub entries: Vec<str> = []
+    pub diagnostics: Vec<IgnoreDiagnostic> = []
+}
+
+/// `fingerprint.Load`: trim each line, skip blanks and `#` comments, parse the rest.
+pub fn parse_ignore_file(text: str) -> IgnoreList {
+    let out = IgnoreList {}
+    let seen: Set<str> = []
+    let line_no: u64 = 0
+    for raw in text.split("\n") {
+        line_no += 1
+        let entry = raw.trim()
+        if entry.is_empty() || entry.starts_with("#") {
+            continue
+        }
+        match try parse_fingerprint(entry) {
+            .Ok(f) => {
+                if seen.insert(f.clone()) {
+                    out.entries.push(f)
+                }
+            },
+            .Err(e) => out.diagnostics.push(IgnoreDiagnostic { line: line_no, reason: e.msg }),
+        }
+    }
+    // A final empty element after a trailing newline is not a line.
+    out
+}
+
+/// The stderr warning betterleaks prints for a bad entry (`cmd/root.go:560-565`).
+pub fn IgnoreDiagnostic.warning(d: IgnoreDiagnostic, path: str) -> str {
+    "warning: $path:${d.line}: ${d.reason}; entry ignored"
+}
+
+/// `fingerprint.Parse`, formatted: 64 hex digits in either case, optionally after the lowercase
+/// `hmac-sha256:` prefix.
+pub fn parse_fingerprint(s: str) -> str fails { FilterError } {
+    let keyed = s.starts_with("hmac-sha256:")
+    let digest: str = if keyed { bleaks.config.slice_bytes(s, 12, s.len()) } else { s.clone() }
+    if digest.len() != 64 {
+        fail FilterError { msg: "SHA-256 digest must be exactly 64 hexadecimal characters" }
+    }
+    let b: [u8] = digest
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok {
+            fail FilterError { msg: "invalid SHA-256 digest: encoding/hex: invalid byte: ${go_rune_quote(digest, i)}" }
+        }
+    }
+    let lower = bleaks.config.ascii_lower(digest)
+    if keyed { "hmac-sha256:$lower" } else { lower }
+}
+
+/// Go's `U+0067 'g'` spelling of the character at byte `i`.
+priv fn go_rune_quote(s: str, i: u64) -> str {
+    let d = std.text.decode_char(s, s.floor_char_boundary(i))
+    let cp: u32 = d.c
+    let hex = std.text.fmt_hex_u64_upper(cp.to_u64(), 4)
+    "U+$hex '${std.text.from_scalar(cp)}'"
+}
+
+/// Whether every entry fits the fingerprint mode (`scan.New`): keyed entries need a key, plain
+/// entries refuse one.
+pub fn check_ignore_mode(entries: Vec<str>, hmac_key: str) fails { FilterError } {
+    for e in entries {
+        let keyed = e.starts_with("hmac-sha256:")
+        if keyed && hmac_key.is_empty() {
+            fail FilterError { msg: "HMAC ignore fingerprints require a fingerprint key" }
+        }
+        if !keyed && !hmac_key.is_empty() {
+            fail FilterError { msg: "SHA-256 ignore fingerprints cannot be used with a fingerprint key; regenerate them using the key" }
+        }
+    }
+}
+
+/// The formatted fingerprint of `value`: lowercase hex SHA-256, or `hmac-sha256:` + hex of
+/// HMAC-SHA-256 with `key` when the key is non-empty.
+pub fn fingerprint(value: str, key: str) -> str {
+    if key.is_empty() {
+        return bleaks.config.hex_sha256(value)
+    }
+    let kb: [u8] = key
+    let vb: [u8] = value
+    let mac = std.crypto.HmacSha256.new(kb)
+    mac.update(vb)
+    let digest = mac.finish()
+    let d: [u8] = digest
+    "hmac-sha256:${bleaks.config.hex_lower(d)}"
+}
+
+test "ignore files parse like betterleaks" {
+    let good = "ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+    let text = "# comment\n\n  $good  \n${bleaks.config.ascii_lower(good)}\nsha256:$good\nhmac-sha256:$good\nzz\n${good}g\n"
+    let l = parse_ignore_file(text)
+    assert l.entries == [bleaks.config.ascii_lower(good), "hmac-sha256:${bleaks.config.ascii_lower(good)}"]
+    assert l.diagnostics.len() == 3
+    assert l.diagnostics[0] == IgnoreDiagnostic { line: 5, reason: "SHA-256 digest must be exactly 64 hexadecimal characters" }
+    assert l.diagnostics[0].warning("ign") == "warning: ign:5: SHA-256 digest must be exactly 64 hexadecimal characters; entry ignored"
+    let bad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg"
+    let m = parse_ignore_file(bad)
+    assert m.diagnostics[0].reason == "invalid SHA-256 digest: encoding/hex: invalid byte: U+0067 'g'"
+    assert (try check_ignore_mode(l.entries, "")).is_err()
+    assert (try check_ignore_mode([bleaks.config.ascii_lower(good)], "k")).is_err()
+}
+
+test "fingerprints are SHA-256 or HMAC-SHA-256 of the value" {
+    assert fingerprint("abc", "") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert fingerprint("", "") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    // RFC 4231 test case 2.
+    assert fingerprint("what do ya want for nothing?", "Jefe") == "hmac-sha256:5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+}

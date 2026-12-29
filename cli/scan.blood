@@ -1,0 +1,952 @@
+namespace bleaks.cli
+
+// The scan commands (SPEC §2, §6, §7; `cmd/directory.go`, `cmd/git.go`, `cmd/stdin.go`,
+// `cmd/root.go`): configuration, prefilter, scanner, sources, output and exit status.
+
+/// bleaks' own version (`bleaks version`); reports carry `betterleaks_version` 2.0.3.
+pub const VERSION: str = "0.1.0"
+
+/// What every command shares: the parsed flags and the logger.
+pub struct Ctx {
+    pub cli: Cli
+    pub log: Logger
+    /// `std.sys.Clock.now()` when the command started.
+    pub start_ns: u64 = 0
+    /// Wall clock when the command started.
+    pub start_wall: std.time.Timestamp = std.time.Timestamp { ns: 0 }
+}
+
+/// The resolved configuration and where it came from (`resolveConfig`).
+pub struct Resolved {
+    pub cfg: bleaks.config.Config
+    pub source: str
+}
+
+/// Config discovery (SPEC §1.6): a positional path, `--config`, `$BETTERLEAKS_CONFIG`,
+/// `$BETTERLEAKS_CONFIG_TOML`, then the embedded default.
+pub fn resolve_config(config_flag: str, arg_path: str) -> Resolved needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { bleaks.config.ConfigError } {
+    if !arg_path.is_empty() {
+        return Resolved { cfg: bleaks.config.load_file(arg_path)?, source: arg_path.clone() }
+    }
+    if !config_flag.is_empty() {
+        return Resolved { cfg: bleaks.config.load_file(config_flag)?, source: config_flag.clone() }
+    }
+    if std.sys.Env.var("BETTERLEAKS_CONFIG") is .Some(p) {
+        if !p.is_empty() {
+            return Resolved { cfg: bleaks.config.load_file(p)?, source: "env:BETTERLEAKS_CONFIG:$p" }
+        }
+    }
+    if std.sys.Env.var("BETTERLEAKS_CONFIG_TOML") is .Some(t) {
+        if !t.is_empty() {
+            return Resolved { cfg: bleaks.config.load_text(t, "")?, source: "env:BETTERLEAKS_CONFIG_TOML" }
+        }
+    }
+    Resolved { cfg: bleaks.config.load_default_parallel()?, source: "default" }
+}
+
+/// The banner `initConfig` prints on stderr unless `-s` or `--no-banner`.
+pub fn print_banner(no_color: bool) needs { std.sys.Stdio, std.sys.Env } {
+    let logo = "  + ○\n    ▾"
+    let term = std.sys.Env.var("TERM") ?? ""
+    if !no_color && (std.sys.Env.var("NO_COLOR") ?? "").is_empty() && term != "dumb" && std.sys.Stdio.is_tty(2) {
+        let tile = "\x1b[1;38;2;255;255;255;48;2;15;89;132m"
+        let reset = "\x1b[0m"
+        let rows: Vec<str> = ["        ", "  +  ○  ", "     ▾  ", "        "]
+        let start = "  $tile"
+        logo = start.clone()
+        for i in 0..rows.len() {
+            if i > 0 {
+                logo.push("$reset\n$start")
+            }
+            logo.push(rows[i])
+        }
+        logo.push(reset)
+    }
+    std.sys.Stdio.write_err_bytes("\n$logo\n\n  bleaks $VERSION\n\n") catch { _ => {} }
+}
+
+/// `initConfig`: banner, config, rule selection. A failure is fatal (logged; exit 1).
+priv fn init_config(ctx: Ctx) -> Option<bleaks.config.Config> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let c = ctx.cli
+    if !c.no_banner && !c.silent {
+        print_banner(c.no_color)
+    }
+    ctx.log.log(DEBUG, "using regex engine", [Attr { key: "version", value: "re2" }])
+    let r = try resolve_config(c.config, "")
+    let resolved = match r {
+        .Ok(v) => v,
+        .Err(e) => {
+            ctx.log.fatal("unable to load config", e.msg)
+            return .None
+        }
+    }
+    ctx.log.log(DEBUG, "using config", [Attr { key: "source", value: quote(resolved.source) }])
+    let cfg = resolved.cfg
+    if c.isolate_rules.len() > 0 {
+        ctx.log.log(INFO, "Isolating rules", [Attr { key: "rules", value: quote(std.text.join(c.isolate_rules, ", ")) }])
+    }
+    let sel = try cfg.select_rules(c.isolate_rules, c.disable_rules)
+    if sel is .Err(e) {
+        ctx.log.fatal("unable to apply rule selection", e.msg)
+        return .None
+    }
+    if c.disable_rules.len() > 0 {
+        ctx.log.log(INFO, "Disabling rules", [Attr { key: "rules", value: quote(std.text.join(c.disable_rules, ", ")) }])
+    }
+    .Some(cfg)
+}
+
+/// The source prefilter (SPEC §2.2.4): exact-path exclusions, the config `prefilter` Expr and the
+/// report-file guard.
+pub struct Prefilter {
+    priv expr: Option<bleaks.detect.Filter> = .None
+    /// The prefilter as one regex when it is `matchesAny(attributes["path"], [...])` (the
+    /// default config's form): any match skips, as the Expr program would decide.
+    priv path_regex: Option<regex.Matcher> = .None
+    /// Excluded paths, cleaned.
+    priv excluded: Vec<str> = []
+    /// The `-o` file as a cleaned absolute path; empty when there is none.
+    priv report_abs: str = ""
+    priv report_base: str = ""
+    priv report_inode: u64 = 0
+    priv report_dev: u64 = 0
+    priv report_exists: bool = false
+    priv cwd: str = ""
+}
+
+priv fn base_name(p: str) -> str {
+    let b: [u8] = p
+    let i = b.len()
+    while i > 0 && b[i - 1] != '/' {
+        i -= 1
+    }
+    p[i..p.len()].clone()
+}
+
+priv fn absolute(cwd: str, p: str) -> str {
+    if p.starts_with("/") { bleaks.sources.go_clean(p) } else { bleaks.sources.go_clean("$cwd/$p") }
+}
+
+/// Compile the prefilter (`compileScanPrefilter` + `FilePrefilterFunc`). `excluded` are extra
+/// exact paths (the ignore file's spellings); the config file is added here.
+pub fn Prefilter.new(cfg: bleaks.config.Config, excluded: Vec<str>, report_path: str) -> Prefilter needs { std.sys.Fs } fails { bleaks.detect.FilterError } {
+    let p = Prefilter {}
+    if !cfg.prefilter.is_empty() {
+        p.expr = .Some(bleaks.detect.Filter.compile_prefilter(cfg.prefilter)?)
+        if path_regexes(cfg.prefilter) is .Some(list) {
+            if (try bleaks.config.compile_regex(bleaks.config.join_or(list))) is .Ok(m) {
+                p.path_regex = .Some(m)
+            }
+        }
+    }
+    for e in excluded {
+        p.excluded.push(bleaks.sources.go_clean(e))
+    }
+    if !cfg.path.is_empty() {
+        p.excluded.push(bleaks.sources.go_clean(cfg.path))
+    }
+    p.cwd = std.sys.Fs.resolve(".") catch { _ => "." }
+    if !report_path.is_empty() && report_path != "-" {
+        p.report_abs = absolute(p.cwd, report_path)
+        p.report_base = base_name(p.report_abs)
+        if (try std.sys.Fs.lstat(p.report_abs)) is .Ok(st) {
+            p.report_exists = true
+            p.report_inode = st.inode
+            p.report_dev = st.dev
+        }
+    }
+    p
+}
+
+/// Per-worker evaluation state of a prefilter.
+pub struct PreScratch {
+    priv fs: bleaks.detect.FilterScratch
+    priv rx: regex.Scratch
+}
+
+pub fn Prefilter.scratch(p: Prefilter) -> PreScratch {
+    let rx = if p.path_regex is .Some(m) { m.scratch() } else { regex.Scratch.new() }
+    PreScratch { fs: bleaks.detect.FilterScratch.new(), rx }
+}
+
+/// Whether the source with these attributes (and `path`, which may also be in them) is skipped.
+pub fn Prefilter.skips(p: Prefilter, path: str, attrs: Map<str, str>, mut ps: PreScratch) -> bool needs { std.sys.Fs } {
+    if p.excluded.len() > 0 && !path.is_empty() {
+        let c = bleaks.sources.go_clean(path)
+        for e in p.excluded {
+            if e == c {
+                return true
+            }
+        }
+    }
+    if p.path_regex is .Some(m) {
+        if m.is_match_bytes_at_scratch(attrs.lookup(bleaks.ATTR_PATH) ?? "", 0, mut ps.rx) {
+            return true
+        }
+    } else if p.expr is .Some(f) {
+        if f.skips(attrs, mut ps.fs) {
+            return true
+        }
+    }
+    p.is_report(path)
+}
+
+/// The regexes of a prefilter written `matchesAny(attributes["path"], [`re`, ...])`.
+pub fn path_regexes(source: str) -> Option<Vec<str>> {
+    let s = source.trim()
+    let head = "matchesAny(attributes[\"path\"], ["
+    if !s.starts_with(head) || !s.ends_with("])") {
+        return .None
+    }
+    let b: [u8] = s
+    let i = head.len()
+    let end = b.len() - 2
+    let out: Vec<str> = []
+    while i < end {
+        let c = b[i]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' {
+            i += 1
+            continue
+        }
+        if c != '`' {
+            return .None
+        }
+        let close = std.bytes.find_byte(b, i + 1, end, '`')
+        if close >= end {
+            return .None
+        }
+        out.push(s[i + 1..close].clone())
+        i = close + 1
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// `skips` for a walked path or an archive member: attributes `{path}`.
+pub fn Prefilter.skips_path(p: Prefilter, path: str, mut ps: PreScratch) -> bool needs { std.sys.Fs } {
+    if p.path_regex.is_some() || p.expr.is_none() {
+        // Nothing reads an attribute map but the path: skip building one.
+        if p.excluded.len() > 0 {
+            let c = bleaks.sources.go_clean(path)
+            for e in p.excluded {
+                if e == c {
+                    return true
+                }
+            }
+        }
+        if p.path_regex is .Some(m) {
+            if m.is_match_bytes_at_scratch(path, 0, mut ps.rx) {
+                return true
+            }
+        }
+        return p.is_report(path)
+    }
+    let attrs: Map<str, str> = Map.new()
+    attrs.insert(bleaks.ATTR_PATH.clone(), path.clone())
+    p.skips(path, attrs, mut ps)
+}
+
+/// `skips_path` for a batch of paths with one evaluation scratch (a walked directory).
+pub fn Prefilter.skips_paths(p: Prefilter, paths: [str]) -> Vec<bool> needs { std.sys.Fs } {
+    let ps = p.scratch()
+    let out: Vec<bool> = []
+    for path in paths {
+        out.push(p.skips_path(path, mut ps))
+    }
+    out
+}
+
+priv fn Prefilter.is_report(p: Prefilter, path: str) -> bool needs { std.sys.Fs } {
+    if p.report_abs.is_empty() || path.is_empty() {
+        return false
+    }
+    if bleaks.config.ascii_lower(base_name(path)) != bleaks.config.ascii_lower(p.report_base) {
+        return false
+    }
+    let candidate = absolute(p.cwd, path)
+    if candidate == p.report_abs {
+        return true
+    }
+    if !p.report_exists {
+        return false
+    }
+    let .Ok(real) = try std.sys.Fs.resolve(candidate) else { return false }
+    let .Ok(st) = try std.sys.Fs.lstat(real) else { return false }
+    st.inode == p.report_inode && st.dev == p.report_dev
+}
+
+/// `ignoreFileExclusions`: the ignore file as given, absolute, and relative to a directory target
+/// that contains it.
+priv fn ignore_exclusions(ignore_path: str, source: str, cwd: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if ignore_path.is_empty() || source.is_empty() {
+        return out
+    }
+    out.push(ignore_path.clone())
+    let ignore_abs = absolute(cwd, ignore_path)
+    out.push(ignore_abs.clone())
+    let st = try std.sys.Fs.resolve(source)
+    if st is .Ok(real) {
+        if (try std.sys.Fs.lstat(real)) is .Ok(info) {
+            if info.kind is .Dir {
+                let source_abs = absolute(cwd, source)
+                let prefix = if source_abs == "/" { "/" } else { "$source_abs/" }
+                if ignore_abs == source_abs {
+                    out.push(".")
+                } else if ignore_abs.starts_with(prefix) {
+                    out.push(ignore_abs[prefix.len()..ignore_abs.len()].clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The ignore file's fingerprints (`readIgnoreFile`); bad lines warn on stderr.
+priv fn read_ignore_file(path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { ScanSetupError } {
+    if path.is_empty() {
+        return []
+    }
+    let text = std.sys.Fs.read(path) catch {
+        e => fail ScanSetupError { msg: "unable to load ignore file: open ${quote_go(path)}: open $path: ${io_reason(e)}" }
+    }
+    let list = bleaks.detect.parse_ignore_file(bleaks.sanitize_utf8(text.view_of()))
+    for d in list.diagnostics {
+        std.sys.Stdio.write_err_bytes("${d.warning(path)}\n") catch { _ => {} }
+    }
+    list.entries
+}
+
+/// A scan that cannot start: logged as "unable to prepare scan".
+pub struct ScanSetupError {
+    pub msg: str
+}
+
+/// `fingerprintKey`: `--hmac-key`, else `$BETTERLEAKS_FINGERPRINT_HMAC_KEY` when set.
+priv fn fingerprint_key(c: Cli) -> str needs { std.sys.Env } fails { ScanSetupError } {
+    if c.hmac_key is .Some(k) {
+        if k.is_empty() {
+            fail ScanSetupError { msg: "--hmac-key must not be empty" }
+        }
+        return k.clone()
+    }
+    let .Some(k) = std.sys.Env.var("BETTERLEAKS_FINGERPRINT_HMAC_KEY") else { return "" }
+    if k.is_empty() {
+        fail ScanSetupError { msg: "BETTERLEAKS_FINGERPRINT_HMAC_KEY must not be empty when set" }
+    }
+    k
+}
+
+/// `newScanPipeline` + `scan.New`.
+priv fn build_detector(move cfg: bleaks.config.Config, c: Cli, ignored: Vec<str>) -> bleaks.detect.Detector needs { std.sys.Env } fails { ScanSetupError } {
+    let key = fingerprint_key(c)?
+    if c.max_decode_depth < 0 {
+        fail ScanSetupError { msg: "unable to create scanner: maximum decode depth must be non-negative" }
+    }
+    if c.redact > 100 {
+        fail ScanSetupError { msg: "unable to create scanner: redaction percent ${c.redact} exceeds 100" }
+    }
+    let confidence = bleaks.config.parse_confidence(c.confidence) catch { e => fail ScanSetupError { msg: e.msg } }
+    let signatures: Vec<str> = if c.no_allow_signatures { [] } else if c.allow_signatures.len() > 0 { c.allow_signatures.clone() } else { ["betterleaks:allow", "gitleaks:allow"] }
+    let options = bleaks.detect.Options {
+        max_decode_depth: c.max_decode_depth.to_u64(),
+        min_confidence: confidence,
+        allow_signatures: signatures,
+        ignored: ignored.clone(),
+        hmac_key: key,
+        match_context: c.match_context.clone(),
+        redact: c.redact,
+    }
+    if !c.match_context.is_empty() {
+        if (try bleaks.config.parse_window(c.match_context)) is .Err(e) {
+            fail ScanSetupError { msg: "unable to create scanner: match context: ${e.msg}" }
+        }
+    }
+    bleaks.detect.Detector.new(move cfg, move options) catch { e => fail ScanSetupError { msg: "unable to create scanner: ${e.msg}" } }
+}
+
+/// Pieces larger than this have their chunks detected across workers.
+priv const SPLIT_BYTES: u64 = 400_000
+/// A worker hands its findings to the output once it holds this many.
+priv const FLUSH_FINDINGS: u64 = 256
+/// The most files a worker takes from the queue at once.
+priv const FILE_BATCH: u64 = 32
+
+/// The walk and scan work shared by the fs workers.
+priv struct FsQueue {
+    dirs: Vec<str> = []
+    files: Vec<bleaks.sources.WalkEntry> = []
+    next_file: u64 = 0
+    /// Workers busy with an item; the scan is over when nothing is queued and none is busy.
+    active: u64 = 0
+    /// Directory identities walked so far (only when following links).
+    seen: Set<(u64, u64)> = Set.new()
+    warnings: Vec<(str, str)> = []
+    bytes: u64 = 0
+    /// Chunks of large pieces, cut by the worker that read the piece, for any worker.
+    chunks: std.VecDeque<PendingChunk> = std.VecDeque.new()
+}
+
+/// A chunk of a large piece, copied out of it, waiting to become a fragment and be detected.
+priv struct PendingChunk {
+    bytes: Vec<u8>
+    spec: bleaks.sources.ChunkSpec
+    path: str
+    attrs: Map<str, str>
+}
+
+/// Detect a pending chunk: its fragment is checked for ill-formed UTF-8 on this worker.
+priv fn detect_pending(d: bleaks.detect.Detector, p: PendingChunk, mut sc: bleaks.detect.Scratch, mut found: Vec<bleaks.report.v2.ReportFinding>) {
+    let c = p.spec
+    let whole = bleaks.sources.ChunkSpec { lo: 0, hi: p.bytes.len(), line: c.line, column: c.column, first: c.first }
+    let f = bleaks.sources.chunk_fragment(p.bytes.view_of(), whole, p.path, p.attrs, true)
+    for x in d.detect(f, mut sc) {
+        found.push(to_report(x))
+    }
+}
+
+priv enum FsWork {
+    Dir(str)
+    Chunk(PendingChunk)
+    Files(Vec<bleaks.sources.WalkEntry>)
+    Wait
+    Done
+}
+
+/// What scanning one target produced (the findings went to the output).
+priv struct TargetResult {
+    bytes: u64 = 0
+    warnings: Vec<(str, str)> = []
+    error: Option<str> = .None
+}
+
+/// The identity of the directory at `path` (following links), when it can be read.
+priv fn dir_identity(path: str) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let .Ok(real) = try std.sys.Fs.resolve(path) else { return .None }
+    let .Ok(st) = try std.sys.Fs.lstat(real) else { return .None }
+    .Some((st.dev, st.inode))
+}
+
+/// Walk and scan one target (SPEC §2.2): workers take directories to list and files to read and
+/// detect from one queue, so scanning starts with the first directory listed. Findings stream to
+/// `out`. The worker that reads a large piece cuts it into fragments for every worker.
+priv fn scan_target(d: bleaks.detect.Detector, pre: Prefilter, target: str, options: bleaks.sources.FsOptions, mut out: Output) -> TargetResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let result = TargetResult {}
+    let root = bleaks.sources.DirResult {}
+    result.error = bleaks.sources.walk_root(target, options, { ps => pre.skips_paths(ps) }, mut root)
+    let q = FsQueue { files: root.files, warnings: root.warnings }
+    for dir in root.dirs {
+        if options.follow_symlinks {
+            if dir_identity(dir) is .Some(id) {
+                q.seen.insert(id)
+            }
+        }
+        q.dirs.push(dir.clone())
+    }
+    let queue = std.sync.Mutex.new(move q)
+    // Workers render their findings; the output only appends the text.
+    let rend = out.renderer()
+    let shared = std.sync.Mutex.new(std.mem.replace(mut out, Output {}))
+    let n = std.num.max(std.tasks.Tasks.width(), 1)
+    let slots: Vec<u64> = Vec.filled(n, 0u64)
+    std.tasks.par_for_chunks_mut(mut slots, 1, { _i, _ws =>
+        let sc = d.scratch()
+        let ps = pre.scratch()
+        let found: Vec<bleaks.report.v2.ReportFinding> = []
+        // One read buffer per worker; the attributes of a file found without a link.
+        let buf = std.bytes.Bytes.new()
+        let plain = bleaks.sources.file_attrs(bleaks.sources.WalkEntry { path: "" })
+        loop {
+            let work = queue.with { mut st =>
+                if st.dirs.len() > 0 {
+                    st.active += 1
+                    FsWork.Dir(st.dirs.pop() ?? "")
+                } else if st.chunks.pop_front() is .Some(c) {
+                    st.active += 1
+                    FsWork.Chunk(c)
+                } else if st.next_file < st.files.len() {
+                    st.active += 1
+                    // Small batches while few files are queued, so the last ones spread out.
+                    let left = st.files.len() - st.next_file
+                    let take = std.num.clamp(left / (2 * n), 1, FILE_BATCH)
+                    let batch: Vec<bleaks.sources.WalkEntry> = Vec.with_capacity(take)
+                    for k in st.next_file..(st.next_file + take) {
+                        batch.push(std.mem.replace(mut st.files[k], bleaks.sources.WalkEntry { path: "" }))
+                    }
+                    st.next_file += take
+                    FsWork.Files(batch)
+                } else if st.active == 0 {
+                    FsWork.Done
+                } else {
+                    FsWork.Wait
+                }
+            }
+            match work {
+                .Done => break,
+                .Wait => std.sys.Clock.sleep(std.time.Duration { ns: 20_000 }),
+                .Dir(dir) => {
+                    let listed = bleaks.sources.list_dir(dir, options, { ps => pre.skips_paths(ps) })
+                    let ids: Vec<Option<(u64, u64)>> = []
+                    if options.follow_symlinks {
+                        for sub in listed.dirs {
+                            ids.push(dir_identity(sub))
+                        }
+                    }
+                    queue.with { mut st =>
+                        st.files.append_move(move listed.files)
+                        st.warnings.append_move(move listed.warnings)
+                        for k in 0..listed.dirs.len() {
+                            if options.follow_symlinks {
+                                // Each directory is walked once (`fastwalk.IgnoreDuplicateDirs`).
+                                let .Some(id) = ids[k] else { continue }
+                                if !st.seen.insert(id) {
+                                    continue
+                                }
+                            }
+                            st.dirs.push(listed.dirs[k].clone())
+                        }
+                        st.active -= 1
+                    }
+                },
+                .Chunk(c) => {
+                    detect_pending(d, c, mut sc, mut found)
+                    queue.with { mut st => st.active -= 1 }
+                },
+                .Files(batch) => {
+                    let warnings: Vec<(str, str)> = []
+                    let bytes: u64 = 0
+                    for e in batch {
+                        if !bleaks.sources.read_file(e, mut buf, mut warnings) {
+                            continue
+                        }
+                        let b: [u8] = buf.view_of()
+                        if bleaks.sources.archive.maybe_archive(e.path, b) {
+                            // Members are detected as expansion yields them, from its buffers.
+                            bleaks.sources.archive_each(e, b, options, { p => pre.skips_path(p, mut ps) }, mut warnings, { p, data, attrs =>
+                                bytes += data.len()
+                                if data.len() > SPLIT_BYTES {
+                                    feed_piece(d, data, p, attrs, queue, n, mut sc, mut found)
+                                } else {
+                                    detect_chunks(d, data, p, attrs, mut sc, mut found)
+                                }
+                            })
+                            continue
+                        }
+                        bytes += b.len()
+                        if b.len() > SPLIT_BYTES {
+                            feed_piece(d, b, e.path, bleaks.sources.file_attrs(e), queue, n, mut sc, mut found)
+                        } else if e.symlink.is_empty() {
+                            detect_chunks(d, b, e.path, plain, mut sc, mut found)
+                        } else {
+                            detect_chunks(d, b, e.path, bleaks.sources.file_attrs(e), mut sc, mut found)
+                        }
+                    }
+                    queue.with { mut st =>
+                        st.bytes += bytes
+                        st.warnings.append_move(move warnings)
+                        st.active -= 1
+                    }
+                    if found.len() >= FLUSH_FINDINGS {
+                        let rd = rend.render(found)
+                        shared.with { mut o =>
+                            o.add_rendered(rd)
+                            o.flush()
+                        }
+                        found.clear()
+                    }
+                },
+            }
+        }
+        if found.len() > 0 {
+            let rd = rend.render(found)
+            shared.with { mut o => o.add_rendered(rd) }
+        }
+    })
+    let st = std.sync.Mutex.into_inner(move queue)
+    out = std.sync.Mutex.into_inner(move shared)
+    out.flush()
+    result.bytes = st.bytes
+    result.warnings.append_move(move st.warnings)
+    result
+}
+
+/// Chunks a worker cuts from a large piece before handing them to the queue.
+priv const FEED_BATCH: u64 = 4
+/// Chunks per worker the queue may hold before the cutting worker detects some itself. Each
+/// detection pauses the cutting, so the backlog must outlast it.
+priv const FEED_BACKLOG: u64 = 4
+
+/// Cut a large piece into chunks for every worker. Cutting is serial (each chunk starts where
+/// the last ended), so the cutting worker only copies each chunk out and other workers check its
+/// text and detect it meanwhile; while more than `FEED_BACKLOG` per worker wait, it detects
+/// them too.
+priv fn feed_piece(d: bleaks.detect.Detector, data: [u8], path: str, attrs: Map<str, str>, queue: std.sync.Mutex<FsQueue>, workers: u64, mut sc: bleaks.detect.Scratch, mut found: Vec<bleaks.report.v2.ReportFinding>) {
+    let cur = bleaks.sources.ChunkCursor.new()
+    let batch: Vec<PendingChunk> = []
+    let more = true
+    while more {
+        if cur.next(data, 0) is .Some(c) {
+            batch.push(PendingChunk { bytes: data[c.lo..c.hi].to_vec(), spec: c, path: path.clone(), attrs: attrs.clone() })
+            if batch.len() < FEED_BATCH {
+                continue
+            }
+        } else {
+            more = false
+        }
+        queue.with { mut st =>
+            for p in move std.mem.take(mut batch) {
+                st.chunks.push_back(move p)
+            }
+        }
+        loop {
+            let next: Option<PendingChunk> = queue.with { mut st =>
+                let r: Option<PendingChunk> = if st.chunks.len() > FEED_BACKLOG * workers { st.chunks.pop_front() } else { .None }
+                r
+            }
+            let .Some(p) = next else { break }
+            detect_pending(d, p, mut sc, mut found)
+        }
+    }
+}
+
+/// Detect the chunks of a file's content (or an archive member's) on this worker.
+priv fn detect_chunks(d: bleaks.detect.Detector, data: [u8], path: str, attrs: Map<str, str>, mut sc: bleaks.detect.Scratch, mut found: Vec<bleaks.report.v2.ReportFinding>) {
+    for c in bleaks.sources.chunk_specs(data, 0) {
+        let f = bleaks.sources.chunk_fragment(data, c, path, attrs, true)
+        for x in d.detect(f, mut sc) {
+            found.push(to_report(x))
+        }
+    }
+}
+
+/// Chunks cut from pieces, waiting for a worker.
+priv struct ChunkFeed {
+    specs: Vec<(u64, bleaks.sources.ChunkSpec)> = []
+    next: u64 = 0
+    /// The piece being cut and where its cutting stands.
+    piece: u64 = 0
+    cursor: bleaks.sources.ChunkCursor = bleaks.sources.ChunkCursor.new()
+    /// A worker is cutting the next chunks.
+    cutting: bool = false
+    done: bool = false
+}
+
+priv enum FeedWork {
+    Chunk(u64, bleaks.sources.ChunkSpec)
+    Cut(u64, bleaks.sources.ChunkCursor)
+    Wait
+    Done
+}
+
+/// Chunks a worker cuts in one turn.
+priv const CUT_BATCH: u64 = 8
+
+/// Chunk large pieces and detect their chunks across workers, each rendering its findings for
+/// the output. Cutting is serial (each chunk
+/// starts where the last ended), so workers take turns cutting a few chunks while the others
+/// detect the chunks already cut: detection starts with the first chunk.
+priv fn detect_pieces(d: bleaks.detect.Detector, pieces: Vec<bleaks.sources.Piece>, block: u64, first_fragment: bool, rend: Renderer) -> Vec<Rendered> needs { std.tasks.Tasks, std.sys.Clock } {
+    let n = std.num.max(std.tasks.Tasks.width(), 1)
+    let parts: Vec<Rendered> = []
+    for _ in 0..n {
+        parts.push(Rendered {})
+    }
+    let feed = std.sync.Mutex.new(ChunkFeed { done: pieces.len() == 0 })
+    std.tasks.par_for_chunks_mut(mut parts, 1, { _i, ws =>
+        let sc = d.scratch()
+        let found: Vec<bleaks.report.v2.ReportFinding> = []
+        loop {
+            let work = feed.with { mut f =>
+                if f.next < f.specs.len() {
+                    let (pi, c) = f.specs[f.next]
+                    f.next += 1
+                    FeedWork.Chunk(pi, c)
+                } else if f.done {
+                    FeedWork.Done
+                } else if !f.cutting {
+                    f.cutting = true
+                    FeedWork.Cut(f.piece, f.cursor)
+                } else {
+                    FeedWork.Wait
+                }
+            }
+            match work {
+                .Done => break,
+                .Wait => std.sys.Clock.sleep(std.time.Duration { ns: 10_000 }),
+                .Chunk(pi, c) => {
+                    let piece = pieces[pi]
+                    let f = bleaks.sources.chunk_fragment(piece.data.view_of(), c, piece.path, piece.attrs, first_fragment)
+                    for x in d.detect(f, mut sc) {
+                        found.push(to_report(x))
+                    }
+                },
+                .Cut(start, from) => {
+                    let pi = start
+                    let cur = from
+                    let batch: Vec<(u64, bleaks.sources.ChunkSpec)> = []
+                    while batch.len() < CUT_BATCH && pi < pieces.len() {
+                        if cur.next(pieces[pi].data.view_of(), block) is .Some(c) {
+                            batch.push((pi, c))
+                        } else {
+                            pi += 1
+                            cur = bleaks.sources.ChunkCursor.new()
+                        }
+                    }
+                    feed.with { mut f =>
+                        f.specs.append_move(move batch)
+                        f.piece = pi
+                        f.cursor = cur
+                        f.cutting = false
+                        f.done = pi >= pieces.len()
+                    }
+                },
+            }
+        }
+        ws[0] = rend.render(found)
+    })
+    let _ = std.sync.Mutex.into_inner(move feed)
+    parts
+}
+
+/// A walker warning: `message[\tkey=value...]` and the path it concerns.
+priv fn log_warning(ctx: Ctx, msg: str, path: str) needs { std.sys.Stdio, std.sys.Clock } {
+    let parts = msg.split("\t")
+    let attrs: Vec<Attr> = [Attr { key: "path", value: quote(path) }]
+    for i in 1..parts.len() {
+        let kv = parts[i]
+        if (try kv.find("=")) is .Ok(eq) {
+            attrs.push(Attr { key: kv[0..eq].clone(), value: kv[eq + 1..kv.len()].clone() })
+        }
+    }
+    ctx.log.log(WARN, parts[0], attrs)
+}
+
+/// `removeNestedPaths`: drop targets inside another target.
+pub fn remove_nested(paths: Vec<str>, cwd: str) -> Vec<str> {
+    let abs: Vec<str> = []
+    for p in paths {
+        abs.push(absolute(cwd, p))
+    }
+    let kept: Vec<str> = []
+    for i in 0..abs.len() {
+        let nested = false
+        for j in 0..abs.len() {
+            if i != j && abs[i].starts_with("${abs[j]}/") {
+                nested = true
+                break
+            }
+        }
+        if !nested {
+            kept.push(paths[i].clone())
+        }
+    }
+    kept
+}
+
+/// The summary logs and the exit status (`findingSummaryAndExit`).
+priv fn finish(ctx: Ctx, mut out: Output, bytes: u64, errors: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    out.summary.state = if errors == 0 { "complete" } else { "incomplete" }
+    out.summary.bytes_scanned = bytes
+    let now = std.sys.Clock.wall()
+    out.summary.finished = rfc3339(now)
+    out.close()
+    let elapsed = duration_text(std.sys.Clock.now() - ctx.start_ns)
+    let msg = "scanned ~$bytes bytes (${bytes_text(bytes)})"
+    let n = out.summary.num_findings
+    if errors == 0 {
+        ctx.log.info("$msg in $elapsed")
+        if n != 0 {
+            ctx.log.warn("leaks found: $n")
+        } else {
+            ctx.log.info("no leaks found")
+        }
+    } else {
+        ctx.log.warn(msg)
+        ctx.log.warn("incomplete scan ended after $elapsed")
+        if n != 0 {
+            ctx.log.warn("$n leaks found in incomplete scan")
+        } else {
+            ctx.log.warn("no leaks found in incomplete scan")
+        }
+    }
+    if !out.failed.is_empty() {
+        ctx.log.fatal("failed to finish finding output", out.failed)
+        return 1
+    }
+    if errors > 0 {
+        return 1
+    }
+    if n != 0 { (ctx.cli.exit_code & 0xff).to_u8() } else { 0 }
+}
+
+priv fn rfc3339(t: std.time.Timestamp) -> str {
+    let secs = if t.ns >= 0 { t.ns / 1_000_000_000 } else { (t.ns - 999_999_999) / 1_000_000_000 }
+    let nanos = (t.ns - secs * 1_000_000_000).to_u64()
+    bleaks.report.v2.format_rfc3339_nano(secs, nanos)
+}
+
+/// `mustNewFindingCollector`: the output, or a fatal error.
+priv fn open_output(ctx: Ctx, cfg_hash: str, source_type: str, targets: Vec<str>) -> Option<Output> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let r = try Output.open(ctx.cli, ctx.cli.no_color)
+    let out = match r {
+        .Ok(o) => o,
+        .Err(e) => {
+            ctx.log.fatal("failed to configure finding output", e.msg)
+            return .None
+        }
+    }
+    out.summary.state = "incomplete"
+    out.summary.started = rfc3339(ctx.start_wall)
+    out.summary.config_hash = cfg_hash.clone()
+    out.summary.source_type = source_type.clone()
+    out.summary.targets = targets.clone()
+    .Some(out)
+}
+
+priv fn start_scan(ctx: Ctx, hash: str) needs { std.sys.Stdio, std.sys.Clock } {
+    ctx.log.log(INFO, "starting scan", [Attr { key: "config_hash", value: quote(hash) }])
+}
+
+/// `filesystem`/`fs` and `auto` on local paths (`runDirectory`).
+pub fn run_fs(ctx: Ctx, targets_in: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let c = ctx.cli
+    let cwd = std.sys.Fs.resolve(".") catch { _ => "." }
+    let targets = remove_nested(if targets_in.len() == 0 { ["."] } else { targets_in.clone() }, cwd)
+    let .Some(cfg) = init_config(ctx) else { return 1 }
+    let hash = cfg.hash()
+    let .Some(out) = open_output(ctx, hash, "filesystem", targets) else { return 1 }
+    let errors: u64 = 0
+    let bytes: u64 = 0
+    let setup = try prepare_fs(move cfg, c)
+    match setup {
+        .Err(e) => {
+            errors += 1
+            ctx.log.error("unable to prepare scan", e.msg)
+        },
+        .Ok(parts) => {
+            let (d, base_cfg) = parts
+            let options = bleaks.sources.FsOptions {
+                follow_symlinks: c.follow_symlinks,
+                max_file_size: if c.max_target_megabytes > 0 { c.max_target_megabytes.to_u64() * 1_000_000 } else { 0 },
+                max_archive_depth: if c.max_archive_depth > 0 { c.max_archive_depth.to_u64() } else { 0 },
+            }
+            for target in targets {
+                let pre = try Prefilter.new(base_cfg, ignore_exclusions(c.ignore_file, target, cwd), c.output)
+                let pre = match pre {
+                    .Ok(p) => p,
+                    .Err(e) => {
+                        errors += 1
+                        ctx.log.error("unable to prepare scan", "unable to compile source prefilter: ${e.msg}")
+                        break
+                    }
+                }
+                start_scan(ctx, hash)
+                let r = scan_target(d, pre, target, options, mut out)
+                bytes += r.bytes
+                for w in r.warnings {
+                    log_warning(ctx, w.0, w.1)
+                }
+                if r.error is .Some(msg) {
+                    errors += 1
+                    ctx.log.error("error scanning source", msg)
+                }
+            }
+        },
+    }
+    finish(ctx, mut out, bytes, errors)
+}
+
+/// The scanner and the prefilter's config view for the fs command; a failure is a scan error
+/// after the output is open (`runDirectory` keeps writing the report).
+priv fn prepare_fs(move cfg: bleaks.config.Config, c: Cli) -> (bleaks.detect.Detector, bleaks.config.Config) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { ScanSetupError } {
+    let ignored = read_ignore_file(c.ignore_file)?
+    let base = bleaks.config.Config { path: cfg.path.clone(), prefilter: cfg.prefilter.clone() }
+    if !base.prefilter.is_empty() {
+        let _ = bleaks.detect.Filter.compile_prefilter(base.prefilter) catch { e => fail ScanSetupError { msg: "unable to compile source prefilter: ${e.msg}" } }
+    }
+    let d = build_detector(move cfg, c, ignored)?
+    (d, base)
+}
+
+/// `--set-attr` values (`parseSetAttrValues`).
+priv fn parse_set_attrs(values: Vec<str>) -> Map<str, str> fails { ScanSetupError } {
+    let out: Map<str, str> = Map.new()
+    for v in values {
+        let .Ok(eq) = try v.find("=") else {
+            fail ScanSetupError { msg: "${quote_go(v)} must be in key=value form" }
+        }
+        if eq == 0 {
+            fail ScanSetupError { msg: "${quote_go(v)} has an empty key" }
+        }
+        out.insert(v[0..eq].clone(), v[eq + 1..v.len()].clone())
+    }
+    out
+}
+
+/// `stdin` (`runStdIn`).
+pub fn run_stdin(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let c = ctx.cli
+    if c.git_diff {
+        ctx.log.fatal("invalid stdin source", "--git-diff is not supported by bleaks")
+        return 1
+    }
+    let .Some(cfg) = init_config(ctx) else { return 1 }
+    let hash = cfg.hash()
+    let ignored_r = try read_ignore_file(c.ignore_file)
+    let ignored = match ignored_r {
+        .Ok(v) => v,
+        .Err(e) => {
+            ctx.log.fatal("unable to prepare scan", e.msg)
+            return 1
+        }
+    }
+    let pre_r = try Prefilter.new(cfg, [], "")
+    let pre = match pre_r {
+        .Ok(p) => p,
+        .Err(e) => {
+            ctx.log.fatal("unable to prepare scan", "unable to compile source prefilter: ${e.msg}")
+            return 1
+        }
+    }
+    let dr = try build_detector(move cfg, c, ignored)
+    let d = match dr {
+        .Ok(v) => v,
+        .Err(e) => {
+            ctx.log.fatal("unable to prepare scan", e.msg)
+            return 1
+        }
+    }
+    let attrs_r = try parse_set_attrs(c.set_attr)
+    let attrs = match attrs_r {
+        .Ok(a) => a,
+        .Err(e) => {
+            ctx.log.fatal("invalid --set-attr value", e.msg)
+            return 1
+        }
+    }
+    let .Some(out) = open_output(ctx, hash, "stdin", []) else { return 1 }
+    start_scan(ctx, hash)
+    let errors: u64 = 0
+    let bytes: u64 = 0
+    let input = try std.sys.Stdio.read_all_bytes(std.u64.MAX)
+    match input {
+        .Err(e) => {
+            errors += 1
+            ctx.log.error("failed scan input from stdin", "could not read reader: read /dev/stdin: ${io_reason(e)}")
+        },
+        .Ok(data) => {
+            let path = attrs.lookup(bleaks.ATTR_PATH) ?? ""
+            let rest = attrs.clone()
+            let _ = rest.remove(bleaks.ATTR_PATH)
+            // Every chunk carries the same attributes, so the prefilter answers once.
+            let ps = pre.scratch()
+            if data.len() > 0 && !pre.skips(path, attrs, mut ps) {
+                bytes += data.len()
+                let pieces: Vec<bleaks.sources.Piece> = [bleaks.sources.Piece { path, data: std.bytes.Bytes.into_vec(move data), attrs: rest }]
+                for r in detect_pieces(d, pieces, bleaks.sources.STDIN_BLOCK, false, out.renderer()) {
+                    out.add_rendered(r)
+                }
+            }
+        },
+    }
+    finish(ctx, mut out, bytes, errors)
+}

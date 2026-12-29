@@ -1,0 +1,78 @@
+namespace bleaks.sources.history
+
+test "signatures decode like go-git" {
+    let s = decode_signature("Jane Doe <jane@example.com> 1618998600 -0500")
+    assert s.name == "Jane Doe"
+    assert s.email == "jane@example.com"
+    assert s.when == 1618998600
+    assert rfc3339_utc(s.when) == "2021-04-21T09:50:00Z"
+    // a malformed time leaves Go's zero time
+    let bad = decode_signature("  Spaced Name   <x@y> notatime +0000")
+    assert bad.name == "Spaced Name"
+    assert bad.when == ZERO_TIME
+    assert rfc3339_utc(bad.when) == "0001-01-01T00:00:00Z"
+    // no angle brackets: nothing is decoded
+    let none = decode_signature("nobody 12 +0000")
+    assert none.name == ""
+    assert none.email == ""
+}
+
+test "rfc3339 covers leap days and negative times" {
+    assert rfc3339_utc(0) == "1970-01-01T00:00:00Z"
+    assert rfc3339_utc(951782400) == "2000-02-29T00:00:00Z"
+    assert rfc3339_utc(-1) == "1969-12-31T23:59:59Z"
+    assert rfc3339_utc(4102444799) == "2099-12-31T23:59:59Z"
+}
+
+test "commits decode headers and keep the raw message" {
+    let raw = "tree 18ffe9bab74b97087f58f56c9cfe0fe28ddc97a6\nparent 8d1f98c7967eb1e79cb44ac6241a124e145d2165\nauthor A <a@x> 10 +0100\ncommitter C <c@x> 20 -0100\ngpgsig -----BEGIN PGP SIGNATURE-----\n wsBc\n -----END PGP SIGNATURE-----\n\nsubject\n\nbody\n"
+    let c = decode_commit(Oid.zero(), raw, 20)?
+    assert c.tree.hex(20) == "18ffe9bab74b97087f58f56c9cfe0fe28ddc97a6"
+    assert c.parents.len() == 1
+    assert c.author.name == "A"
+    assert c.committer.when == 20
+    assert fragment_text(c.message) == "subject\n\nbody\n"
+    let no_message = decode_commit(Oid.zero(), "tree 18ffe9bab74b97087f58f56c9cfe0fe28ddc97a6\nauthor A <a@x> 1 +0000\ncommitter C <c@x> 2 +0000", 20)?
+    assert no_message.message.len() == 0
+    assert no_message.committer.when == 2
+    let refused = try decode_commit(Oid.zero(), "parent x\n\nmsg", 20)
+    assert refused.is_err()
+}
+
+test "tree entries canonicalize modes" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("100664 old.txt")
+    raw.push_byte(0)
+    for _ in 0..20 {
+        raw.push_byte(0xAB)
+    }
+    raw.push_str("160000 sub")
+    raw.push_byte(0)
+    for _ in 0..20 {
+        raw.push_byte(0x01)
+    }
+    let (e1, next) = parse_tree_entry(raw.view_of(), 0, 20)?
+    assert e1.mode == MODE_REGULAR
+    assert e1.id.hex(20) == "abababababababababababababababababababab"
+    let (e2, end) = parse_tree_entry(raw.view_of(), next, 20)?
+    assert e2.mode == MODE_SUBMODULE
+    assert end == raw.len()
+    assert canonical_mode(0o100775) == MODE_EXECUTABLE
+    assert canonical_mode(0o120777) == MODE_SYMLINK
+}
+
+test "object ids round trip through hex" {
+    let hex = "83d9cd684c87d95d656c1458ef04895a7f1cbd8e"
+    let id = Oid.parse_hex(hex) ?? Oid.zero()
+    assert id.hex(20) == hex
+    assert id.byte(0) == 0x83
+    assert id.byte(19) == 0x8e
+    assert is_hex(hex, 40)
+    assert !is_hex("83d9zz", 6)
+}
+
+test "invalid utf8 becomes one replacement per byte" {
+    let bad: Vec<u8> = [0x61, 0xFF, 0xC3, 0x28, 0x62]
+    assert fragment_text(bad) == "a\u{001a}\u{001a}(b"
+    assert go_text(bad) == "a\u{FFFD}\u{FFFD}(b"
+}

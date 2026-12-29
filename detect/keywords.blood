@@ -1,0 +1,259 @@
+namespace bleaks.detect
+
+/// An Aho-Corasick automaton over ASCII-lowercased keywords that reports every keyword present,
+/// overlapping ones included. Transitions are a dense table over byte classes, with state ids
+/// premultiplied by the class count, so a scan costs one load per byte. States that end a
+/// keyword are numbered last, so spotting one is a comparison off the load chain.
+pub struct KeywordSet {
+    priv classes: [u8; 256]
+    priv nclasses: u64
+    /// `delta[state + class]` is the next premultiplied state.
+    priv delta: Vec<u32>
+    /// Premultiplied states at or above this one end a keyword (or a suffix of them does).
+    priv first_out: u64
+    /// `out_start[s / nclasses]..out_start[s / nclasses + 1]` index `out_ids`.
+    priv out_start: Vec<u32>
+    priv out_ids: Vec<u32>
+    pub count: u64
+    /// The longest keyword's length in bytes.
+    priv max_len: u64 = 0
+}
+
+/// Build the automaton. `keywords` must be lowercase. Empty keywords and keywords with a
+/// non-ASCII byte are ignored: betterleaks' matcher folds ASCII case only, so such a keyword can
+/// never match (`internal/ahocorasick/matcher.go:66-71`).
+pub fn KeywordSet.build(keywords: Vec<str>) -> KeywordSet {
+    let classes = [0u8; 256]
+    let nclasses: u64 = 1
+    for k in keywords {
+        let b: [u8] = k
+        if !std.bytes.is_ascii(b) {
+            continue
+        }
+        for c in b {
+            if classes[c.to_u64()] == 0 {
+                classes[c.to_u64()] = nclasses.to_u8()
+                nclasses += 1
+            }
+        }
+    }
+    for c in 65..=90 {
+        let upper: u64 = c
+        classes[upper] = classes[upper + 32]
+    }
+    // Trie with sparse children, then BFS for failure links.
+    let links: Vec<u32> = [0u32]
+    let outs: Vec<Vec<u32>> = [[]]
+    let children: Vec<Vec<(u8, u32)>> = [[]]
+    for ki in 0..keywords.len() {
+        let b: [u8] = keywords[ki]
+        if b.len() == 0 || !std.bytes.is_ascii(b) {
+            continue
+        }
+        let s: u32 = 0
+        for c in b {
+            let cls = classes[c.to_u64()]
+            let next: u32 = 0
+            for e in children[s.to_u64()] {
+                if e.0 == cls {
+                    next = e.1
+                }
+            }
+            if next == 0 {
+                next = children.len().to_u32()
+                children.push([])
+                links.push(0)
+                outs.push([])
+                children[s.to_u64()].push((cls, next))
+            }
+            s = next
+        }
+        outs[s.to_u64()].push(ki.to_u32())
+    }
+    let n = children.len()
+    let delta: Vec<u32> = Vec.filled(n * nclasses, 0u32)
+    let queue: Vec<u32> = []
+    for e in children[0] {
+        delta[e.0.to_u64()] = e.1
+        queue.push(e.1)
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let s = queue[qi].to_u64()
+        qi += 1
+        let f = links[s].to_u64()
+        let inherited = outs[f].clone()
+        outs[s].append_move(move inherited)
+        for c in 0..nclasses {
+            delta[s * nclasses + c] = delta[f * nclasses + c]
+        }
+        for e in children[s] {
+            let t = e.1.to_u64()
+            links[t] = if s == 0 { 0 } else { delta[f * nclasses + e.0.to_u64()] }
+            delta[s * nclasses + e.0.to_u64()] = e.1
+            queue.push(e.1)
+        }
+    }
+    // Renumber states without outputs first (the root stays 0), then premultiply.
+    let order: Vec<u64> = []
+    for s in 0..n {
+        if outs[s].len() == 0 { order.push(s) }
+    }
+    let quiet = order.len()
+    for s in 0..n {
+        if outs[s].len() > 0 { order.push(s) }
+    }
+    let renum: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        renum[order[i]] = i
+    }
+    let table: Vec<u32> = Vec.filled(n * nclasses, 0u32)
+    for i in 0..n {
+        let old = order[i]
+        for c in 0..nclasses {
+            table[i * nclasses + c] = (renum[delta[old * nclasses + c].to_u64()] * nclasses).to_u32()
+        }
+    }
+    let out_start: Vec<u32> = []
+    let out_ids: Vec<u32> = []
+    for i in 0..n {
+        out_start.push(out_ids.len().to_u32())
+        for k in outs[order[i]] {
+            out_ids.push(k)
+        }
+    }
+    out_start.push(out_ids.len().to_u32())
+    let max_len: u64 = 0
+    for k in keywords {
+        let b: [u8] = k
+        if std.bytes.is_ascii(b) {
+            max_len = std.num.max(max_len, k.len())
+        }
+    }
+    KeywordSet { classes, nclasses, delta: table, first_out: quiet * nclasses, out_start, out_ids, count: keywords.len(), max_len }
+}
+
+/// Mark `found[k] = generation` for every keyword `k` that occurs in `text`, ignoring ASCII case.
+/// Returns how many distinct keywords were newly marked.
+///
+/// A transition waits on the previous one's load, so one automaton walks a byte per load latency.
+/// Long texts are cut into four overlapping stretches walked in one loop, which keeps four loads
+/// in flight: every keyword starts in exactly one stretch, and each stretch runs `max_len - 1`
+/// bytes into the next so a keyword starting near its end is still seen whole.
+@overflow(wrap)
+pub fn KeywordSet.scan(ks: KeywordSet, text: [u8], mut found: Vec<u32>, generation: u32) -> u64 {
+    let n = text.len()
+    let marked: u64 = 0
+    if n < 4096 || ks.max_len == 0 {
+        let _ = ks.walk(text, 0, n, mut found, generation, mut marked)
+        return marked
+    }
+    let delta = ks.delta.view_of()
+    let first_out = ks.first_out
+    let seg = n / 4
+    let a1 = seg
+    let a2 = 2 * seg
+    let a3 = 3 * seg
+    let s0: u64 = 0
+    let s1: u64 = 0
+    let s2: u64 = 0
+    let s3: u64 = 0
+    for i in 0..seg {
+        s0 = delta[s0 + ks.classes[text[i].to_u64()].to_u64()].to_u64()
+        s1 = delta[s1 + ks.classes[text[a1 + i].to_u64()].to_u64()].to_u64()
+        s2 = delta[s2 + ks.classes[text[a2 + i].to_u64()].to_u64()].to_u64()
+        s3 = delta[s3 + ks.classes[text[a3 + i].to_u64()].to_u64()].to_u64()
+        if s0 >= first_out || s1 >= first_out || s2 >= first_out || s3 >= first_out {
+            if s0 >= first_out { ks.mark(s0, mut found, generation, mut marked) }
+            if s1 >= first_out { ks.mark(s1, mut found, generation, mut marked) }
+            if s2 >= first_out { ks.mark(s2, mut found, generation, mut marked) }
+            if s3 >= first_out { ks.mark(s3, mut found, generation, mut marked) }
+        }
+    }
+    // Each stretch carries on, from where the shared loop left its state, through the overlap.
+    let over = ks.max_len - 1
+    ks.walk_from(text, s0, a1, std.num.min(n, a1 + over), mut found, generation, mut marked)
+    ks.walk_from(text, s1, a2, std.num.min(n, a2 + over), mut found, generation, mut marked)
+    ks.walk_from(text, s2, a3, std.num.min(n, a3 + over), mut found, generation, mut marked)
+    ks.walk_from(text, s3, a3 + seg, n, mut found, generation, mut marked)
+    marked
+}
+
+/// `scan`, plus betterleaks' Unicode folds: `ſ` (U+017F) and `K` (U+212A) in the text match the
+/// keyword bytes `s` and `k`. Text with either rune is scanned a second time with them spelled
+/// `s` and `k`; only which keywords occur matters, not where.
+pub fn KeywordSet.scan_folded(ks: KeywordSet, text: str, mut found: Vec<u32>, generation: u32) -> u64 {
+    let marked = ks.scan(text, mut found, generation)
+    if text.contains("\u{17f}") || text.contains("\u{212a}") {
+        let folded = text.replace("\u{17f}", "s").replace("\u{212a}", "k")
+        let fb: [u8] = folded
+        marked += ks.scan(fb, mut found, generation)
+    }
+    marked
+}
+
+/// Walk `text[lo..hi]` from the root state.
+priv fn KeywordSet.walk(ks: KeywordSet, text: [u8], lo: u64, hi: u64, mut found: Vec<u32>, generation: u32, mut marked: u64) -> u64 {
+    ks.walk_from(text, 0, lo, hi, mut found, generation, mut marked)
+    marked
+}
+
+/// Walk `text[lo..hi]` from state `start`.
+@overflow(wrap)
+priv fn KeywordSet.walk_from(ks: KeywordSet, text: [u8], start: u64, lo: u64, hi: u64, mut found: Vec<u32>, generation: u32, mut marked: u64) {
+    let s = start
+    let delta = ks.delta.view_of()
+    let first_out = ks.first_out
+    for i in lo..hi {
+        s = delta[s + ks.classes[text[i].to_u64()].to_u64()].to_u64()
+        if s >= first_out {
+            ks.mark(s, mut found, generation, mut marked)
+        }
+    }
+}
+
+/// Mark the keywords that end at (premultiplied) state `s`.
+@inline
+@overflow(trap)
+priv fn KeywordSet.mark(ks: KeywordSet, s: u64, mut found: Vec<u32>, generation: u32, mut marked: u64) {
+    let st = s / ks.nclasses
+    for i in ks.out_start[st].to_u64()..ks.out_start[st + 1].to_u64() {
+        let k = ks.out_ids[i].to_u64()
+        if found[k] != generation {
+            found[k] = generation
+            marked += 1
+        }
+    }
+}
+
+test "keyword set finds overlapping keywords case-insensitively" {
+    let ks = KeywordSet.build(["ghp_", "hp_", "key", "api", "api-"])
+    let found: Vec<u32> = Vec.filled(5, 0u32)
+    let n = ks.scan("x GHP_abc API-KEY", mut found, 1)
+    assert n == 5
+    let found2: Vec<u32> = Vec.filled(5, 0u32)
+    assert ks.scan("nothing here", mut found2, 1) == 0
+    assert ks.scan("apikey", mut found2, 2) == 2
+    assert found2[2] == 2 && found2[3] == 2 && found2[0] == 0
+}
+
+test "non-ASCII keywords never match and Unicode folds do" {
+    let ks = KeywordSet.build(["secret", "pässword", "key"])
+    let found: Vec<u32> = Vec.filled(3, 0u32)
+    assert ks.scan_folded("PÄSSWORD pässword", mut found, 1) == 0
+    assert ks.scan_folded("\u{17f}ecret \u{212a}EY", mut found, 2) == 2
+    assert found[0] == 2 && found[1] == 0 && found[2] == 2
+}
+
+test "four-stretch scan finds keywords across stretch boundaries" {
+    let ks = KeywordSet.build(["secret", "ghp_", "zz"])
+    for at in [1020u64, 1021, 1022, 1023, 1024, 2045, 2048, 4093] {
+        let text = std.bytes.Bytes.new()
+        for i in 0..4100 { text.push_byte('.') }
+        let buf = text.slice_mut(0, 4100)
+        buf[at] = 's'; buf[at + 1] = 'E'; buf[at + 2] = 'c'; buf[at + 3] = 'r'; buf[at + 4] = 'e'; buf[at + 5] = 't'
+        let found: Vec<u32> = Vec.filled(3, 0u32)
+        assert ks.scan(text.view_of(), mut found, 1) == 1
+        assert found[0] == 1
+    }
+}

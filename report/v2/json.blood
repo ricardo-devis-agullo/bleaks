@@ -1,0 +1,474 @@
+namespace bleaks.report.v2
+
+// betterleaks' JSON and JSONL report writers (SPEC §6.2-§6.3, `report/json.go`,
+// `cmd/findings_collector.go`). Output is byte-identical to Go encoding/json with HTML escaping:
+// indented documents use `json.MarshalIndent(v, " ", " ")`, JSONL lines use `json.Encoder`.
+
+/// Append `s` as a JSON string the way encoding/json does with HTML escaping on: `<`, `>`, `&`,
+/// U+2028 and U+2029 become `\uXXXX`, control bytes become `\b \f \n \r \t` or `\u00xx`, DEL and
+/// other non-ASCII text stay raw, and each byte of an ill-formed UTF-8 sequence becomes U+FFFD.
+pub fn push_string(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c < 0x80 {
+            if c >= 0x20 && c != '"' && c != '\\' && c != '<' && c != '>' && c != '&' {
+                i += 1
+                continue
+            }
+            out.push_bytes(s[start..i])
+            if c == '"' || c == '\\' {
+                out.push_byte('\\')
+                out.push_byte(c)
+            } else if c == '\x08' {
+                out.push_str("\\b")
+            } else if c == '\x0c' {
+                out.push_str("\\f")
+            } else if c == '\n' {
+                out.push_str("\\n")
+            } else if c == '\r' {
+                out.push_str("\\r")
+            } else if c == '\t' {
+                out.push_str("\\t")
+            } else {
+                out.push_str("\\u00")
+                out.push_byte(hex_digit(c / 16))
+                out.push_byte(hex_digit(c % 16))
+            }
+            i += 1
+            start = i
+            continue
+        }
+        let size = utf8_rune_size(s, i)
+        if size == 0 {
+            out.push_bytes(s[start..i])
+            out.push_str("\u{fffd}")
+            i += 1
+            start = i
+        } else if size == 3 && c == 0xe2 && s[i + 1] == 0x80 && (s[i + 2] == 0xa8 || s[i + 2] == 0xa9) {
+            out.push_bytes(s[start..i])
+            out.push_str(if s[i + 2] == 0xa8 { "\\u2028" } else { "\\u2029" })
+            i += 3
+            start = i
+        } else {
+            i += size
+        }
+    }
+    out.push_bytes(s[start..s.len()])
+    out.push_byte('"')
+}
+
+/// The length of the well-formed UTF-8 sequence starting at `s[i]` (a non-ASCII byte), or 0 when
+/// Go's `utf8.DecodeRune` would return `RuneError` with size 1.
+pub fn utf8_rune_size(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    let n = s.len() - i
+    if c >= 0xc2 && c <= 0xdf {
+        if n >= 2 && is_cont(s[i + 1]) { 2 } else { 0 }
+    } else if c >= 0xe0 && c <= 0xef {
+        let lo: u8 = if c == 0xe0 { 0xa0 } else { 0x80 }
+        let hi: u8 = if c == 0xed { 0x9f } else { 0xbf }
+        if n >= 3 && s[i + 1] >= lo && s[i + 1] <= hi && is_cont(s[i + 2]) { 3 } else { 0 }
+    } else if c >= 0xf0 && c <= 0xf4 {
+        let lo: u8 = if c == 0xf0 { 0x90 } else { 0x80 }
+        let hi: u8 = if c == 0xf4 { 0x8f } else { 0xbf }
+        if n >= 4 && s[i + 1] >= lo && s[i + 1] <= hi && is_cont(s[i + 2]) && is_cont(s[i + 3]) { 4 } else { 0 }
+    } else {
+        0
+    }
+}
+
+priv fn is_cont(b: u8) -> bool {
+    b >= 0x80 && b <= 0xbf
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'a' + (n - 10) }
+}
+
+/// An encoding/json writer state: indented (`MarshalIndent(v, " ", " ")`) or compact.
+@derive(Copy)
+priv struct Enc {
+    indent: bool
+    /// Nesting depth of the value being written.
+    depth: u64 = 0
+    /// Whether the current object or array has no member yet.
+    first: bool = true
+}
+
+priv fn newline(mut out: std.bytes.Bytes, e: Enc) {
+    if e.indent {
+        out.push_byte('\n')
+        out.push_byte(' ')
+        for _i in 0..e.depth {
+            out.push_byte(' ')
+        }
+    }
+}
+
+priv fn open(mut out: std.bytes.Bytes, mut e: Enc, bracket: u8) {
+    out.push_byte(bracket)
+    e.depth += 1
+    e.first = true
+}
+
+priv fn close(mut out: std.bytes.Bytes, mut e: Enc, bracket: u8) {
+    e.depth -= 1
+    if !e.first {
+        newline(mut out, e)
+    }
+    out.push_byte(bracket)
+    e.first = false
+}
+
+/// Start an array element.
+priv fn elem(mut out: std.bytes.Bytes, mut e: Enc) {
+    if !e.first {
+        out.push_byte(',')
+    }
+    e.first = false
+    newline(mut out, e)
+}
+
+/// Start an object member named `name`.
+priv fn key(mut out: std.bytes.Bytes, mut e: Enc, name: str) {
+    elem(mut out, mut e)
+    push_string(mut out, name)
+    out.push_byte(':')
+    if e.indent {
+        out.push_byte(' ')
+    }
+}
+
+priv fn field_str(mut out: std.bytes.Bytes, mut e: Enc, name: str, value: str) {
+    key(mut out, mut e, name)
+    push_string(mut out, value)
+}
+
+priv fn field_u64(mut out: std.bytes.Bytes, mut e: Enc, name: str, value: u64) {
+    key(mut out, mut e, name)
+    out.push_u64(value)
+}
+
+priv fn field_strs(mut out: std.bytes.Bytes, mut e: Enc, name: str, values: Vec<str>) {
+    key(mut out, mut e, name)
+    open(mut out, mut e, '[')
+    for v in values {
+        elem(mut out, mut e)
+        push_string(mut out, v)
+    }
+    close(mut out, mut e, ']')
+}
+
+/// A map field with keys in byte order, as encoding/json writes `map[string]string`.
+priv fn field_map(mut out: std.bytes.Bytes, mut e: Enc, name: str, pairs: Vec<Pair>) {
+    key(mut out, mut e, name)
+    open(mut out, mut e, '{')
+    for i in sorted_order(pairs) {
+        field_str(mut out, mut e, pairs[i].key, pairs[i].value)
+    }
+    close(mut out, mut e, '}')
+}
+
+/// Indexes of `pairs` ordered by key bytes.
+pub fn sorted_order(pairs: Vec<Pair>) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    for i in 0..pairs.len() {
+        idx.push(i)
+    }
+    idx.sort_by { a, b => bytes_cmp(pairs[a].key, pairs[b].key) }
+    idx
+}
+
+/// Byte-wise comparison, Go's string order.
+pub fn bytes_cmp(a: [u8], b: [u8]) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { .Less } else { .Greater }
+        }
+    }
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
+}
+
+/// The attributes betterleaks serializes (`reportAttributes`, `report/finding.go:62-84`):
+/// without `path` and `fs.first_fragment`, and `git.message` cut before its first `\r` or `\n`,
+/// plus `...` when anything but whitespace follows.
+pub fn report_attributes(attributes: Vec<Pair>) -> Vec<Pair> {
+    let out: Vec<Pair> = []
+    for a in attributes {
+        if a.key == "path" || a.key == "fs.first_fragment" {
+            continue
+        }
+        if a.key == "git.message" {
+            out.push(Pair { key: a.key.clone(), value: first_line_message(a.value) })
+        } else {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+priv fn first_line_message(message: str) -> str {
+    let b: [u8] = message
+    for i in 0..b.len() {
+        if b[i] == '\r' || b[i] == '\n' {
+            let head = message[0..i].clone()
+            let rest = message[i..message.len()]
+            if go_trim_space(rest).is_empty() {
+                return head
+            }
+            head.push("...")
+            return head
+        }
+    }
+    message.clone()
+}
+
+/// `strings.TrimSpace`: strips Unicode White_Space from both ends.
+pub fn go_trim_space(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let w = space_width(s, start)
+        if w == 0 {
+            break
+        }
+        start += w
+    }
+    let end = s.len()
+    while end > start {
+        let p = s.char_start_before(end)
+        if space_width(s, p) == 0 {
+            break
+        }
+        end = p
+    }
+    s[start..end].clone()
+}
+
+/// The byte length of the Unicode White_Space character at `s[i]`, or 0.
+priv fn space_width(s: str, i: u64) -> u64 {
+    let b: [u8] = s
+    let c = b[i]
+    if c == ' ' || (c >= '\t' && c <= '\r') {
+        return 1
+    }
+    if c < 0x80 {
+        return 0
+    }
+    let size = utf8_rune_size(b, i)
+    if size == 0 {
+        return 0
+    }
+    let r = std.text.decode_char(s, i).c
+    if r == 0x85 || r == 0xa0 || r == 0x1680 || (r >= 0x2000 && r <= 0x200a) || r == 0x2028 || r == 0x2029 || r == 0x202f || r == 0x205f || r == 0x3000 {
+        size
+    } else {
+        0
+    }
+}
+
+priv fn location(mut out: std.bytes.Bytes, mut e: Enc, l: ReportLocation) {
+    key(mut out, mut e, "location")
+    open(mut out, mut e, '{')
+    if !l.path.is_empty() { field_str(mut out, mut e, "path", l.path) }
+    if l.start_line != 0 { field_u64(mut out, mut e, "start_line", l.start_line) }
+    if l.end_line != 0 { field_u64(mut out, mut e, "end_line", l.end_line) }
+    if l.start_column != 0 { field_u64(mut out, mut e, "start_column", l.start_column) }
+    if l.end_column != 0 { field_u64(mut out, mut e, "end_column", l.end_column) }
+    close(mut out, mut e, '}')
+}
+
+priv fn match_obj(mut out: std.bytes.Bytes, mut e: Enc, m: ReportMatch) {
+    key(mut out, mut e, "match")
+    open(mut out, mut e, '{')
+    field_str(mut out, mut e, "full", m.full)
+    field_str(mut out, mut e, "value", m.value)
+    if !m.entropy.is_empty() {
+        key(mut out, mut e, "entropy")
+        out.push_str(m.entropy)
+    }
+    if !m.fingerprint.is_empty() { field_str(mut out, mut e, "fingerprint", m.fingerprint) }
+    if m.captures.len() > 0 { field_map(mut out, mut e, "captures", m.captures) }
+    if !m.context.is_empty() { field_str(mut out, mut e, "context", m.context) }
+    close(mut out, mut e, '}')
+}
+
+priv fn component(mut out: std.bytes.Bytes, mut e: Enc, c: ComponentFinding) {
+    open(mut out, mut e, '{')
+    if !c.rule_hash.is_empty() { field_str(mut out, mut e, "rule_hash", c.rule_hash) }
+    field_str(mut out, mut e, "rule_id", c.rule_id)
+    if c.optional {
+        key(mut out, mut e, "optional")
+        out.push_str("true")
+    }
+    match_obj(mut out, mut e, c.matched)
+    location(mut out, mut e, c.location)
+    if c.encodings.len() > 0 { field_strs(mut out, mut e, "encodings", c.encodings) }
+    if c.decode_depth != 0 { field_u64(mut out, mut e, "decode_depth", c.decode_depth) }
+    close(mut out, mut e, '}')
+}
+
+priv fn finding_obj(mut out: std.bytes.Bytes, mut e: Enc, f: ReportFinding) {
+    open(mut out, mut e, '{')
+    field_str(mut out, mut e, "rule_id", f.rule_id)
+    if !f.rule_hash.is_empty() { field_str(mut out, mut e, "rule_hash", f.rule_hash) }
+    field_str(mut out, mut e, "description", f.description)
+    field_str(mut out, mut e, "confidence", f.confidence)
+    if f.encodings.len() > 0 { field_strs(mut out, mut e, "encodings", f.encodings) }
+    if f.decode_depth != 0 { field_u64(mut out, mut e, "decode_depth", f.decode_depth) }
+    match_obj(mut out, mut e, f.matched)
+    let attrs = report_attributes(f.attributes)
+    if attrs.len() > 0 { field_map(mut out, mut e, "attributes", attrs) }
+    location(mut out, mut e, f.location)
+    if f.component_sets.len() > 0 {
+        key(mut out, mut e, "component_sets")
+        open(mut out, mut e, '[')
+        for set in f.component_sets {
+            elem(mut out, mut e)
+            open(mut out, mut e, '{')
+            key(mut out, mut e, "components")
+            open(mut out, mut e, '[')
+            for c in set.components {
+                elem(mut out, mut e)
+                component(mut out, mut e, c)
+            }
+            close(mut out, mut e, ']')
+            close(mut out, mut e, '}')
+        }
+        close(mut out, mut e, ']')
+    }
+    if f.component_sets_truncated {
+        key(mut out, mut e, "component_sets_truncated")
+        out.push_str("true")
+    }
+    if f.tags.len() > 0 { field_strs(mut out, mut e, "tags", f.tags) }
+    close(mut out, mut e, '}')
+}
+
+priv fn scan_obj(mut out: std.bytes.Bytes, mut e: Enc, s: ScanSummary) {
+    open(mut out, mut e, '{')
+    field_str(mut out, mut e, "state", s.state)
+    key(mut out, mut e, "source")
+    open(mut out, mut e, '{')
+    field_str(mut out, mut e, "type", s.source_type)
+    if s.targets.len() > 0 { field_strs(mut out, mut e, "targets", s.targets) }
+    close(mut out, mut e, '}')
+    field_str(mut out, mut e, "started", s.started)
+    field_str(mut out, mut e, "finished", s.finished)
+    field_str(mut out, mut e, "betterleaks_version", s.betterleaks_version)
+    field_str(mut out, mut e, "config_hash", s.config_hash)
+    field_u64(mut out, mut e, "bytes_scanned", s.bytes_scanned)
+    field_u64(mut out, mut e, "num_findings", s.num_findings)
+    let c = s.confidence_counts
+    key(mut out, mut e, "confidence_counts")
+    open(mut out, mut e, '{')
+    field_u64(mut out, mut e, "high", c.high)
+    field_u64(mut out, mut e, "medium", c.medium)
+    field_u64(mut out, mut e, "low", c.low)
+    field_u64(mut out, mut e, "none", c.none)
+    field_u64(mut out, mut e, "other", c.other)
+    close(mut out, mut e, '}')
+    let v = s.severity_counts
+    key(mut out, mut e, "severity_counts")
+    open(mut out, mut e, '{')
+    field_u64(mut out, mut e, "high", v.high)
+    field_u64(mut out, mut e, "medium", v.medium)
+    field_u64(mut out, mut e, "unknown", v.unknown)
+    field_u64(mut out, mut e, "none", v.none)
+    close(mut out, mut e, '}')
+    let t = s.status_counts
+    key(mut out, mut e, "status_counts")
+    open(mut out, mut e, '{')
+    field_u64(mut out, mut e, "valid", t.valid)
+    field_u64(mut out, mut e, "invalid", t.invalid)
+    field_u64(mut out, mut e, "revoked", t.revoked)
+    field_u64(mut out, mut e, "needs_validation", t.needs_validation)
+    field_u64(mut out, mut e, "unknown", t.unknown)
+    field_u64(mut out, mut e, "error", t.error)
+    field_u64(mut out, mut e, "none", t.none)
+    close(mut out, mut e, '}')
+    close(mut out, mut e, '}')
+}
+
+/// Append `json.MarshalIndent(f, " ", " ")`: the finding as it appears inside a JSON document.
+pub fn push_finding_indented(mut out: std.bytes.Bytes, f: ReportFinding) {
+    let e = Enc { indent: true }
+    finding_obj(mut out, mut e, f)
+}
+
+/// Append the compact encoding of `f` (no newline).
+pub fn push_finding_compact(mut out: std.bytes.Bytes, f: ReportFinding) {
+    let e = Enc { indent: false }
+    finding_obj(mut out, mut e, f)
+}
+
+/// Append `json.MarshalIndent(scan, " ", " ")`.
+pub fn push_scan_indented(mut out: std.bytes.Bytes, s: ScanSummary) {
+    let e = Enc { indent: true }
+    scan_obj(mut out, mut e, s)
+}
+
+/// Append the compact encoding of the scan block (no newline).
+pub fn push_scan_compact(mut out: std.bytes.Bytes, s: ScanSummary) {
+    let e = Enc { indent: false }
+    scan_obj(mut out, mut e, s)
+}
+
+/// Start a JSON report document (`-o FILE.json` or `-o -`).
+pub fn json_begin(mut out: std.bytes.Bytes) {
+    out.push_str("{\n \"schema_version\": \"")
+    out.push_str(SCHEMA_VERSION)
+    out.push_str("\",\n \"findings\": [")
+}
+
+/// Append the finding numbered `index` (0-based) to a JSON report document.
+pub fn json_finding(mut out: std.bytes.Bytes, index: u64, f: ReportFinding) {
+    out.push_str(if index == 0 { "\n " } else { ",\n " })
+    push_finding_indented(mut out, f)
+}
+
+/// Finish a JSON report document that holds `count` findings with its scan block.
+pub fn json_end(mut out: std.bytes.Bytes, count: u64, s: ScanSummary) {
+    out.push_str(if count == 0 { "]\n" } else { "\n]\n" })
+    out.push_str(",\n \"scan\": ")
+    push_scan_indented(mut out, s)
+    out.push_str("\n}\n")
+}
+
+/// Append one JSONL finding envelope line.
+pub fn jsonl_finding(mut out: std.bytes.Bytes, f: ReportFinding) {
+    out.push_str("{\"schema_version\":\"")
+    out.push_str(SCHEMA_VERSION)
+    out.push_str("\",\"finding\":")
+    push_finding_compact(mut out, f)
+    out.push_str("}\n")
+}
+
+/// Append the trailing JSONL scan line.
+pub fn jsonl_scan(mut out: std.bytes.Bytes, s: ScanSummary) {
+    out.push_str("{\"schema_version\":\"")
+    out.push_str(SCHEMA_VERSION)
+    out.push_str("\",\"scan\":")
+    push_scan_compact(mut out, s)
+    out.push_str("}\n")
+}
+
+/// A whole JSON report document.
+pub fn write_json(findings: Vec<ReportFinding>, s: ScanSummary, mut out: std.bytes.Bytes) {
+    json_begin(mut out)
+    for i in 0..findings.len() {
+        json_finding(mut out, i, findings[i])
+    }
+    json_end(mut out, findings.len(), s)
+}
+
+/// A whole JSONL report: one envelope per finding, then the scan line.
+pub fn write_jsonl(findings: Vec<ReportFinding>, s: ScanSummary, mut out: std.bytes.Bytes) {
+    for f in findings {
+        jsonl_finding(mut out, f)
+    }
+    jsonl_scan(mut out, s)
+}

@@ -1,0 +1,9 @@
+┌─tok──○
+│
+│ 1 │ SECRET=fromstdin
+│   │        ^^^^^^^^^
+│
+│   confidence ...... HIGH
+└○
+
+

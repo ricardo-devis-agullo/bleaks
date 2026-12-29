@@ -1,0 +1,82 @@
+namespace bleaks.report.v2
+
+// Output routing and exit status (SPEC §6.1, §6.6; `cmd/findings_collector.go`, `cmd/root.go`).
+
+/// The document a report destination gets.
+@derive(Copy, std.Eq, std.Show)
+pub enum OutputFormat {
+    /// `json_begin` / `json_finding` / `json_end`.
+    Json
+    /// `jsonl_finding` per finding, then `jsonl_scan`.
+    Jsonl
+}
+
+/// `-o PATH` names neither `.json` nor `.jsonl`; `msg` is betterleaks' error text.
+@derive(std.Eq, std.Show)
+pub struct OutputPathError {
+    pub msg: str
+}
+
+/// The format `-o path` writes (`reporterForPath`): `-` is stdout, JSONL with `--jsonl` and
+/// JSON otherwise; a file is chosen by its extension, case-insensitively. Any other extension
+/// is fatal (exit 1).
+pub fn output_format(path: str, jsonl: bool) -> OutputFormat fails { OutputPathError } {
+    if path == "-" {
+        return if jsonl { .Jsonl } else { .Json }
+    }
+    let ext = lower_ascii(path_ext(path))
+    if ext == ".json" {
+        return .Json
+    }
+    if ext == ".jsonl" {
+        return .Jsonl
+    }
+    let quoted = std.bytes.Bytes.new()
+    quoted.push_byte('"')
+    push_go_quoted(mut quoted, path)
+    quoted.push_byte('"')
+    fail OutputPathError { msg: "output path ${quoted.to_str() ?? path} must end in .json or .jsonl" }
+}
+
+/// Go `filepath.Ext`: the suffix from the last `.` of the final path element, or `""`.
+pub fn path_ext(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' {
+            return ""
+        }
+        if b[i] == '.' {
+            return path[i..path.len()].clone()
+        }
+    }
+    ""
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for c in b {
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// The inside of Go `strconv.Quote(s)`.
+pub fn push_go_quoted(mut out: std.bytes.Bytes, s: [u8]) {
+    push_quoted_inner(mut out, s, false)
+}
+
+/// The process exit status after a scan (`findingSummaryAndExit`): 1 for an incomplete scan
+/// (even with findings), `exit_code` (`--exit-code`, default 1) when findings were reported,
+/// else 0.
+pub fn exit_status(scan: ScanSummary, exit_code: u8) -> u8 {
+    if scan.state != "complete" {
+        1
+    } else if scan.num_findings > 0 {
+        exit_code
+    } else {
+        0
+    }
+}

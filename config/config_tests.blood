@@ -1,0 +1,549 @@
+namespace bleaks.config
+
+// Ported from betterleaks config/config_test.go and config/rule_test.go. Fixtures from
+// testdata/config are written into MemFs at the paths the extend fixtures name.
+
+priv fn parse(text: str, path: str) -> Config fails { ConfigError } {
+    provide { std.sys.MemFs } {
+        load_text(text, path)?
+    }
+}
+
+priv fn parse_error(text: str) -> str {
+    provide { std.sys.MemFs } {
+        match try load_text(text, "") {
+            .Ok(_) => "",
+            .Err(e) => e.msg,
+        }
+    }
+}
+
+priv fn rule(c: Config, id: str) -> Rule {
+    let ix = c.rule_index(id) ?? 0
+    c.rules[ix].clone()
+}
+
+/// Write `text` at `path` in the provided file system, creating its directory.
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(dir) {
+        if !dir.is_empty() {
+            std.sys.Fs.make_dir_all(dir)?
+        }
+    }
+    std.sys.write_text(path, text)?
+}
+
+/// The configuration of `TestHashes`.
+priv fn hash_config() -> Config {
+    Config {
+        filter: "false",
+        prefilter: "false",
+        rules: [
+            Rule {
+                id: "primary",
+                regex_source: "(TOKEN)(OTHER)?",
+                value_group: 1,
+                specificity: 100,
+                components: [Component { rule_id: "required", within: "5L" }, Component { rule_id: "optional", optional: true }],
+                validate_expr: "{\"result\":\"valid\"}",
+                analyze_expr: "{}",
+            },
+            Rule { id: "required", regex_source: "REQUIRED", skip_report: true },
+            Rule { id: "optional", regex_source: "OPTIONAL", skip_report: true },
+            Rule { id: "other", regex_source: "OTHER" },
+        ],
+    }
+}
+
+priv const WANT_CONFIG_HASH: str = "7eea25c39bea00e213445c60c29ac2fe5872e078d95695d5a55df155baae1fd9"
+priv const WANT_RULE_HASH: str = "036fb0e0df4b98ce6847d8ca567f32b60e5366734f1ab8149c4d29a1e03dea0d"
+
+/// (config hash unchanged, primary rule hash unchanged) after `change` (TestHashes cases).
+priv fn hash_change(change: u64) -> (bool, bool) {
+    let c = hash_config()
+    match change {
+        0 => c.rules[0].description = "updated",
+        1 => c.rules[0].regex_source = "(CHANGED)(OTHER)?",
+        2 => c.rules[0].path_source = "\\.env$",
+        3 => c.rules[0].value_group = 2,
+        4 => c.rules[0].keywords = ["TOKEN"],
+        5 => c.rules[0].tags = ["credential"],
+        6 => c.rules[0].specificity += 1,
+        7 => c.rules[0].confidence = "high",
+        8 => c.rules[0].filter_expr = "true",
+        9 => c.rules[0].skip_report = true,
+        10 => c.rules[0].components[0].rule_id = "other",
+        11 => c.rules[0].components[0].optional = true,
+        12 => c.rules[0].components[0].within = "10L",
+        13 => {
+            let a = c.rules[0].components[0].clone()
+            c.rules[0].components[0] = c.rules[0].components[1].clone()
+            c.rules[0].components[1] = a
+        },
+        14 => c.rules[1].regex_source = "NEW",
+        15 => c.rules[2].regex_source = "NEW",
+        16 => c.rules[1].filter_expr = "true",
+        17 => c.filter = "true",
+        18 => c.prefilter = "true",
+        19 => c.rules[3].regex_source = "NEW",
+        20 => c.rules[3].specificity = 200,
+        21 => {
+            let rules = std.mem.take(mut c.rules)
+            let rev: Vec<Rule> = []
+            let i = rules.len()
+            while i > 0 {
+                i -= 1
+                rev.push(rules[i].clone())
+            }
+            c.rules = rev
+        },
+        22 => c.rules[0].validate_expr = "not a valid expression",
+        23 => c.rules[0].analyze_expr = "not a valid expression",
+        24 => c.rules[0].revoke_expr = "not a valid expression",
+        25 => c.rules[1].validate_expr = "changed",
+        26 => c.rules[1].revoke_expr = "changed",
+        27 => c.rules[2].validate_expr = "changed",
+        28 => c.rules[3].validate_expr = "changed",
+        29 => {
+            c.title = "new"
+            c.description = "new"
+            c.path = "/elsewhere/config.toml"
+            c.min_version = "v99.0.0"
+        },
+        30 => c.rules[0].tests = [RuleTest { name: "negative", input: "ordinary text", expect: .Some([]) }],
+        _ => {},
+    }
+    let ix = c.rule_index("primary") ?? 0
+    let rh = c.rule_hash(c.rules[ix])
+    assert c.rule_hashes().lookup("primary") == .Some(rh.clone())
+    (c.hash() == WANT_CONFIG_HASH, rh == WANT_RULE_HASH)
+}
+
+test "config and rule hashes" {
+    let c = hash_config()
+    assert c.hash() == WANT_CONFIG_HASH
+    assert c.rule_hash(c.rules[0]) == WANT_RULE_HASH
+    // Every change below alters the config hash; only global and unrelated changes keep the rule hash.
+    let rule_same: Vec<u64> = [17, 18, 19, 20, 21, 28]
+    for i in 0..29 {
+        let (config_same, same) = hash_change(i)
+        assert !config_same
+        assert same == rule_same.contains(i)
+    }
+    assert hash_change(29) == (true, true)
+    assert hash_change(30) == (true, true)
+    let renamed = hash_config()
+    renamed.rules[0].id = "renamed"
+    assert renamed.rule_hash(renamed.rules[0]) != WANT_RULE_HASH
+    assert renamed.hash() != WANT_CONFIG_HASH
+}
+
+test "hash encoding keeps field boundaries" {
+    let pairs: Vec<(Vec<str>, Vec<str>)> = [(["ab", "c"], ["a", "bc"]), (["a\u{0}b", "c"], ["a", "b\u{0}c"]), ([], [""])]
+    for p in pairs {
+        let a = Config { rules: [Rule { id: "test", regex_source: "TOKEN", tags: p.0.clone() }] }
+        let b = Config { rules: [Rule { id: "test", regex_source: "TOKEN", tags: p.1.clone() }] }
+        assert a.hash() != b.hash()
+        assert a.rule_hash(a.rules[0]) != b.rule_hash(b.rules[0])
+    }
+}
+
+test "hashes describe the resolved config, not its formatting" {
+    let plain = "filter = 'false'\n[[rules]]\nid = 'test'\nregex = '(TOKEN)'\nvalueGroup = 1\n"
+    let formatted = "# Formatting and source location do not identify the ruleset.\nfilter='false'\n\n[[rules]] # rule comment\nid=\"test\"\nregex=\"(TOKEN)\"\nvalueGroup=1\n"
+    let a = parse(plain, "first.toml")?
+    let b = parse(formatted, "second.toml")?
+    assert a.hash() == b.hash()
+    assert a.hash() == "197ca9603a9ead967aacc97abf38c6cb52d9fa577ed8e872f402a43137c44847"
+    assert a.rule_hash(a.rules[0]) == "b569afe0d69937ac5a4b4f2080faa01ff96c63a8bb60518795b4595f51cac4fd"
+    provide { std.sys.MemFs } {
+        put("/tmp/base.toml", plain)?
+        let extended = load_text("[extend]\npath = '/tmp/base.toml'\n", "extended.toml")?
+        assert extended.hash() == a.hash()
+        assert extended.rule_hash(extended.rules[0]) == a.rule_hash(a.rules[0])
+    }
+}
+
+test "default config loads, validates and hashes like betterleaks" {
+    let c = load_default() catch { e => { dbg(e.msg.clone()); fail e } }
+    assert c.rules.len() == 506
+    assert c.min_version == "v2.0.0-rc.8"
+    assert c.hash() == "ffcfc54b042bbad8dd2e9022697c6432825590d72229a76c4c337235cd3c7b9e"
+    let ix = c.rule_index("github-pat") ?? 0
+    assert c.rule_hash(c.rules[ix]) == "f7391ef451e3d3fc18843cdc3b2d12c1a87e70fd3c49caa5f8e9c26fd9c54652"
+    let skip: u64 = 0
+    let with_components: u64 = 0
+    for r in c.rules {
+        assert !r.confidence.is_empty()
+        if r.skip_report { skip += 1 }
+        if r.components.len() > 0 { with_components += 1 }
+        assert r.regex.is_some() || r.path.is_some()
+    }
+    assert skip == 52
+    assert with_components == 45
+    assert rule(c, "generic-api-key").confidence == "low"
+    assert rule(c, "generic-api-key").specificity == -100
+    assert rule(c, "box-api-access-token").confidence == "medium"
+    assert rule(c, "openai-api-key").confidence == "high"
+    assert rule(c, "generic-api-key").filter_expr.contains("]) ? \"medium\" : \"low\";")
+    assert rule(c, "sonar-api-token").value_group == 2
+    assert rule(c, "pkcs12-file").regex.is_none()
+    for id in ["aws-access-token", "gitlab-pat", "github-pat", "slack-bot-token"] {
+        assert !rule(c, id).validate_expr.is_empty()
+        assert !rule(c, id).analyze_expr.is_empty()
+    }
+}
+
+priv const GENERIC_TOML: str = r#"title = "gitleaks config"
+
+[[rules]]
+id = "generic-api-key"
+description = "Generic API Key"
+regex = '''(?i)(?:key|api|token|secret|client|passwd|password|auth|access)(?:[0-9a-z\-_\t .]{0,20})(?:[\s|']|[\s|"]){0,3}(?:=|>|:{1,3}=|\|\|:|<=|=>|:|\?=)(?:'|\"|\s|=|\x60){0,5}([0-9a-z\-_.=]{10,150})(?:['|\"|\n|\r|\s|\x60|;]|$)'''
+filter = '''entropy(finding["secret"]) <= 3.5'''
+keywords = [
+    "key","api","token","secret","client","passwd","password","auth","access",
+]
+"#
+
+priv const VALUE_GROUP_REGEX: str = r#"(?i)(discord[a-z0-9_ .\-,]{0,25})(=|>|:=|\|\|:|<=|=>|:).{0,5}['\"]([a-h0-9]{64})['\"]"#
+
+priv fn write_fixtures() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("../testdata/config/valid/extend_base_1.toml", "title = \"gitleaks extended 1\"\n\n[extend]\npath=\"../testdata/config/valid/extend_base_2.toml\"\n\n[[rules]]\n    description = \"AWS Access Key\"\n    id = \"aws-access-key\"\n    regex = '''(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}'''\n    tags = [\"key\", \"AWS\"]\n")?
+    put("../testdata/config/valid/extend_base_2.toml", "title = \"gitleaks extended 2\"\n\n[[rules]]\n    description = \"AWS Secret Key\"\n    id = \"aws-secret-key-again\"\n    regex = '''(?i)aws_(.{0,20})?=?.[\\'\\\"0-9a-zA-Z\\/+]{40}'''\n    tags = [\"key\", \"AWS\"]\n")?
+    put("../testdata/config/valid/extend_disabled_base.toml", "title = \"gitleaks extended 3\"\n\n\n[[rules]]\nid = \"aws-secret-key\"\nregex = '''(?i)aws_(.{0,20})?=?.[\\'\\\"0-9a-zA-Z\\/+]{40}'''\ntags = [\"key\", \"AWS\"]\n\n[[rules]]\nid = \"custom-rule1\"\nregex = '''[Cc]ustom!'''\n")?
+    put("../testdata/config/valid/extend_rule_keywords_base.toml", "title = \"gitleaks extended 3\"\n\n[[rules]]\n    id = \"aws-secret-key-again-again\"\n    description = \"AWS Secret Key\"\n    regex = '''(?i)aws_(.{0,20})?=?.[\\'\\\"0-9a-zA-Z\\/+]{40}'''\n    tags = [\"key\", \"AWS\"]\n    keywords = [\"AWS\"]\n")?
+}
+
+test "config fixtures load" {
+    let g = parse(GENERIC_TOML, "generic.toml")?
+    assert g.title == "gitleaks config"
+    assert g.rules.len() == 1
+    assert g.rules[0].keywords == ["key", "api", "token", "secret", "client", "passwd", "password", "auth", "access"]
+    assert g.rules[0].filter_expr == "entropy(finding[\"secret\"]) <= 3.5"
+    let p = parse("[[rules]]\ndescription = \"Python Files\"\nid = \"python-files-only\"\npath = '''.py'''\n", "")?
+    assert p.rules[0].path_source == ".py"
+    assert p.rules[0].regex.is_none()
+    let e = parse("[[rules]]\n    id = \"pypi-upload-token\"\n    description = \"PyPI upload token\"\n    regex = '''pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\\-_]{50,1000}'''\n    tags = [\"key\", \"pypi\"]\n", "")?
+    assert e.rules[0].tags == ["key", "pypi"]
+    let v = parse("[[rules]]\nid = \"discord-api-key\"\ndescription = \"Discord API key\"\nregex = '''$VALUE_GROUP_REGEX'''\nvalueGroup = 3\n", "")?
+    assert v.rules[0].value_group == 3
+    assert v.rules[0].regex_source == VALUE_GROUP_REGEX
+}
+
+test "invalid config fixtures" {
+    assert parse_error("title = \"gitleaks config\"\n\n[[rules]]\ndescription = \"Discord API key\"\nregex = '''$VALUE_GROUP_REGEX'''\nvalueGroup = 5\n") == "rule |id| is missing or empty, description: Discord API key, regex: $VALUE_GROUP_REGEX"
+    assert parse_error("title = \"gitleaks config\"\n\n[[rules]]\nid = 'discord-api-key'\ndescription = \"Discord API key\"\n") == "discord-api-key: both |regex| and |path| are empty, this rule will have no effect"
+    assert parse_error("title = \"gitleaks config\"\n\n[[rules]]\nid = \"discord-api-key\"\ndescription = \"Discord API key\"\nregex = '''$VALUE_GROUP_REGEX'''\nvalueGroup = 5\n") == "discord-api-key: invalid regex value group 5, max regex value group 3"
+    assert parse_error("[extend]\nuseDefault = true\n\n[[rules]]\n").starts_with("rule |id| is missing or empty")
+}
+
+test "extended config fixtures" {
+    provide { std.sys.MemFs } {
+        write_fixtures()?
+        let c = load_text("[extend]\npath=\"../testdata/config/valid/extend_base_1.toml\"\n\n[[rules]]\n    description = \"AWS Secret Key\"\n    id = \"aws-secret-key\"\n    regex = '''(?i)aws_(.{0,20})?=?.[\\'\\\"0-9a-zA-Z\\/+]{40}'''\n    tags = [\"key\", \"AWS\"]\n", "")?
+        assert c.rules.len() == 3
+        assert c.rules[0].id == "aws-access-key"
+        assert c.rules[1].id == "aws-secret-key"
+        assert c.rules[2].id == "aws-secret-key-again"
+        assert c.title == ""
+        let d = load_text("title = \"gitleaks extend disable\"\n\n[extend]\npath = \"../testdata/config/valid/extend_disabled_base.toml\"\ndisabledRules = [\n    'custom-rule1'\n]\n\n[[rules]]\nid = \"pypi-upload-token\"\nregex = '''pypi-AgEIcHlwaS5vcmc[A-Za-z0-9\\-_]{50,1000}'''\n", "")?
+        assert d.title == "gitleaks extend disable"
+        assert d.rules.len() == 2
+        assert d.rules[0].id == "aws-secret-key"
+        assert d.rules[1].id == "pypi-upload-token"
+        let k = load_text("title = \"gitleaks extended 3\"\n\n[extend]\npath=\"../testdata/config/valid/extend_rule_keywords_base.toml\"\n\n[[rules]]\n    id = \"aws-rule-that-is-not-in-base\"\n    keywords = [\"CMS\"]\n    regex = '''CMS[A-Z0-9]{16}'''\n", "")?
+        let found = false
+        for r in k.rules {
+            if r.keywords.contains("cms") { found = true }
+        }
+        assert found
+        let missing = try load_text("[extend]\npath=\"../testdata/config/invalid/does_not_exist.toml\"\n", "")
+        assert missing.is_err()
+    }
+}
+
+test "rule confidence, min version and specificity" {
+    assert parse("[[rules]]\nid = \"test\"\nregex = \"secret\"\nconfidence = \"high\"\n", "")?.rules[0].confidence == "high"
+    assert parse_error("[[rules]]\nid = \"test\"\nregex = \"secret\"\nconfidence = \"certain\"\n").contains("invalid confidence")
+    assert parse_error("[[rules]]\nid = \"test\"\nregex = \"secret\"\nconfidence = \"High\"\n").contains("invalid confidence")
+    assert parse("minVersion = \"v1.8.0\"\n[[rules]]\nid = \"test\"\nregex = \"secret\"\n", "")?.min_version == "v1.8.0"
+    assert parse_error("minVersion = \"not-a-version\"\n[[rules]]\nid = \"test\"\nregex = \"secret\"\n").contains("invalid minVersion")
+    assert parse_error("minVersion = \"v9.0.0\"").contains("requires Betterleaks v9.0.0 or newer; running 2.0.3")
+    for field in ["", "specificity = 0", "specificity = -100", "specificity = 10"] {
+        let c = parse("[[rules]]\nid = 'token'\nregex = 'TOKEN'\n$field", "")?
+        let want: i64 = if field.ends_with("-100") { -100 } else if field.ends_with("10") { 10 } else { 0 }
+        assert c.rules[0].specificity == want
+        let sdk = Config { rules: [Rule { id: "token", regex_source: "TOKEN", specificity: want }] }
+        assert sdk.hash() == c.hash()
+    }
+}
+
+test "extend replaces base rules entirely and sorts by id" {
+    provide { std.sys.MemFs } {
+        put("/b/base.toml", "[[rules]]\nid = \"token\"\ndescription = \"base description\"\nregex = '(TOKEN)'\npath = 'base.env'\nvalueGroup = 1\nspecificity = 17\nskipReport = true\nconfidence = \"high\"\nkeywords = [\"BASE\"]\ntags = [\"base\"]\nfilter = \"true\"\nvalidate = 'base validation'\nanalyze = 'base analysis'\nrevoke = 'base revocation'\ncomponents = [{ id = \"part\", within = \"2L\" }]\n[[rules]]\nid = \"part\"\nregex = 'PART'\n")?
+        for fields in ["regex = 'CHILD'", "path = 'child.env'", "regex = '(CHILD)'\nvalueGroup = 1\nspecificity = 0\nskipReport = true\nkeywords = ['CHILD']\ntags = ['child']"] {
+            let child = "[[rules]]\nid = 'token'\n$fields"
+            let standalone = load_text(child, "")?
+            let extended = load_text("[extend]\npath = \"/b/base.toml\"\n$child", "")?
+            assert extended.rules.len() == 2
+            let a = rule(standalone, "token")
+            let b = rule(extended, "token")
+            assert a.regex_source == b.regex_source && a.path_source == b.path_source && a.value_group == b.value_group
+            assert a.keywords == b.keywords && a.tags == b.tags && a.components.len() == b.components.len()
+            assert a.description == b.description && a.filter_expr == b.filter_expr && a.skip_report == b.skip_report
+            assert standalone.hash() != extended.hash()
+            assert rule(extended, "part").regex_source == "PART"
+        }
+    }
+}
+
+test "nested rule replacement" {
+    provide { std.sys.MemFs } {
+        put("/n/base.toml", "[[rules]]\nid = \"token\"\nregex = '(TOKEN)'\nvalueGroup = 1\nspecificity = 17\nskipReport = true\nkeywords = [\"BASE\"]\ntags = [\"base\"]\ncomponents = [{ id = \"part\", within = \"2L\" }]\n\n[[rules]]\nid = \"disabled\"\nregex = 'DISABLED'\n")?
+        put("/n/middle.toml", "[extend]\npath = \"/n/base.toml\"\n[[rules]]\nid = \"token\"\nregex = 'MIDDLE'\nvalueGroup = 0\nspecificity = 0\nskipReport = false\nkeywords = [\"MIDDLE\"]\ntags = [\"middle\"]\n")?
+        let c = load_text("[extend]\npath = \"/n/middle.toml\"\ndisabledRules = [\"disabled\"]\n[[rules]]\nid = \"token\"\nregex = 'CHILD'\nkeywords = [\"CHILD\"]\ntags = [\"child\"]\n[[rules]]\nid = \"part\"\nregex = 'PART'\n", "/n/child.toml")?
+        assert c.rules.len() == 2
+        assert c.rules[0].id == "part"
+        let t = rule(c, "token")
+        assert t.value_group == 0 && t.specificity == 0 && !t.skip_report
+        assert t.regex_source == "CHILD"
+        assert t.keywords == ["child"]
+        assert t.tags == ["child"]
+        assert t.components.len() == 0
+        assert c.path == "/n/child.toml"
+    }
+}
+
+test "extending the default replaces a rule" {
+    let c = parse("[extend]\nuseDefault = true\n[[rules]]\nid = \"github-pat\"\nregex = 'CUSTOM'\nspecificity = 0\nskipReport = true\n", "")?
+    let r = rule(c, "github-pat")
+    assert r.specificity == 0 && r.skip_report && r.regex_source == "CUSTOM" && r.keywords.len() == 0
+    assert c.rules.len() == 506
+    let d = parse("prefilter = '''attributes[\"path\"] == \"local.ignore\"'''\n\n[extend]\nuseDefault = true\n", "")?
+    assert d.prefilter.starts_with("(\nmatchesAny(attributes[\"path\"], [")
+    assert d.prefilter.ends_with("\n) || (\nattributes[\"path\"] == \"local.ignore\"\n)")
+}
+
+test "global expressions compose with OR" {
+    let bp = "let base = attributes[\"path\"] == \"base\"; base"
+    let cp = "let current = attributes[\"path\"] == \"current\"; current"
+    provide { std.sys.MemFs } {
+        put("/g/base.toml", "prefilter = '$bp'\nfilter = 'base'\n")?
+        let c = load_text("prefilter = '$cp'\nfilter = 'current'\n[extend]\npath = \"/g/base.toml\"\n", "")?
+        assert c.prefilter == "(\n$bp\n) || (\n$cp\n)"
+        assert c.filter == "(\nbase\n) || (\ncurrent\n)"
+    }
+    assert extend_global_expr("", "") == ""
+    assert extend_global_expr("base", "") == "base"
+    assert extend_global_expr("", "current") == "current"
+    assert extend_global_expr("  a \n", "\tb ") == "(\na\n) || (\nb\n)"
+}
+
+test "inheritance validates resolved rules" {
+    let cases: Vec<(str, str, str)> = [
+        ("(TOKEN)", "regex = 'VALUE'\nvalueGroup = 0", ""),
+        ("(TOKEN)", "regex = 'VALUE'", ""),
+        ("(", "regex = '(VALUE)'", ""),
+        ("(TOKEN)", "description = 'partial'", "both |regex| and |path| are empty"),
+        ("(TOKEN)", "regex = 'VALUE'\nvalueGroup = 1", "max regex value group 0"),
+        ("(TOKEN)", "regex = ''\nvalueGroup = 0", "both |regex| and |path| are empty"),
+    ]
+    for c in cases {
+        provide { std.sys.MemFs } {
+            put("/i/base.toml", "[[rules]]\nid = 'token'\nregex = \"${c.0}\"\nvalueGroup = 1\n")?
+            let r = try load_text("[extend]\npath = \"/i/base.toml\"\n[[rules]]\nid = 'token'\n${c.1}\n", "")
+            match r {
+                .Ok(_) => assert c.2.is_empty(),
+                .Err(e) => assert !c.2.is_empty() && e.msg.contains(c.2),
+            }
+        }
+    }
+}
+
+test "components parse and validate" {
+    let c = parse("[[rules]]\nid = \"primary\"\nregex = \"primary\"\ncomponents = [\n  { id = \"required-component\", optional = false, within = \"5L\" },\n  { id = \"optional-component\", optional = true, within = \"-12C,+4C\" },\n]\n\n[[rules]]\nid = \"required-component\"\nregex = \"required\"\n\n[[rules]]\nid = \"optional-component\"\nregex = \"optional\"\n", "")?
+    let comps = rule(c, "primary").components
+    assert comps.len() == 2
+    assert !comps[0].optional && comps[0].within == "5L"
+    assert comps[1].optional && comps[1].within == "-12C,+4C"
+    assert parse_error("[[rules]]\nid = \"primary\"\nregex = \"primary\"\n[[rules.required]]\nid = \"component\"\n").contains("rules.required")
+    assert parse_error("[[rules]]\nid = \"primary\"\nregex = \"primary\"\ncomponents = [{ id = \"component\", optional = \"yes\" }]\n").contains("Optional")
+    let cases: Vec<(str, str)> = [
+        ("{ id = \"\" }", "component rule ID is empty"),
+        ("{ id = \"component\", within = \"10X\" }", "invalid within value"),
+        ("{ id = \"component\", within = \"10L-\" }", "invalid within value"),
+        ("{ id = \"missing\" }", "does not exist"),
+        ("{ id = \"component\" }, { id = \"component\", optional = true }", "duplicate component rule ID"),
+        ("{ id = \"primary\" }", "rule cannot reference itself as a component"),
+    ]
+    for t in cases {
+        let msg = parse_error("[[rules]]\nid = \"primary\"\nregex = \"primary\"\ncomponents = [${t.0}]\n\n[[rules]]\nid = \"component\"\nregex = \"component\"\n")
+        assert msg.contains(t.1)
+    }
+}
+
+test "rule graph and rule validation errors" {
+    assert parse_error("[[rules]]\nid='a'\nregex='A'\ncomponents=[{id='b'}]\n[[rules]]\nid='b'\nregex='B'\ncomponents=[{id='c'}]\n[[rules]]\nid='c'\nregex='C'\n").contains("must not itself have components")
+    assert parse_error("[[rules]]\nid='a'\nregex='A'\ncomponents=[{id='p'}]\n[[rules]]\nid='p'\npath='x'\n").contains("path-only rule \"p\" cannot be a credential component")
+    assert parse_error("[[rules]]\nid='a'\nregex='A'\n[[rules]]\nid='a'\nregex='B'\n").contains("duplicate rule ID \"a\"")
+    assert parse_error("[[rules]]\nid='a'\nregex='A'\nvalueGroup=-1\n").contains("must be non-negative")
+    assert parse_error("[[rules]]\nid='a'\npath='x'\nvalueGroup=1\n").contains("requires a regex")
+    assert parse_error("[[rules]]\nid='a'\nregex='A'\nanalyze='x'\n").contains("analyze expression requires a validate expression")
+    assert parse_error("[[rules]]\nid='a'\npath='x'\nvalidate='v'\n").contains("path-only rules cannot declare")
+    assert parse_error("[[rules]]\nid='a'\nregex='('\n").starts_with("a: invalid regex \"(\"")
+    assert parse_error("[[rules]]\nid='a'\npath='['\n").starts_with("a: invalid path regex \"[\"")
+    assert parse_error("[[rules]]\nid='  '\nregex='A'\n").starts_with("rule |id| is missing or empty")
+}
+
+test "errors are reported in rule order" {
+    let base = ""
+    for i in 0..20 {
+        base.push("[[rules]]\nid = 'rule-$i'\nregex = 'TOKEN$i'\n")
+    }
+    let bad_regexes = base.replace("regex = 'TOKEN15'", "regex = '('").replace("regex = 'TOKEN5'", "regex = '['")
+    assert parse_error(bad_regexes).starts_with("rule-5: invalid regex")
+    provide { std.sys.MemFs } {
+        let c = Config { rules: [] }
+        for i in 0..20 {
+            c.rules.push(Rule { id: "rule-$i", regex_source: "TOKEN" })
+        }
+        c.rules[6].id = "rule-1"
+        c.rules[15].regex_source = "("
+        let r = try finish(move c)
+        assert r.is_err()
+        if r is .Err(e) { assert e.msg == "duplicate rule ID \"rule-1\"" }
+    }
+}
+
+test "unknown fields are rejected with their positions" {
+    let cases: Vec<(str, str)> = [
+        ("minVerison = 'v2.0.0'", "minVerison (line 1, column 1)"),
+        ("path = 'other.toml'", "path (line 1, column 1)"),
+        ("[[rules]]\nid = 'token'\nregex = 'TOKEN'\nFilterExpr = 'true'", "rules.FilterExpr (line 4, column 1)"),
+        ("[[rules]]\nid = 'token'\nregex = 'TOKEN'\nvalidte = 'true'", "rules.validte"),
+        ("[[rules]]\nid = 'token'\nregex = '(TOKEN)'\nsecretGroup = 1", "rules.secretGroup"),
+        ("[[rules]]\nid = 'token'\nregex = 'TOKEN'\ncomponents = [{id = 'part', optonal = true}]", "rules.components.optonal (line 4, column 29)"),
+        ("[extend]\nuseDefaut = true", "extend.useDefaut (line 2, column 1)"),
+        ("[extend]\nurl = 'https://example.invalid/rules.toml'", "extend.url"),
+        ("[[rules]]\nid = 'a'\nregex = 'x'\n[[rules.allowlists]]\nregexes = ['x']\n", "rules.allowlists (line 4, column 3)"),
+    ]
+    for t in cases {
+        provide { std.sys.MemFs } {
+            let r = try load_text(t.0, "custom.toml")
+            let msg = if r is .Err(e) { e.msg } else { "" }
+            assert msg.starts_with("config \"custom.toml\": unknown configuration fields: ")
+            assert msg.contains(t.1)
+            assert msg.ends_with(": strict mode: fields in the document are missing in the target struct")
+            put("/u/base.toml", t.0)?
+            let ext = try load_text("[extend]\npath = \"/u/base.toml\"\n[[rules]]\nid = 'token'\nregex = 'REPLACEMENT'", "child.toml")
+            let emsg = if ext is .Err(e) { e.msg } else { "" }
+            assert emsg.starts_with("load extended config \"/u/base.toml\": config \"/u/base.toml\": unknown configuration fields")
+        }
+    }
+    let both = parse_error("title=\"x\"\nfoo = 1\n[[rules]]\nid = \"a\"\nregex = \"abc\"\nbar = 2\n[rules.baz]\nq=1\n")
+    assert both == "unknown configuration fields: foo (line 2, column 1), rules.bar (line 6, column 1), rules.baz (line 7, column 2): strict mode: fields in the document are missing in the target struct"
+}
+
+test "type mismatches name the Go field" {
+    assert parse_error("title = 1") == "toml: cannot decode TOML integer into struct field config.rawConfig.Title of type string"
+    assert parse_error("[extend]\npath = 1") == "toml: cannot decode TOML integer into struct field config.extendConfig.Path of type string"
+    assert parse_error("[[rules]]\nid = \"a\"\nregex = \"x\"\ncomponents = [{id=1}]") == "toml: cannot decode TOML integer into struct field config.Component.RuleID of type string"
+    assert parse_error("[[rules]]\nid = \"a\"\nregex = \"x\"\nvalueGroup = \"1\"") == "toml: cannot decode TOML string into struct field config.Rule.ValueGroup of type int"
+    assert parse_error("rules = 1") == "toml: cannot decode TOML integer into struct field config.rawConfig.Rules of type []config.Rule"
+    assert parse_error("[[rules]]\nid = \"a\"\nregex = \"x\"\ntags = [\"a\", 1]") == "toml: cannot decode TOML integer into struct field config.Rule.Tags of type []string"
+    assert parse_error("[[rules]]\nid = \"a\"\nregex = \"x\"\nvalueGroup = 1.5") == "toml: float cannot be assigned to int"
+}
+
+test "extension depth" {
+    provide { std.sys.MemFs } {
+        put("/d/base.toml", "[[rules]]\nid = 'base'\nregex = 'TOKEN'")?
+        put("/d/level0.toml", "[extend]\npath = \"/d/base.toml\"")?
+        put("/d/level1.toml", "[extend]\npath = \"/d/level0.toml\"")?
+        put("/d/level2.toml", "[extend]\npath = \"/d/level1.toml\"")?
+        let ok = load_file("/d/level1.toml")?
+        assert ok.rules.len() == 1 && ok.rules[0].id == "base"
+        let deep = try load_file("/d/level2.toml")
+        assert deep.is_err()
+        if deep is .Err(e) { assert e.msg.contains("maximum depth of 2") }
+        put("/d/cycle.toml", "[extend]\npath = \"/d/cycle.toml\"")?
+        if (try load_file("/d/cycle.toml")) is .Err(e) { assert e.msg.contains("maximum depth of 2") } else { assert false }
+        put("/d/dbase.toml", "[extend]\nuseDefault = true")?
+        put("/d/middle.toml", "[extend]\npath = \"/d/dbase.toml\"")?
+        if (try load_text("[extend]\npath = \"/d/middle.toml\"", "")) is .Err(e) { assert e.msg.contains("maximum depth of 2") } else { assert false }
+        assert parse_error("[extend]\npath = 'x.toml'\nuseDefault = true") == "unable to load config due to extend.path and extend.useDefault being set"
+        put("/d/v9.toml", "minVersion = 'v9.0.0'")?
+        if (try load_text("[extend]\npath = \"/d/v9.toml\"", "")) is .Err(e) {
+            assert e.msg.contains("requires Betterleaks v9.0.0")
+            assert e.msg.contains("\"/d/v9.toml\"")
+        } else {
+            assert false
+        }
+    }
+}
+
+test "rule tests follow extension replacement and disabling" {
+    provide { std.sys.MemFs } {
+        put("/t/base.toml", "[[rules]]\nid = 'inherited'\nregex = 'TOKEN'\n[[rules.tests]]\nname = 'inherited fixture'\ninput = 'TOKEN'\nexpect = [{secret='TOKEN'}]\n[[rules]]\nid = 'replaced'\nregex = 'OLD'\n[[rules.tests]]\nname = 'old fixture'\nexpect = []\n[[rules]]\nid = 'disabled'\nregex = 'OLD'\n[[rules.tests]]\nname = 'disabled fixture'\nexpect = []\n")?
+        let c = load_text("[extend]\npath = '/t/base.toml'\ndisabledRules = ['disabled']\n[[rules]]\nid = 'replaced'\nregex = 'NEW'\n[[rules.tests]]\nname = 'new fixture'\ninput = 'NEW'\nexpect = [{secret='NEW'}]\n", "")?
+        assert c.rules.len() == 2
+        assert c.rules[0].tests[0].name == "inherited fixture"
+        assert c.rules[1].tests[0].name == "new fixture"
+    }
+}
+
+test "rule test schema" {
+    let head = "[[rules]]\nid = 'token'\nregex = 'TOKEN'\n"
+    assert parse_error("$head[[rules.tests]]\nname = 'a'\n").contains("expect is required")
+    assert parse_error("$head[[rules.tests]]\nname = ''\nexpect = []\n").contains("test names must be nonempty and unique")
+    assert parse_error("$head[[rules.tests]]\nname = 'a'\nexpect = []\n[[rules.tests]]\nname = 'a'\nexpect = []\n").contains("test names must be nonempty and unique")
+    assert parse_error("$head[[rules.tests]]\nname = 'a'\nmode = 'match'\nexpect = []\n").contains("match mode requires an owning skipReport leaf rule")
+    assert parse_error("$head[[rules.tests]]\nname = 'a'\nmode = 'other'\nexpect = []\n").contains("unknown mode \"other\"")
+    assert parse_error("$head[[rules.tests]]\nname = 'a'\nexpect = [{rule = 'x', secret = 'TOKEN'}]\n").contains("expected rule must be \"token\"")
+    assert parse_error("$head[[rules.tests]]\nname = 'a'\nexpect = [{secret = 'TOKEN', componentSets = [{x = 'y'}]}]\n").contains("unknown expected component \"x\"")
+    let ok = parse("$head[[rules.tests]]\nname = 'a'\ninput = 'TOKEN'\nattributes = { path = 'x.env' }\nexpect = [{secret = 'TOKEN', captures = { a = 'b' }}]\n", "")?
+    assert ok.rules[0].tests[0].attributes.lookup("path") == .Some("x.env")
+}
+
+test "keywords are lowercased but not trimmed" {
+    let c = parse("[[rules]]\nid = 'a'\nregex = 'A'\nkeywords = [' Foo', 'BAR', 'ÄÖ']\ntags = ['Keep']\n", "")?
+    assert c.rules[0].keywords == [" foo", "bar", "äö"]
+    assert c.rules[0].tags == ["Keep"]
+    assert c.path == ""
+    let p = parse("title = \"custom\"\n[[rules]]\nid = \"test-rule\"\ndescription = \"test rule\"\nregex = '''test-(secret)'''\n", "/tmp/custom.toml")?
+    assert p.title == "custom" && p.path == "/tmp/custom.toml" && p.rule_index("test-rule").is_some()
+}
+
+test "rule selection isolates and disables" {
+    let text = "[[rules]]\nid = 'a'\nregex = 'A'\ncomponents = [{id = 'c'}]\n[[rules]]\nid = 'b'\nregex = 'B'\n[[rules]]\nid = 'c'\nregex = 'C'\n"
+    let c = parse(text, "")?
+    let h = c.hash()
+    c.select_rules(["a"], [])?
+    assert c.rules.len() == 2
+    assert c.rules[0].id == "a" && !c.rules[0].skip_report
+    assert c.rules[1].id == "c" && c.rules[1].skip_report
+    assert c.hash() != h
+    let d = parse(text, "")?
+    d.select_rules([], ["b"])?
+    assert d.rules.len() == 2
+    let e = parse(text, "")?
+    assert (try e.select_rules([], ["c"])).is_err()
+    let f = parse(text, "")?
+    if (try f.select_rules(["zzz"], [])) is .Err(err) { assert err.msg == "requested rule \"zzz\" not found in rules" } else { assert false }
+    let g = parse(text, "")?
+    g.select_rules(["a", "c"], [])?
+    assert !g.rules[1].skip_report
+}
+
+test "the default config loads the same in parallel" {
+    let a = load_default()?
+    let b = provide { std.tasks.PoolTasks } { load_default_parallel()? }
+    assert a.rules.len() == b.rules.len() && b.pristine_default == a.pristine_default
+    for i in 0..a.rules.len() {
+        let x = a.rules[i]
+        let y = b.rules[i]
+        assert x.id == y.id && x.group_names == y.group_names
+        assert x.regex.is_some() == y.regex.is_some() && x.path.is_some() == y.path.is_some()
+        assert x.prefilter.is_some() == y.prefilter.is_some()
+    }
+}

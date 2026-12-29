@@ -1,0 +1,81 @@
+namespace h.bench
+
+/// Per-pattern search time on each input: find_all with a reused scratch, the lazy DFA against
+/// the PikeVM (`Scratch.pike_only`), interleaved, best of `reps`. Prints
+/// `idx kind input bytes matches new_ns old_ns` for every formerly-Pike pattern.
+/// Args: patterns.hex inputs.list reps [only]
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let pats = std.sys.Fs.read_text(args[0]) catch { _ => return 2 }
+        let list = std.sys.Fs.read_text(args[1]) catch { _ => return 2 }
+        let reps: u64 = std.num.parse_u64(args[2]) ?? 5
+        let only: u64 = if args.len() > 3 { std.num.parse_u64(args[3]) ?? std.u64.MAX } else { std.u64.MAX }
+        let inputs: Vec<Vec<u8>> = []
+        for p in list.lines() {
+            if p.is_empty() { continue }
+            let data = std.sys.Fs.read(p) catch { _ => continue }
+            inputs.push(data)
+        }
+        let pi: u64 = 0
+        for line in pats.lines() {
+            if line.is_empty() { continue }
+            let idx = pi
+            pi += 1
+            if only != std.u64.MAX && idx != only { continue }
+            let .Ok(m) = try h.compile_regex(h.unhex(line)) else { continue }
+            if !m.uses_pike() { continue }
+            let s_new = m.scratch()
+            let s_old = regex.Scratch.pike_only()
+            let out: buf<regex.Span> = std.buf.new<regex.Span>()
+            for ii in 0..inputs.len() {
+                let d: [u8] = inputs[ii]
+                let best_new: u64 = std.u64.MAX
+                let best_old: u64 = std.u64.MAX
+                // warm-up: builds the states this input needs
+                out.clear()
+                m.find_all_bytes_into_scratch(d, mut s_new, mut out)
+                let nm = out.len()
+                for _r in 0..reps {
+                    out.clear()
+                    let t0 = std.perf.now_ns()
+                    m.find_all_bytes_into_scratch(d, mut s_new, mut out)
+                    let t1 = std.perf.now_ns()
+                    out.clear()
+                    m.find_all_bytes_into_scratch(d, mut s_old, mut out)
+                    let t2 = std.perf.now_ns()
+                    best_new = std.num.min(best_new, t1 - t0)
+                    best_old = std.num.min(best_old, t2 - t1)
+                }
+                // bleaks' loop: find_bytes_at for the span, captures_at(span.lo) for the groups,
+                // through the allocating API (a fresh PikeWork per call) and through a scratch.
+                let text: str = std.text.from_utf8_lossy(d)
+                let best_api: u64 = std.u64.MAX
+                let best_api_sc: u64 = std.u64.MAX
+                for _r in 0..reps {
+                    let t0 = std.perf.now_ns()
+                    let from: u64 = 0
+                    while from <= text.len() {
+                        let .Some(sp) = m.find_bytes_at(text, from) else { break }
+                        let .Some(caps) = m.captures_at(text, sp.lo) else { break }
+                        let e = caps.group(0) ?? (sp.lo, sp.hi)
+                        from = if e.1 > sp.lo { e.1 } else { sp.lo + 1 }
+                    }
+                    let t1 = std.perf.now_ns()
+                    from = 0
+                    while from <= text.len() {
+                        let .Some(sp) = m.find_bytes_at_scratch(text, from, mut s_new) else { break }
+                        let .Some(caps) = m.captures_at_scratch(text, sp.lo, mut s_new) else { break }
+                        let e = caps.group(0) ?? (sp.lo, sp.hi)
+                        from = if e.1 > sp.lo { e.1 } else { sp.lo + 1 }
+                    }
+                    let t2 = std.perf.now_ns()
+                    best_api = std.num.min(best_api, t1 - t0)
+                    best_api_sc = std.num.min(best_api_sc, t2 - t1)
+                }
+                std.sys.Stdio.write_out("$idx ${if m.uses_lazy_dfa() { "lazy" } else { "pike" }} $ii ${d.len()} $nm $best_new $best_old $best_api $best_api_sc\n") catch { _ => return 3 }
+            }
+        }
+        0
+    }
+}

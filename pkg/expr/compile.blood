@@ -1,0 +1,778 @@
+namespace expr
+
+// The optimizer passes of expr v1.17.8 that change results (`in` over string literals and
+// constant folding), then resolution of names, calls and constant arguments into `Op`s.
+
+/// Expr builtins this package evaluates.
+@derive(Copy, Eq)
+priv enum Bi {
+    Len
+    Type
+    Abs
+    Int
+    Float
+    String
+    Trim
+    TrimPrefix
+    TrimSuffix
+    Upper
+    Lower
+    Split
+    SplitAfter
+    Replace
+    Repeat
+    Join
+    IndexOf
+    LastIndexOf
+    HasPrefix
+    HasSuffix
+    Max
+    Min
+    ToBase64
+    FromBase64
+    First
+    Last
+    All
+    None
+    Any
+    One
+    Filter
+    Map
+    Count
+    Find
+    FindIndex
+    FindLast
+    FindLastIndex
+}
+
+/// Functions betterleaks binds into the filter environment.
+@derive(Copy, Eq)
+priv enum Bf {
+    Entropy
+    TokenRatio
+    FailsTokenEfficiency
+    ContainsAny
+    MatchesAny
+    StartsWithAny
+    Intersects
+    FindMatch
+    SetConfidence
+}
+
+/// Executable nodes. Children index `Program.ops`; argument lists live in `Program.kids`.
+@derive(Copy)
+priv enum Op {
+    Lit(Value)
+    Var(u64)
+    Ptr(u64)
+    PtrIndex(u64)
+    Finding
+    Attrs
+    Field(u64)
+    Attr(u64, u64)
+    Not(u64)
+    Neg(u64)
+    Bin(BinOp, u64, u64)
+    And(u64, u64)
+    Or(u64, u64)
+    Coalesce(u64, u64)
+    InStrSet(u64, u64, u64)
+    MatchesRx(u64, u64)
+    Fetch(u64, u64, bool)
+    Slice(u64, u64, u64)
+    Chain(u64)
+    Cond(u64, u64, u64)
+    Let(u64, u64, u64)
+    Seq(u64, u64)
+    Array(u64, u64)
+    MapLit(u64, u64)
+    Builtin(Bi, u64, u64)
+    Pred(Bi, u64, u64, u64)
+    Fn(Bf, u64, u64)
+    MatchesAnyK(u64, u64)
+    ContainsAnyK(u64, u64)
+    FindMatchK(u64, u64)
+    HostFn(u64, u64, u64)
+}
+
+/// Which environment a program is compiled against: a rule or global `filter`, or the
+/// global `prefilter` (which sees only `attributes`, `matchesAny`, `containsAny` and
+/// `startsWithAny`).
+@derive(Copy, Eq)
+pub enum Mode {
+    Filter
+    Prefilter
+}
+
+/// Compilation settings. `host_functions` names extra functions the `Host` provides
+/// (for example `"crypto.sha256"`).
+pub struct CompileOptions {
+    pub mode: Mode = Mode.Filter
+    pub host_functions: Vec<str> = []
+}
+
+/// A compiled regular expression (Go syntax, translated for the Blood engine).
+priv struct Rx {
+    m: Option<regex.Matcher>
+    pike: Option<regex.Pike>
+    err: str
+}
+
+@derive(Copy)
+priv struct RxSet {
+    lo: u64
+    hi: u64
+}
+
+@derive(Copy)
+priv struct TermSet {
+    lo: u64
+    hi: u64
+    never: bool
+    empty_term: bool
+}
+
+/// A compiled Expr program. Compile once, evaluate many times with `eval`.
+pub struct Program {
+    priv ops: Vec<Op>
+    priv kids: Vec<u64>
+    priv root: u64
+    priv cpool: std.bytes.Bytes
+    priv cvals: Vec<Value>
+    priv rxs: Vec<LazyRx>
+    priv rxsets: Vec<RxSet>
+    priv rxidx: Vec<u64>
+    priv terms: Vec<TermSet>
+    priv term_lo: Vec<u64>
+    priv term_hi: Vec<u64>
+    priv nvars: u64
+    priv host_names: Vec<str>
+    priv mode: Mode
+    /// Unique per compilation: the key of this program's regexes in a `Scratch`.
+    priv id: u64
+}
+
+// ---------------------------------------------------------------------------
+// Optimizer.
+
+priv fn Ast.node(a: Ast, n: u64) -> Node { a.nodes[n] }
+
+priv fn Ast.kid(a: Ast, lo: u64, i: u64) -> u64 { a.kids[lo + i] }
+
+/// `x in ["a", "b"]` with only string literals becomes a set lookup (Go's `inArray`).
+priv fn in_array(mut a: Ast) {
+    for i in 0..a.nodes.len() {
+        if a.nodes[i] is .Binary(op, l, r) {
+            if op == .In && a.nodes[r] is .Array(lo, n) {
+                if n > 0 {
+                    let all = true
+                    for k in 0..n {
+                        if !(a.nodes[a.kids[lo + k]] is .Str(_, _)) { all = false }
+                    }
+                    if all { a.nodes[i] = .StrSet(l, lo, n) }
+                }
+            }
+        }
+    }
+}
+
+priv fn as_int(n: Node) -> Option<i64> {
+    if n is .Int(v) { .Some(v) } else { .None }
+}
+
+priv fn as_float(n: Node) -> Option<f64> {
+    if n is .Float(v) { .Some(v) } else { .None }
+}
+
+priv fn as_bool(n: Node) -> Option<bool> {
+    if n is .Bool(v) { .Some(v) } else { .None }
+}
+
+@overflow(wrap)
+priv fn wrap_add(a: i64, b: i64) -> i64 { a + b }
+
+@overflow(wrap)
+priv fn wrap_sub(a: i64, b: i64) -> i64 { a - b }
+
+@overflow(wrap)
+priv fn wrap_mul(a: i64, b: i64) -> i64 { a * b }
+
+@overflow(wrap)
+priv fn wrap_neg(a: i64) -> i64 { 0 - a }
+
+priv fn go_rem(a: i64, b: i64) -> i64 {
+    if b == -1 { return 0 }
+    a % b
+}
+
+/// Numeric folding of `l op r` for literal operands, as Go's `fold` visitor does.
+priv fn fold_arith(op: BinOp, l: Node, r: Node) -> Option<Node> {
+    let li = as_int(l)
+    let ri = as_int(r)
+    let lf = as_float(l)
+    let rf = as_float(r)
+    let fl: f64 = if li is .Some(x) { x.to_f64() } else { lf ?? 0.0 }
+    let fr: f64 = if ri is .Some(x) { x.to_f64() } else { rf ?? 0.0 }
+    let lnum = li.is_some() || lf.is_some()
+    let rnum = ri.is_some() || rf.is_some()
+    if !lnum || !rnum { return .None }
+    let both_int = li.is_some() && ri.is_some()
+    let a = li ?? 0
+    let b = ri ?? 0
+    match op {
+        .Add => if both_int { .Some(.Int(wrap_add(a, b))) } else { .Some(.Float(fl + fr)) },
+        .Sub => if both_int { .Some(.Int(wrap_sub(a, b))) } else { .Some(.Float(fl - fr)) },
+        .Mul => if both_int { .Some(.Int(wrap_mul(a, b))) } else { .Some(.Float(fl * fr)) },
+        .Div => .Some(.Float(fl / fr)),
+        .Pow => .Some(.Float(go_pow(fl, fr))),
+        _ => .None,
+    }
+}
+
+priv fn fold_once(mut a: Ast) -> bool fails { CompileError } {
+    let changed = false
+    for i in 0..a.nodes.len() {
+        let n = a.nodes[i]
+        match n {
+            .Unary(op, x) => {
+                let xn = a.nodes[x]
+                if op == .Neg {
+                    if xn is .Int(v) {
+                        a.nodes[i] = .Int(wrap_neg(v))
+                        changed = true
+                    } else if xn is .Float(v) {
+                        a.nodes[i] = .Float(v * -1.0)
+                        changed = true
+                    }
+                } else if op == .Plus {
+                    if xn is .Int(_) | .Float(_) {
+                        a.nodes[i] = xn
+                        changed = true
+                    }
+                } else if xn is .Bool(v) {
+                    a.nodes[i] = .Bool(!v)
+                    changed = true
+                }
+            }
+            .Binary(op, l, r) => {
+                let ln = a.nodes[l]
+                let rn = a.nodes[r]
+                if op == .Add || op == .Sub || op == .Mul || op == .Div || op == .Pow {
+                    if fold_arith(op, ln, rn) is .Some(v) {
+                        a.nodes[i] = v
+                        changed = true
+                    } else if op == .Add && ln is .Str(l1, h1) && rn is .Str(l2, h2) {
+                        let lo = a.cpool.len()
+                        let len1 = h1 - l1
+                        let len2 = h2 - l2
+                        a.cpool.resize(lo + len1 + len2, 0)
+                        a.cpool.copy_within(lo, l1, len1)
+                        a.cpool.copy_within(lo + len1, l2, len2)
+                        a.nodes[i] = .Str(lo, a.cpool.len())
+                        changed = true
+                    }
+                } else if op == .Mod {
+                    if ln is .Int(x) && rn is .Int(y) {
+                        if y == 0 { fail CompileError { msg: "integer divide by zero", at: 0 } }
+                        a.nodes[i] = .Int(go_rem(x, y))
+                        changed = true
+                    }
+                } else if op == .And {
+                    let lb = as_bool(ln)
+                    let rb = as_bool(rn)
+                    if lb == .Some(true) {
+                        a.nodes[i] = rn
+                        changed = true
+                    } else if rb == .Some(true) {
+                        a.nodes[i] = ln
+                        changed = true
+                    } else if lb == .Some(false) || rb == .Some(false) {
+                        a.nodes[i] = .Bool(false)
+                        changed = true
+                    }
+                } else if op == .Or {
+                    let lb = as_bool(ln)
+                    let rb = as_bool(rn)
+                    if lb == .Some(false) {
+                        a.nodes[i] = rn
+                        changed = true
+                    } else if rb == .Some(false) {
+                        a.nodes[i] = ln
+                        changed = true
+                    } else if lb == .Some(true) || rb == .Some(true) {
+                        a.nodes[i] = .Bool(true)
+                        changed = true
+                    }
+                } else if op == .Eq {
+                    if ln is .Int(x) && rn is .Int(y) {
+                        a.nodes[i] = .Bool(x == y)
+                        changed = true
+                    } else if ln is .Str(l1, h1) && rn is .Str(l2, h2) {
+                        let eq = a.cpool.view_range(l1, h1).eq(a.cpool.view_range(l2, h2))
+                        a.nodes[i] = .Bool(eq)
+                        changed = true
+                    } else if ln is .Bool(x) && rn is .Bool(y) {
+                        a.nodes[i] = .Bool(x == y)
+                        changed = true
+                    }
+                }
+            }
+            .Array(lo, cnt) => {
+                if cnt > 0 {
+                    let all = true
+                    for k in 0..cnt {
+                        if !(a.nodes[a.kids[lo + k]] is .Int(_) | .Float(_) | .Str(_, _) | .Bool(_)) { all = false }
+                    }
+                    if all {
+                        a.nodes[i] = .Const(lo, cnt)
+                        changed = true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
+/// Go's optimizer: `inArray` once, then `fold` until nothing changes.
+priv fn optimize(mut a: Ast) fails { CompileError } {
+    in_array(mut a)
+    for _ in 0..1000 {
+        if !fold_once(mut a)? { break }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Resolution.
+
+priv struct Compiler {
+    a: Ast
+    ops: Vec<Op>
+    kids: Vec<u64>
+    cvals: Vec<Value>
+    rxs: Vec<LazyRx>
+    rxsets: Vec<RxSet>
+    rxidx: Vec<u64>
+    terms: Vec<TermSet>
+    term_lo: Vec<u64>
+    term_hi: Vec<u64>
+    scope_names: Vec<u64>
+    scope_slots: Vec<u64>
+    nvars: u64
+    depth: u64
+    host_names: Vec<str>
+    mode: Mode
+}
+
+priv fn cerr(move msg: str) -> CompileError {
+    CompileError { msg, at: 0 }
+}
+
+priv fn Compiler.emit(mut c: Compiler, op: Op) -> u64 {
+    c.ops.push(op)
+    c.ops.len() - 1
+}
+
+priv fn Compiler.name(c: Compiler, id: u64) -> str { c.a.names[id].clone() }
+
+priv fn Compiler.lookup_var(c: Compiler, name: u64) -> Option<u64> {
+    let i = c.scope_names.len()
+    while i > 0 {
+        i -= 1
+        if c.scope_names[i] == name { return .Some(c.scope_slots[i]) }
+    }
+    .None
+}
+
+/// Whether node `n` is the identifier `name` with no `let` shadowing it.
+priv fn Compiler.is_env_ident(c: Compiler, n: u64, name: str) -> bool {
+    if c.a.nodes[n] is .Ident(id) {
+        return c.a.names[id] == name && c.lookup_var(id).is_none()
+    }
+    false
+}
+
+priv fn builtin_kind(name: str) -> Option<Bi> {
+    match name {
+        "len" => .Some(.Len),
+        "type" => .Some(.Type),
+        "abs" => .Some(.Abs),
+        "int" => .Some(.Int),
+        "float" => .Some(.Float),
+        "string" => .Some(.String),
+        "trim" => .Some(.Trim),
+        "trimPrefix" => .Some(.TrimPrefix),
+        "trimSuffix" => .Some(.TrimSuffix),
+        "upper" => .Some(.Upper),
+        "lower" => .Some(.Lower),
+        "split" => .Some(.Split),
+        "splitAfter" => .Some(.SplitAfter),
+        "replace" => .Some(.Replace),
+        "repeat" => .Some(.Repeat),
+        "join" => .Some(.Join),
+        "indexOf" => .Some(.IndexOf),
+        "lastIndexOf" => .Some(.LastIndexOf),
+        "hasPrefix" => .Some(.HasPrefix),
+        "hasSuffix" => .Some(.HasSuffix),
+        "max" => .Some(.Max),
+        "min" => .Some(.Min),
+        "toBase64" => .Some(.ToBase64),
+        "fromBase64" => .Some(.FromBase64),
+        "first" => .Some(.First),
+        "last" => .Some(.Last),
+        "all" => .Some(.All),
+        "none" => .Some(.None),
+        "any" => .Some(.Any),
+        "one" => .Some(.One),
+        "filter" => .Some(.Filter),
+        "map" => .Some(.Map),
+        "count" => .Some(.Count),
+        "find" => .Some(.Find),
+        "findIndex" => .Some(.FindIndex),
+        "findLast" => .Some(.FindLast),
+        "findLastIndex" => .Some(.FindLastIndex),
+        _ => .None,
+    }
+}
+
+/// Allowed argument counts `(min, max)` for a builtin, as Expr's checker enforces them.
+priv fn builtin_arity(b: Bi) -> (u64, u64) {
+    match b {
+        .Trim | .TrimPrefix | .TrimSuffix | .Join => (1, 2),
+        .Split | .SplitAfter => (2, 3),
+        .Replace => (3, 4),
+        .Repeat | .IndexOf | .LastIndexOf | .HasPrefix | .HasSuffix => (2, 2),
+        .Max | .Min => (1, 1000000),
+        .All | .None | .Any | .One | .Filter | .Map | .Find | .FindIndex | .FindLast | .FindLastIndex => (2, 2),
+        .Count => (1, 2),
+        _ => (1, 1),
+    }
+}
+
+priv fn is_predicate(b: Bi) -> bool {
+    b == .All || b == .None || b == .Any || b == .One || b == .Filter || b == .Map || b == .Count || b == .Find || b == .FindIndex || b == .FindLast || b == .FindLastIndex
+}
+
+priv fn env_function(name: str, mode: Mode) -> Option<(Bf, u64)> {
+    let f: Option<(Bf, u64)> = match name {
+        "entropy" => .Some((Bf.Entropy, 1)),
+        "tokenRatio" => .Some((Bf.TokenRatio, 1)),
+        "failsTokenEfficiency" => .Some((Bf.FailsTokenEfficiency, 1)),
+        "containsAny" => .Some((Bf.ContainsAny, 2)),
+        "matchesAny" => .Some((Bf.MatchesAny, 2)),
+        "startsWithAny" => .Some((Bf.StartsWithAny, 2)),
+        "intersects" => .Some((Bf.Intersects, 2)),
+        "findMatch" => .Some((Bf.FindMatch, 2)),
+        "setConfidence" => .Some((Bf.SetConfidence, 1)),
+        _ => .None,
+    }
+    if mode == .Prefilter {
+        if f is .Some(x) {
+            if x.0 == .ContainsAny || x.0 == .MatchesAny || x.0 == .StartsWithAny { return f }
+        }
+        return .None
+    }
+    f
+}
+
+priv fn Compiler.host_index(c: Compiler, name: str) -> Option<u64> {
+    for i in 0..c.host_names.len() {
+        if c.host_names[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Add a Go-syntax regex to the program's table; it is parsed and built on first use.
+priv fn Compiler.add_regex(mut c: Compiler, pat: [u8], find: bool) -> u64 {
+    c.rxs.push(LazyRx { pat: pat.to_vec(), find })
+    c.rxs.len() - 1
+}
+
+/// The constant string list a literal argument folds to, or `.None` when the argument is
+/// not a constant list. `.Some(.None)` is a constant list with a non-string element.
+priv fn Compiler.const_strings(c: Compiler, n: u64) -> Option<Option<Vec<(u64, u64)>>> {
+    let .Const(lo, cnt) = c.a.nodes[n] else { return .None }
+    let out: Vec<(u64, u64)> = []
+    for k in 0..cnt {
+        let kn = c.a.nodes[c.a.kids[lo + k]]
+        let .Str(slo, shi) = kn else { return .Some(.None) }
+        out.push((slo, shi))
+    }
+    .Some(.Some(out))
+}
+
+priv fn Compiler.args(mut c: Compiler, lo: u64, n: u64) -> u64 fails { CompileError } {
+    let ids: Vec<u64> = []
+    for k in 0..n {
+        ids.push(c.compile(c.a.kids[lo + k])?)
+    }
+    let klo = c.kids.len()
+    for x in ids { c.kids.push(x) }
+    klo
+}
+
+priv fn Compiler.compile_fn(mut c: Compiler, f: Bf, lo: u64, n: u64) -> u64 fails { CompileError } {
+    if f == .MatchesAny {
+        if c.const_strings(c.a.kids[lo + 1]) is .Some(strs) {
+            let x = c.compile(c.a.kids[lo])?
+            let set_lo = c.rxidx.len()
+            let never = true
+            if strs is .Some(list) {
+                never = list.len() == 0
+                for r in list {
+                    let pat = c.a.cpool.view_range(r.0, r.1).to_vec()
+                    let id = c.add_regex(pat, false)
+                    c.rxidx.push(id)
+                }
+            }
+            if never { c.rxidx.truncate(set_lo) }
+            c.rxsets.push(RxSet { lo: set_lo, hi: c.rxidx.len() })
+            return c.emit(.MatchesAnyK(x, c.rxsets.len() - 1))
+        }
+    }
+    if f == .ContainsAny {
+        if c.const_strings(c.a.kids[lo + 1]) is .Some(strs) {
+            let x = c.compile(c.a.kids[lo])?
+            let t_lo = c.term_lo.len()
+            let never = true
+            let empty_term = false
+            if strs is .Some(list) {
+                never = list.len() == 0
+                for r in list {
+                    let start = c.a.cpool.len()
+                    let term = c.a.cpool.view_range(r.0, r.1).to_vec()
+                    go_lower_into(term, mut c.a.cpool)
+                    if r.1 == r.0 { empty_term = true }
+                    c.term_lo.push(start)
+                    c.term_hi.push(c.a.cpool.len())
+                }
+            }
+            c.terms.push(TermSet { lo: t_lo, hi: c.term_lo.len(), never, empty_term })
+            return c.emit(.ContainsAnyK(x, c.terms.len() - 1))
+        }
+    }
+    if f == .FindMatch {
+        if c.a.nodes[c.a.kids[lo + 1]] is .Str(slo, shi) {
+            let x = c.compile(c.a.kids[lo])?
+            let pat = c.a.cpool.view_range(slo, shi).to_vec()
+            let id = c.add_regex(pat, true)
+            return c.emit(.FindMatchK(x, id))
+        }
+    }
+    let klo = c.args(lo, n)?
+    c.emit(.Fn(f, klo, n))
+}
+
+priv fn Compiler.compile(mut c: Compiler, n: u64) -> u64 fails { CompileError } {
+    let node = c.a.nodes[n]
+    match node {
+        .Nil => c.emit(.Lit(.Nil)),
+        .Bool(b) => c.emit(.Lit(.Bool(b))),
+        .Int(v) => c.emit(.Lit(.Int(v))),
+        .Float(v) => c.emit(.Lit(.Float(v))),
+        .Str(lo, hi) => c.emit(.Lit(.Str(Text { src: SRC_CONST, lo, hi }))),
+        .Ident(id) => {
+            if c.lookup_var(id) is .Some(slot) { return c.emit(.Var(slot)) }
+            let name = c.name(id)
+            if name == "finding" && c.mode == .Filter { return c.emit(.Finding) }
+            if name == "attributes" { return c.emit(.Attrs) }
+            fail cerr("unknown name $name")
+        }
+        .Pointer(name) => {
+            if c.depth == 0 { fail cerr("pointer outside of a predicate") }
+            if name == NONE { return c.emit(.Ptr(c.depth - 1)) }
+            if c.name(name) == "index" { return c.emit(.PtrIndex(c.depth - 1)) }
+            fail cerr("unsupported pointer #${c.name(name)}")
+        }
+        .Unary(op, x) => {
+            let cx = c.compile(x)?
+            match op {
+                .Not => c.emit(.Not(cx)),
+                .Neg => c.emit(.Neg(cx)),
+                .Plus => cx,
+            }
+        }
+        .Binary(op, l, r) => {
+            if op == .Matches {
+                if c.a.nodes[r] is .Str(slo, shi) {
+                    let cl = c.compile(l)?
+                    let pat = c.a.cpool.view_range(slo, shi).to_vec()
+                    // Go compiles a `matches` literal with the program: refuse it now.
+                    let checked = parse_go_regex(pat)
+                    if checked.err.len() > 0 { fail cerr("invalid regex: ${checked.err}") }
+                    let id = c.add_regex(pat, false)
+                    return c.emit(.MatchesRx(cl, id))
+                }
+            }
+            let cl = c.compile(l)?
+            let cr = c.compile(r)?
+            match op {
+                .And => c.emit(.And(cl, cr)),
+                .Or => c.emit(.Or(cl, cr)),
+                .Coalesce => c.emit(.Coalesce(cl, cr)),
+                _ => c.emit(.Bin(op, cl, cr)),
+            }
+        }
+        .StrSet(l, lo, cnt) => {
+            let cl = c.compile(l)?
+            let klo = c.args(lo, cnt)?
+            c.emit(.InStrSet(cl, klo, cnt))
+        }
+        .Member(obj, prop, optional, method) => {
+            if method { fail cerr("method calls are not supported") }
+            if c.a.nodes[prop] is .Str(plo, phi) {
+                if c.is_env_ident(obj, "finding") && c.mode == .Filter {
+                    let f = field_id(c.a.cpool.view_range(plo, phi))
+                    return c.emit(.Field(f))
+                }
+                if c.is_env_ident(obj, "attributes") {
+                    return c.emit(.Attr(plo, phi))
+                }
+            }
+            let co = c.compile(obj)?
+            let cp = c.compile(prop)?
+            c.emit(.Fetch(co, cp, optional))
+        }
+        .Slice(obj, from, to) => {
+            let co = c.compile(obj)?
+            let cf = if from == NONE { NONE } else { c.compile(from)? }
+            let ct = if to == NONE { NONE } else { c.compile(to)? }
+            c.emit(.Slice(co, cf, ct))
+        }
+        .Call(callee, lo, cnt) => {
+            if c.a.nodes[callee] is .Ident(id) {
+                if c.lookup_var(id).is_some() { fail cerr("cannot call a variable") }
+                let name = c.name(id)
+                if env_function(name, c.mode) is .Some(f) {
+                    if cnt != f.1 { fail cerr("invalid number of arguments for $name (expected ${f.1}, got $cnt)") }
+                    return c.compile_fn(f.0, lo, cnt)?
+                }
+                if c.host_index(name) is .Some(h) {
+                    let klo = c.args(lo, cnt)?
+                    return c.emit(.HostFn(h, klo, cnt))
+                }
+                fail cerr("unknown func $name")
+            }
+            if c.a.nodes[callee] is .Member(obj, prop, _, _) {
+                if c.a.nodes[obj] is .Ident(ns) {
+                    if c.a.nodes[prop] is .Str(plo, phi) {
+                        let full = c.name(ns)
+                        full.push(".")
+                        full.push(std.text.from_utf8_slice(c.a.cpool.view_range(plo, phi)) ?? "")
+                        if c.lookup_var(ns).is_none() {
+                            if c.host_index(full) is .Some(h) {
+                                let klo = c.args(lo, cnt)?
+                                return c.emit(.HostFn(h, klo, cnt))
+                            }
+                        }
+                        fail cerr("unknown func $full")
+                    }
+                }
+            }
+            fail cerr("unsupported call")
+        }
+        .Builtin(name_id, lo, cnt) => {
+            let name = c.name(name_id)
+            let .Some(b) = builtin_kind(name) else { fail cerr("builtin $name is not supported") }
+            let ar = builtin_arity(b)
+            if cnt < ar.0 || cnt > ar.1 { fail cerr("invalid number of arguments for $name") }
+            if is_predicate(b) {
+                let coll = c.compile(c.a.kids[lo])?
+                if cnt == 1 {
+                    return c.emit(.Pred(b, coll, NONE, c.depth))
+                }
+                let pn = c.a.kids[lo + 1]
+                let .Predicate(inner) = c.a.nodes[pn] else { fail cerr("expected predicate") }
+                c.depth += 1
+                let body = c.compile(inner)?
+                c.depth -= 1
+                return c.emit(.Pred(b, coll, body, c.depth))
+            }
+            let klo = c.args(lo, cnt)?
+            c.emit(.Builtin(b, klo, cnt))
+        }
+        .Predicate(_) => fail cerr("unexpected predicate"),
+        .Chain(x) => {
+            let cx = c.compile(x)?
+            c.emit(.Chain(cx))
+        }
+        .Cond(x, a, b) => {
+            let cx = c.compile(x)?
+            let ca = c.compile(a)?
+            let cb = c.compile(b)?
+            c.emit(.Cond(cx, ca, cb))
+        }
+        .Array(lo, cnt) => {
+            let klo = c.args(lo, cnt)?
+            c.emit(.Array(klo, cnt))
+        }
+        .MapLit(lo, cnt) => {
+            let klo = c.args(lo, cnt * 2)?
+            c.emit(.MapLit(klo, cnt))
+        }
+        .Seq(lo, cnt) => {
+            let klo = c.args(lo, cnt)?
+            c.emit(.Seq(klo, cnt))
+        }
+        .Let(name, value, body) => {
+            let cv = c.compile(value)?
+            let slot = c.nvars
+            c.nvars += 1
+            c.scope_names.push(name)
+            c.scope_slots.push(slot)
+            let cb = c.compile(body)?
+            c.scope_names.truncate(c.scope_names.len() - 1)
+            c.scope_slots.truncate(c.scope_slots.len() - 1)
+            c.emit(.Let(slot, cv, cb))
+        }
+        .Const(lo, cnt) => {
+            let vlo = c.cvals.len()
+            for k in 0..cnt {
+                let kn = c.a.nodes[c.a.kids[lo + k]]
+                let v: Value = match kn {
+                    .Int(x) => .Int(x),
+                    .Float(x) => .Float(x),
+                    .Bool(x) => .Bool(x),
+                    .Str(slo, shi) => .Str(Text { src: SRC_CONST, lo: slo, hi: shi }),
+                    _ => .Nil,
+                }
+                c.cvals.push(v)
+            }
+            c.emit(.Lit(.List(ListRef { src: SRC_CONST, lo: vlo, hi: c.cvals.len() })))
+        }
+    }
+}
+
+/// Compile an Expr program. Fails as Expr's compiler would for syntax errors, unknown names,
+/// wrong argument counts and invalid `matches` regex literals.
+pub fn compile(src: str, options: CompileOptions) -> Program fails { CompileError } {
+    let a = parse_program(src)?
+    optimize(mut a)?
+    let root_ast = a.root
+    let c = Compiler {
+        a
+        ops: []
+        kids: []
+        cvals: []
+        rxs: []
+        rxsets: []
+        rxidx: []
+        terms: []
+        term_lo: []
+        term_hi: []
+        scope_names: []
+        scope_slots: []
+        nvars: 0
+        depth: 0
+        host_names: options.host_functions.clone()
+        mode: options.mode
+    }
+    let root = c.compile(root_ast)?
+    let Compiler { a, ops, kids, cvals, rxs, rxsets, rxidx, terms, term_lo, term_hi, nvars, host_names, mode, .. } = move c
+    let Ast { cpool, .. } = move a
+    // Words builtins return (`type`, `string`), found by `const_text`.
+    cpool.push_str("nil bool int float string array map true false <nil>")
+    Program { ops, kids, root, cpool, cvals, rxs, rxsets, rxidx, terms, term_lo, term_hi, nvars, host_names, mode, id: std.sync.next_unique_id() }
+}
+

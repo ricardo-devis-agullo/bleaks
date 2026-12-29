@@ -1,0 +1,172 @@
+namespace bleaks.cli
+
+// Help text in betterleaks' Kong layout (`betterleaks --help`), for the commands bleaks has.
+
+priv const GLOBAL_OPTIONS: str = """
+    Options:
+      -h, --help                  Show context-sensitive help.
+      -c, --config=STRING         config file path order of precedence: 1.
+                                  --config/-c 2. env var BETTERLEAKS_CONFIG 3.
+                                  env var BETTERLEAKS_CONFIG_TOML with the file
+                                  content If none of these options are used,
+                                  the embedded default config is used. Config files
+                                  in scan targets or the current directory are not
+                                  loaded automatically.
+      -l, --log-level="info"      Log level: trace, debug, info, warn, error, fatal.
+          --no-color              Turn off color in terminal output.
+          --regex-engine="re2"    Regex engine: stdlib or re2.
+      -V, --version               Print version information and quit.
+    """
+
+priv const SCANNING_OPTIONS: str = """
+
+    Scanning Options:
+          --hmac-key=KEY           HMAC fingerprint key; overrides
+                                   BETTERLEAKS_FINGERPRINT_HMAC_KEY.
+      -j, --jobs=INT               Detection concurrency (0 = 4 * GOMAXPROCS).
+          --max-decode-depth=5     Allow recursive decoding up to this depth.
+          --disable-rule=DISABLE-RULE,...
+                                   Disable specific rules by id (repeatable;
+                                   shorthand: -dr).
+          --isolate-rule=ISOLATE-RULE,...
+                                   Only enable specific rules by id (repeatable;
+                                   shorthand: -ir).
+          --ignore-file=PATH       Read value fingerprints from PATH (never
+                                   auto-loaded) ($$BETTERLEAKS_IGNORE_FILE).
+          --allow-signature=ALLOW-SIGNATURE
+                                   Allow marker matched literally on finding lines
+                                   (repeatable; replaces default markers).
+          --no-allow-signatures    Disable all allow markers.
+    """
+
+priv const LOCAL_OPTIONS: str = """
+          --max-archive-depth=8    Allow scanning into nested archives up to this
+                                   depth.
+          --max-target-megabytes=INT
+                                   Files larger than this will be skipped.
+          --follow-symlinks        Follow symlinks to files and directories.
+    """
+
+priv const ARCHIVE_OPTION: str = """
+          --max-archive-depth=8    Allow scanning into nested archives up to this
+                                   depth.
+    """
+
+priv const OUTPUT_OPTIONS: str = """
+
+    Output Options:
+      -o, --output=PATH             Write findings to PATH (.json or .jsonl; use '-'
+                                    for stdout).
+          --jsonl                   Print findings as JSONL.
+      -s, --silent                  Suppress terminal findings and the banner.
+          --no-banner               Suppress banner.
+          --confidence=STRING       Minimum confidence to include (low, medium,
+                                    high).
+          --redact                  Redact secrets in findings, including report
+                                    files. With no value, redact 100%; otherwise
+                                    specify 0..100.
+          --match-context=STRING    Context around match: L (lines),
+                                    C (columns/characters), e.g. 10L, 100C, -2C,+4C.
+          --exit-code=1             Exit code when leaks have been encountered.
+    """
+
+priv const GIT_SOURCE_OPTIONS: str = """
+
+    Source Options:
+      --platform=STRING           Link platform: github, gitlab, azuredevops, gitea,
+                                  bitbucket, unknown (auto), or none.
+      --since=STRING              Minimum committer date, RFC3339 or YYYY-MM-DD
+                                  (UTC).
+      --until=STRING              Maximum committer date, RFC3339 or YYYY-MM-DD
+                                  (UTC).
+      --author=STRING             Go regular expression matching author name and
+                                  email.
+      --committer=STRING          Go regular expression matching committer name and
+                                  email.
+      --revision=STRING           Revision or range (A..B) from local history. Omit
+                                  to scan HEAD and all non-note refs.
+      --commit-list-file=PATH     Scan only the listed full commit IDs,
+                                  one per line, without walking their history.
+                                  Use - to read stdin. Input is limited to 256 MiB;
+                                  empty input selects no commits.
+      --max-commits=INT           Limit selected commits in the history walk;
+                                  zero is unlimited.
+      --git-max-blob-mib=64       Skip blobs larger than this many MiB, with a
+                                  warning for each.
+      --allow-external-objects    Read Git storage outside the repository (a .git
+                                  file, commondir, or object alternate pointing
+                                  elsewhere).
+      --exclude=EXCLUDE,...       Remove Git resources: history, merges,
+                                  commit-messages.
+      --include=INCLUDE,...       Add Git resources: history, merges,
+                                  commit-messages (default: history, without merge
+                                  patches).
+    """
+
+priv const STDIN_SOURCE_OPTIONS: str = """
+
+    Source Options:
+      --set-attr=SET-ATTR    Set a source attribute as key=value (repeatable).
+    """
+
+priv const COMMANDS: str = """
+
+    Commands:
+      auto                  Detect and scan local paths (auto may be omitted).
+      filesystem (fs)       Scan files and directories.
+      git                   Scan Git repositories for secrets.
+      stdin                 Detect secrets from stdin.
+      fingerprint           Generate a value fingerprint from stdin (SHA-256,
+                            or HMAC-SHA-256 with a key).
+      config check          Validate configs and run embedded rule tests.
+      config show toml      Print the resolved config as TOML (toml may be omitted
+                            before a path).
+      config show ids       List rule IDs from the resolved config.
+      config path           Print the selected config source.
+      config hash           Print the hash of the resolved config or one rule.
+      version               Display bleaks version.
+
+    Run "bleaks <command> --help" for more information on a command.
+    """
+
+priv const CONFIG_COMMANDS: str = """
+
+    Commands:
+      config check        Validate configs and run embedded rule tests.
+      config show toml    Print the resolved config as TOML (toml may be omitted
+                          before a path).
+      config show ids     List rule IDs from the resolved config.
+      config path         Print the selected config source.
+      config hash         Print the hash of the resolved config or one rule.
+    """
+
+/// Kong's help sections, one per line group (the `"""` blocks hold no trailing newline).
+priv fn sections(parts: Vec<str>) -> str {
+    let out = std.text.join(parts, "\n")
+    out.push("\n")
+    out
+}
+
+/// The help a command prints for `-h`, a usage error, or no arguments at all.
+pub fn help_text(c: Command, name: str) -> str {
+    let auto_local = LOCAL_OPTIONS.replace("Follow symlinks to files and directories.", "Follow symlinks when scanning local paths.")
+    match c {
+        .Help => sections(["Usage: bleaks <command> [flags]\n\nbleaks scans code, past or present, for secrets (betterleaks 2.0.3 compatible)\n\nScan a target directly with bleaks <path>, or choose a command below.\n", GLOBAL_OPTIONS, SCANNING_OPTIONS, auto_local, OUTPUT_OPTIONS, COMMANDS]),
+        .Auto => sections(["Usage: bleaks auto [<target> ...] [flags]\n\nDetect and scan local paths (auto may be omitted).\n\nArguments:\n  [<target> ...]    Local paths to scan.\n", GLOBAL_OPTIONS, SCANNING_OPTIONS, auto_local, OUTPUT_OPTIONS]),
+        .Fs => sections(["Usage: bleaks filesystem (fs) [<path> ...] [flags]\n\nScan files and directories.\n\nArguments:\n  [<path> ...]    Directories or files to scan.\n", GLOBAL_OPTIONS, SCANNING_OPTIONS, LOCAL_OPTIONS, OUTPUT_OPTIONS]),
+        .Git => sections(["Usage: bleaks git [<repo>] [flags]\n\nScan Git repositories for secrets.\n\nArguments:\n  [<repo>]    Local repository to scan.\n", GLOBAL_OPTIONS, SCANNING_OPTIONS, ARCHIVE_OPTION, OUTPUT_OPTIONS, GIT_SOURCE_OPTIONS]),
+        .Stdin => sections(["Usage: bleaks stdin [flags]\n\nDetect secrets from stdin.\n", GLOBAL_OPTIONS, SCANNING_OPTIONS, OUTPUT_OPTIONS, STDIN_SOURCE_OPTIONS]),
+        .Version => sections(["Usage: bleaks version [flags]\n\nDisplay bleaks version.\n", GLOBAL_OPTIONS]),
+        .Fingerprint => sections(["Usage: bleaks fingerprint [flags]\n\nGenerate a value fingerprint from stdin (SHA-256, or HMAC-SHA-256 with a key).\n", GLOBAL_OPTIONS, "", "      --hmac-key=KEY          HMAC fingerprint key; overrides\n                              BETTERLEAKS_FINGERPRINT_HMAC_KEY."]),
+        .ConfigCheck => if name == "config" {
+            sections(["Usage: bleaks config <command> [flags]\n\nValidate and inspect betterleaks configs.\n", GLOBAL_OPTIONS, CONFIG_COMMANDS])
+        } else {
+            sections(["Usage: bleaks config check [<config-path>]\n\nValidate configs and run embedded rule tests.\n\nArguments:\n  [<config-path>]    Config file or directory of TOML files to validate and\n                     test.\n", GLOBAL_OPTIONS])
+        },
+        .ConfigShowToml => sections(["Usage: bleaks config show toml [<config-path>]\n\nPrint the resolved config as TOML (toml may be omitted before a path).\n\nArguments:\n  [<config-path>]    Config file to render.\n", GLOBAL_OPTIONS]),
+        .ConfigShowIds => sections(["Usage: bleaks config show ids [<config-path>]\n\nList rule IDs from the resolved config.\n\nArguments:\n  [<config-path>]    Config file to read.\n", GLOBAL_OPTIONS]),
+        .ConfigPath => sections(["Usage: bleaks config path\n\nPrint the selected config source.\n", GLOBAL_OPTIONS]),
+        .ConfigHash => sections(["Usage: bleaks config hash [<config-path>] [flags]\n\nPrint the hash of the resolved config or one rule.\n\nArguments:\n  [<config-path>]    Config file to hash.\n", GLOBAL_OPTIONS, "", "      --rule=STRING           Hash this rule and its component definitions\n                              instead of the whole config."]),
+        .Unsupported => sections(["Usage: bleaks <command> [flags]\n", GLOBAL_OPTIONS, COMMANDS]),
+    }
+}

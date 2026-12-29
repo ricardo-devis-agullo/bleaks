@@ -1,0 +1,685 @@
+package exprruntime
+
+// Fixture generator for the Blood port of the betterleaks Expr filters.
+// Run: BL_FIXTURE_DIR=/path go test ./internal/exprruntime -run TestExportBloodFixtures -count=1
+
+import (
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"testing"
+
+	"github.com/expr-lang/expr"
+	"github.com/expr-lang/expr/ast"
+	"github.com/expr-lang/expr/parser"
+	"github.com/pelletier/go-toml/v2"
+
+	"github.com/betterleaks/betterleaks/v2/internal/tokenizer"
+)
+
+type fxSample struct {
+	Name       string            `json:"name"`
+	NilFinding bool              `json:"nil_finding"`
+	Keys       []string          `json:"keys"`
+	Strs       map[string]string `json:"strs"`
+	Ints       map[string]int    `json:"ints"`
+	Captures   map[string]string `json:"captures"`
+	NilAttrs   bool              `json:"nil_attrs"`
+	Attrs      map[string]string `json:"attrs"`
+	TokenRatio float64           `json:"token_ratio"`
+	TokenBits  string            `json:"token_ratio_bits"`
+	FailsTE    bool              `json:"fails_token_efficiency"`
+}
+
+type fxProgram struct {
+	ID    string   `json:"id"`
+	Kind  string   `json:"kind"`
+	Src   string   `json:"src"`
+	Rules []string `json:"rules"`
+}
+
+func crlfLineBounds(raw string, start, end int) (int, int) {
+	ls := 0
+	pre := raw[:start]
+	nl := strings.LastIndexByte(pre, '\n')
+	if cr := strings.LastIndexByte(pre[nl+1:], '\r'); cr >= 0 {
+		nl = nl + 1 + cr
+	}
+	if nl >= 0 {
+		ls = nl + 1
+	}
+	le := len(raw)
+	post := raw[end:]
+	i := strings.IndexByte(post, '\n')
+	if i < 0 {
+		i = strings.IndexByte(post, '\r')
+	} else if cr := strings.IndexByte(post[:i], '\r'); cr >= 0 {
+		i = cr
+	}
+	if i >= 0 {
+		le = end + i
+	}
+	return ls, le
+}
+
+// mk builds a scanner-shaped finding: match is located in raw, secret in match.
+func mk(name, raw, match, secret, path string, captures map[string]string) fxSample {
+	ms := strings.Index(raw, match)
+	if ms < 0 {
+		panic("match not in raw: " + name)
+	}
+	me := ms + len(match)
+	ss := strings.Index(match, secret)
+	if ss < 0 {
+		panic("secret not in match: " + name)
+	}
+	ls, le := crlfLineBounds(raw, ms, me)
+	if captures == nil {
+		captures = map[string]string{}
+	}
+	attrs := map[string]string{}
+	if path != "" {
+		attrs["path"] = path
+	}
+	return fxSample{
+		Name: name,
+		Keys: []string{"secret", "match", "line", "rule_id", "description", "confidence", "context", "captures", "entropy", "fragment_raw", "match_start_idx", "match_end_idx", "match_line_start_idx", "match_line_end_idx"},
+		Strs: map[string]string{
+			"secret": secret, "match": match, "line": raw[ls:le], "rule_id": "rule-x",
+			"description": "desc", "confidence": "", "context": "",
+			"entropy": fmt.Sprintf("%v", ShannonEntropy(secret)), "fragment_raw": raw,
+		},
+		Ints: map[string]int{
+			"match_start_idx": ms, "match_end_idx": me,
+			"match_line_start_idx": ls, "match_line_end_idx": le,
+		},
+		Captures: captures,
+		Attrs:    attrs,
+	}
+}
+
+func b64(s string) string    { return base64.StdEncoding.EncodeToString([]byte(s)) }
+func b64url(s string) string { return base64.RawURLEncoding.EncodeToString([]byte(s)) }
+
+func fxSamples() []fxSample {
+	uniPrefix := strings.Repeat("é€🔑", 30) // multibyte run so byte windows cut scalars
+	mapboxPayload := b64url(`{"u":"example","a":"ckabcdefg"}`)
+	mapboxBadPayload := b64url(`{"x":1}`)
+	upstashKey := b64("dev.user@example.com:0123abcd-4567-89ab-cdef-0123456789ab")
+	s := []fxSample{
+		mk("empty", "", "", "", "", nil),
+		mk("aws-example", `aws_access_key_id = "AKIAIOSFODNN7EXAMPLE"`, `aws_access_key_id = "AKIAIOSFODNN7EXAMPLE"`, "AKIAIOSFODNN7EXAMPLE", "config/aws.py", nil),
+		mk("high-entropy-token", "const x = 1;\ntoken: \"x8Gk2LpQ9vZr4TbN7cYw1HsJ\"\nnext line", `token: "x8Gk2LpQ9vZr4TbN7cYw1HsJ"`, "x8Gk2LpQ9vZr4TbN7cYw1HsJ", "src/app.js", nil),
+		mk("low-entropy", `api_key = "aaaaaaaa"`, `api_key = "aaaaaaaa"`, "aaaaaaaa", "a.env", nil),
+		mk("unicode-window", uniPrefix+"\npässwörd = \"Sécrét€Ünïcødé123\" // 🔑 trailing "+uniPrefix, `pässwörd = "Sécrét€Ünïcødé123"`, "Sécrét€Ünïcødé123", "unicode.txt", nil),
+		mk("unicode-sameline", uniPrefix+` api_key = "Zx9Qw8Er7Ty6Ui5Op4As3Df2" `+uniPrefix, `api_key = "Zx9Qw8Er7Ty6Ui5Op4As3Df2"`, "Zx9Qw8Er7Ty6Ui5Op4As3Df2", "u.go", nil),
+		mk("digits", `pin = "123456789012"`, `pin = "123456789012"`, "123456789012", "", nil),
+		mk("tmpl-env", `password = "${DB_PASSWORD}"`, `password = "${DB_PASSWORD}"`, "${DB_PASSWORD}", "deploy.yaml", nil),
+		mk("tmpl-helm", `password: {{ .Values.secret }}`, `password: {{ .Values.secret }}`, "{{ .Values.secret }}", "chart/values.yaml", nil),
+		mk("placeholder", `password = "<your-password>"`, `password = "<your-password>"`, "<your-password>", "README.md", nil),
+		mk("changeme", `password = "changeme"`, `password = "changeme"`, "changeme", "app.cfg", nil),
+		mk("true-literal", `secret = true`, `secret = true`, "true", "", nil),
+		mk("dollar-num", `token = "$1"`, `token = "$1"`, "$1", "", nil),
+		mk("printf", `key = "%s"`, `key = "%s"`, "%s", "", nil),
+		mk("users-path", `key = "/Users/bob/projects/x"`, `key = "/Users/bob/projects/x"`, "/Users/bob/projects/x", "", nil),
+		mk("alphabet", `key = "abcdefghijklmnopqrstuvwxyz0123"`, `key = "abcdefghijklmnopqrstuvwxyz0123"`, "abcdefghijklmnopqrstuvwxyz0123", "", nil),
+		mk("mapbox-ok", `MAPBOX = "pk.eyJ1IjoiZXhhbXBsZSJ9.`+mapboxPayload+`.Ab3dEf6hIj9kLm2nOp5qRs"`, "pk.eyJ1IjoiZXhhbXBsZSJ9."+mapboxPayload+".Ab3dEf6hIj9kLm2nOp5qRs", "pk.eyJ1IjoiZXhhbXBsZSJ9."+mapboxPayload+".Ab3dEf6hIj9kLm2nOp5qRs", "map.js", nil),
+		mk("mapbox-bad", `MAPBOX = "pk.aaaa.`+mapboxBadPayload+`.Zz9yX8wV7uT6sR5qP4oN3m"`, "pk.aaaa."+mapboxBadPayload+".Zz9yX8wV7uT6sR5qP4oN3m", "pk.aaaa."+mapboxBadPayload+".Zz9yX8wV7uT6sR5qP4oN3m", "map.js", nil),
+		mk("mapbox-twoparts", `MAPBOX = "sk.eyJabc9XyZ8wV7uT6sR5qP4oN3mL2kJ1"`, "sk.eyJabc9XyZ8wV7uT6sR5qP4oN3mL2kJ1", "sk.eyJabc9XyZ8wV7uT6sR5qP4oN3mL2kJ1", "map.js", nil),
+		mk("upstash-b64", `UPSTASH_KEY=`+upstashKey, `UPSTASH_KEY=`+upstashKey, upstashKey, ".env", nil),
+		mk("upstash-colon", `UPSTASH_KEY=dev.user@example.com:0123abcd-4567-89ab-cdef-0123456789ab`, `UPSTASH_KEY=dev.user@example.com:0123abcd-4567-89ab-cdef-0123456789ab`, "dev.user@example.com:0123abcd-4567-89ab-cdef-0123456789ab", ".env", nil),
+		mk("upstash-badb64", `UPSTASH_KEY=abc$def`, `UPSTASH_KEY=abc$def`, "abc$def", ".env", nil),
+		mk("upstash-url", `URL=https://my-db-vector.upstash.io`, `URL=https://my-db-vector.upstash.io`, "my-db-vector.upstash.io", "", nil),
+		mk("gh-client-id", "const cfg = {\n  client_id: \"Iv1.1234567890abcdef\",\n}", `client_id: "Iv1.1234567890abcdef"`, "Iv1.1234567890abcdef", "oauth.js", nil),
+		mk("gh-client-id-github", "// github oauth app\nconst github_client_id = 1;\nclient_id = \"0123456789abcdef0123\"", `client_id = "0123456789abcdef0123"`, "0123456789abcdef0123", "oauth.js", nil),
+		mk("gh-client-secret", "client_secret = \"0123456789abcdef0123456789abcdef01234567\"", `client_secret = "0123456789abcdef0123456789abcdef01234567"`, "0123456789abcdef0123456789abcdef01234567", "oauth.py", nil),
+		mk("box-client", `box_client_secret = "Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56"`, `box_client_secret = "Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56"`, "Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56", "box.py", nil),
+		mk("box-token", `box_token = "Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56"`, `token = "Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56"`, "Ab12Cd34Ef56Gh78Ij90Kl12Mn34Op56", "box.py", nil),
+		mk("uri-example", `DATABASE_URL=postgres://user:pass@example.com:5432/db`, `postgres://user:pass@example.com:5432/db`, "pass", ".env", nil),
+		mk("uri-real", `MONGO=mongodb://admin:S3cr3tP4ssw0rd@db.internal:27017/app`, `mongodb://admin:S3cr3tP4ssw0rd@db.internal:27017/app`, "S3cr3tP4ssw0rd", "deploy/prod.env", nil),
+		mk("uri-docs", `see mongodb://admin:S3cr3tP4ssw0rd@db.internal:27017/app`, `mongodb://admin:S3cr3tP4ssw0rd@db.internal:27017/app`, "S3cr3tP4ssw0rd", "docs/setup.md", nil),
+		mk("uri-localhost", `REDIS=redis://default:Zq8Wx7Ec6Rv5@localhost:6379`, `redis://default:Zq8Wx7Ec6Rv5@localhost:6379`, "Zq8Wx7Ec6Rv5", "x.env", nil),
+		mk("pw-auth-ctx", "db = connect(host=\"db.local\")\nusername = \"bob\"\npassword = \"hunter2xyz!\"\nport = 5432", `password = "hunter2xyz!"`, "hunter2xyz!", "settings.ini", nil),
+		mk("pw-commented", "username = \"bob\"\n# password = \"hunter2xyz!\"\nconnect(", `password = "hunter2xyz!"`, "hunter2xyz!", "settings.ini", nil),
+		mk("pw-schema", `{"password": {"type": "string"}}`, `password": {"type": "string"`, "string", "schema.json", nil),
+		mk("pw-pkg", `  "@inquirer/password": "^5.2.2",`, `password": "^5.2.2"`, "^5.2.2", "package.json", nil),
+		mk("pw-enc", `password: ENC[AES256_GCM,data:abc123,iv:xyz]`, `password: ENC[AES256_GCM,data:abc123,iv:xyz]`, "ENC[AES256_GCM,data:abc123,iv:xyz]", "secrets.yaml", nil),
+		mk("pw-algo", `password_algorithm = "AES-256-GCM"`, `password_algorithm = "AES-256-GCM"`, "AES-256-GCM", "conf.ini", nil),
+		mk("pw-unquoted-code", `password = getenv("PW")`, `password = getenv("PW")`, `getenv("PW")`, "main.go", nil),
+		mk("pw-null", `password = null`, `password = null`, "null", "conf.yaml", nil),
+		mk("pw-duration", `{"password": {"elapsed": "15ms"}}`, `password": {"elapsed": "15ms"`, "15ms", "x.json", nil),
+		mk("pw-sig", `'foo' => ['string', 'password' => 'string'],`, `password' => 'string'`, "string", "sig.php", nil),
+		mk("user-code", `username = admin`, `username = admin`, "admin", "app.py", nil),
+		mk("user-env", `user: ${USER}`, `user: ${USER}`, "${USER}", "ci.yml", nil),
+		mk("user-plain", `username: "realuser42"`, `username: "realuser42"`, "realuser42", "conf.yml", nil),
+		mk("stripe-ctx", `stripe.publishableKey = "pk_test_abcdefghijklmnopqrstuvwx"`, `publishableKey = "pk_test_abcdefghijklmnopqrstuvwx"`, "pk_test_abcdefghijklmnopqrstuvwx", "pay.js", nil),
+		mk("xml-key", `<add key="apiKey" value="x"/><apiKey attr="x">Q9w8E7r6T5y4U3i2O1p0Zx</apiKey>`, `apiKey attr="x">Q9w8E7r6T5y4U3i2O1p0Zx`, "Q9w8E7r6T5y4U3i2O1p0Zx", "web.config", nil),
+		mk("json-sibling", `{"name": "client", "value": "Q9w8E7r6T5y4U3i2O1p0Zx"}`, `{"name": "client", "value": "Q9w8E7r6T5y4U3i2O1p0Zx`, "Q9w8E7r6T5y4U3i2O1p0Zx", "x.json", nil),
+		mk("json-clientid", `[{"client_id": "Q9w8E7r6T5y4U3i2O1p0Zx"}]`, `{"client_id": "Q9w8E7r6T5y4U3i2O1p0Zx`, "Q9w8E7r6T5y4U3i2O1p0Zx", "x.json", nil),
+		mk("generic-token-medium", `my_service_token = "Q9w8E7r6T5y4U3i2O1p0ZxCv"`, `token = "Q9w8E7r6T5y4U3i2O1p0ZxCv"`, "Q9w8E7r6T5y4U3i2O1p0ZxCv", "svc.py", nil),
+		mk("generic-csrf", `csrf_token = "Q9w8E7r6T5y4U3i2O1p0ZxCv"`, `token = "Q9w8E7r6T5y4U3i2O1p0ZxCv"`, "Q9w8E7r6T5y4U3i2O1p0ZxCv", "svc.py", nil),
+		mk("k8s-secret", "kind: Secret\n---\nmetadata:\n  name: x\ndata:\n  password: \"\"", "kind: Secret\n---\nmetadata:\n  name: x\ndata:\n  password: \"\"", `password: ""`, "k8s.yaml", nil),
+		mk("crlf", "a=1\r\napi_key = \"Mn8Bv7Cx6Za5Sd4Fg3Hj2Kl1\"\r\nb=2", `api_key = "Mn8Bv7Cx6Za5Sd4Fg3Hj2Kl1"`, "Mn8Bv7Cx6Za5Sd4Fg3Hj2Kl1", "win.ini", nil),
+		mk("multiline-secret", "key = \"ab\ncd\"", "key = \"ab\ncd\"", "ab\ncd", "", nil),
+		mk("vault", `VAULT_TOKEN=s.AbCdEfGhIjKlMnOpQrStUvWx`, `VAULT_TOKEN=s.AbCdEfGhIjKlMnOpQrStUvWx`, "s.AbCdEfGhIjKlMnOpQrStUvWx", "", nil),
+		mk("gcp-example", `key=AIzaSyabcdefghijklmnopqrstuvwxyz1234567`, `key=AIzaSyabcdefghijklmnopqrstuvwxyz1234567`, "AIzaSyabcdefghijklmnopqrstuvwxyz1234567", "", nil),
+		mk("node-modules", `token = "Q9w8E7r6T5y4U3i2O1p0ZxCv"`, `token = "Q9w8E7r6T5y4U3i2O1p0ZxCv"`, "Q9w8E7r6T5y4U3i2O1p0ZxCv", "web/node_modules/pkg/index.js", nil),
+		mk("png", `xx`, `xx`, "xx", "assets/logo.PNG", nil),
+		mk("bitbake", `SRC_URI = "git://x;rev=Ab12Cd34Ef56Gh78Ij90"`, `SRC_URI = "git://x;rev=Ab12Cd34Ef56Gh78Ij90"`, "Ab12Cd34Ef56Gh78Ij90", "meta/recipe.bb", nil),
+		mk("captures", `client_secret = "Zz9Yy8Xx7Ww6Vv5Uu4Tt3"`, `client_secret = "Zz9Yy8Xx7Ww6Vv5Uu4Tt3"`, "Zz9Yy8Xx7Ww6Vv5Uu4Tt3", "", map[string]string{"id": "abc", "key": "Zz9"}),
+		mk("long-prefix-ascii", strings.Repeat("x", 400)+" api_key = \"Pq0Wo9Ei8Ru7Ty6Yu5Io4Pp3\" "+strings.Repeat("y", 400), `api_key = "Pq0Wo9Ei8Ru7Ty6Yu5Io4Pp3"`, "Pq0Wo9Ei8Ru7Ty6Yu5Io4Pp3", "", nil),
+		mk("kelvin", "\u212aey = \"Ab12Cd34Ef56Gh78\"", "\u212aey = \"Ab12Cd34Ef56Gh78\"", "Ab12Cd34Ef56Gh78", "", nil),
+		mk("supabase", `SUPABASE=sbp_`+`0123456789abcdef0123456789abcdef01234567`, `SUPABASE=sbp_`+`0123456789abcdef0123456789abcdef01234567`, "sbp_"+"0123456789abcdef0123456789abcdef01234567", "", nil),
+		mk("stripe-live", `sk_live_`+`a2V5XzEyMzQ1Njc4OTAxMjM0NTY3ODkw`, `sk_live_`+`a2V5XzEyMzQ1Njc4OTAxMjM0NTY3ODkw`, "sk_live_"+"a2V5XzEyMzQ1Njc4OTAxMjM0NTY3ODkw", "", nil),
+	}
+	// Path finding shape: content fields empty, offsets zero.
+	pathFinding := fxSample{
+		Name: "path-finding",
+		Keys: []string{"secret", "match", "line", "rule_id", "description", "confidence", "context", "captures", "entropy", "fragment_raw", "match_start_idx", "match_end_idx", "match_line_start_idx", "match_line_end_idx"},
+		Strs: map[string]string{"secret": "", "match": "", "line": "", "rule_id": "pkcs12-file", "description": "d", "confidence": "", "context": "", "entropy": "0", "fragment_raw": ""},
+		Ints: map[string]int{"match_start_idx": 0, "match_end_idx": 0, "match_line_start_idx": 0, "match_line_end_idx": 0},
+		Captures: map[string]string{},
+		Attrs:    map[string]string{"path": "certs/key.p12"},
+	}
+	s = append(s, pathFinding)
+	// Only "secret" present: other fields are nil in Expr.
+	s = append(s, fxSample{Name: "secret-only", Keys: []string{"secret"}, Strs: map[string]string{"secret": "Zz9Yy8Xx7Ww6Vv5Uu4Tt3"}, NilAttrs: true})
+	s = append(s, fxSample{Name: "secret-only-low", Keys: []string{"secret"}, Strs: map[string]string{"secret": "true"}, NilAttrs: true})
+	s = append(s, fxSample{Name: "nil-finding", NilFinding: true, NilAttrs: true})
+	conf := mk("attr-confidence", `token = "Q9w8E7r6T5y4U3i2O1p0ZxCv"`, `token = "Q9w8E7r6T5y4U3i2O1p0ZxCv"`, "Q9w8E7r6T5y4U3i2O1p0ZxCv", "a/b/test_config.py", nil)
+	conf.Attrs["confidence"] = "high"
+	conf.Attrs["git.platform"] = "github"
+	s = append(s, conf)
+	noattr := mk("no-attrs", `token = "Q9w8E7r6T5y4U3i2O1p0ZxCv"`, `token = "Q9w8E7r6T5y4U3i2O1p0ZxCv"`, "Q9w8E7r6T5y4U3i2O1p0ZxCv", "", nil)
+	noattr.NilAttrs = true
+	noattr.Attrs = nil
+	s = append(s, noattr)
+	return s
+}
+
+func (s fxSample) findingMap() map[string]any {
+	if s.NilFinding {
+		return nil
+	}
+	m := map[string]any{}
+	for _, k := range s.Keys {
+		if v, ok := s.Strs[k]; ok {
+			m[k] = v
+		} else if v, ok := s.Ints[k]; ok {
+			m[k] = v
+		} else if k == "captures" {
+			c := map[string]string{}
+			for ck, cv := range s.Captures {
+				c[ck] = cv
+			}
+			m[k] = c
+		}
+	}
+	return m
+}
+
+func (s fxSample) attrMap() map[string]string {
+	if s.NilAttrs {
+		return nil
+	}
+	m := map[string]string{}
+	for k, v := range s.Attrs {
+		m[k] = v
+	}
+	return m
+}
+
+func outcome(skip bool, err error, attrs map[string]string) string {
+	r := "F"
+	if err != nil {
+		r = "E"
+	} else if skip {
+		r = "T"
+	}
+	if attrs != nil {
+		if c, ok := attrs["confidence"]; ok {
+			return r + "|" + c
+		}
+	}
+	return r + "|"
+}
+
+// canon renders an Expr value in the canonical text form the Blood tests use.
+func canon(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return "n"
+	case bool:
+		return fmt.Sprintf("b:%v", x)
+	case int:
+		return fmt.Sprintf("i:%d", x)
+	case uint8:
+		return fmt.Sprintf("i:%d", x)
+	case float64:
+		return fmt.Sprintf("f:%016x", math.Float64bits(x))
+	case string:
+		return "s:" + hex.EncodeToString([]byte(x))
+	case []string:
+		parts := make([]string, len(x))
+		for i, e := range x {
+			parts[i] = canon(e)
+		}
+		return "l[" + strings.Join(parts, ",") + "]"
+	case []any:
+		parts := make([]string, len(x))
+		for i, e := range x {
+			parts[i] = canon(e)
+		}
+		return "l[" + strings.Join(parts, ",") + "]"
+	case []int:
+		parts := make([]string, len(x))
+		for i, e := range x {
+			parts[i] = canon(e)
+		}
+		return "l[" + strings.Join(parts, ",") + "]"
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, len(keys))
+		for i, k := range keys {
+			parts[i] = hex.EncodeToString([]byte(k)) + "=" + canon(x[k])
+		}
+		return "m{" + strings.Join(parts, ",") + "}"
+	case map[string]string:
+		m := map[string]any{}
+		for k, v := range x {
+			m[k] = v
+		}
+		return canon(m)
+	}
+	return fmt.Sprintf("?%T", v)
+}
+
+var semanticExprs = []string{
+	`nil ?? 1`, `finding["missing"] ?? "d"`, `finding.missing?.x`, `finding?.secret`, `attributes["nope"]`, `attributes.nope == ""`,
+	`finding["captures"]["id"]`, `finding["captures"]["nope"]`, `finding.captures.id`, `finding["match_start_idx"] + 1`,
+	`1 + 2`, `1 + 2.5`, `2.5 - 1`, `7 / 2`, `6 / 3`, `1 / 0`, `7 % 3`, `-7 % 3`, `7 % -3`, `2 ** 10`, `2 ^ 0.5`, `3 * 1.5`, `"a" + "b"`,
+	`1 < 2.5`, `"a" < "b"`, `"b" <= "a"`, `1 == 1.0`, `"1" == 1`, `nil == nil`, `nil != 1`, `[1,2] == [1,2]`, `[1,"a"] == [1,"a"]`, `1 < 2 < 3`, `3 > 2 > 1`,
+	`"abc"[1:]`, `"abc"[-2:]`, `"abc"[5:9]`, `"abc"[2:1]`, `"héllo"[1:2]`, `"héllo"[2:]`, `[1,2,3][1:]`, `[1,2,3][:-1]`, `[1,2,3][-1]`, `"abc"[1]`, `"abc"[1.9:]`,
+	`len("héllo")`, `len([1,2])`, `len(finding["secret"])`, `len({a: 1})`, `len(finding)`, `len(attributes)`,
+	`"x" in ["x","y"]`, `nil in ["", "a"]`, `nil in ["a"]`, `1 in [1,2]`, `1.0 in [1,2]`, `"secret" in finding`, `"nope" in finding`, `"path" in attributes`, `"x" not in ["y"]`, `2 in 1..3`,
+	`"abc" contains "b"`, `nil contains "a"`, `"abc" startsWith "a"`, `"abc" endsWith "c"`, `"abc" matches "^a"`, `"abc" not contains "z"`, `nil matches "a"`, `"abc" not matches "z$"`, `"abc" not startsWith "b"`,
+	`true ? 1 : 2`, `false ? 1 : 2`, `1 > 2 ? "a" : "b"`, `let x = 1; x + 1`, `let x = 2; let y = x * 3; y - x`, `map([1,2,3], # * 2)`, `filter([1,2,3], # > 1)`, `any(["a"], # == "a")`,
+	`all([], false)`, `none([1], # > 5)`, `one([1, 2], # > 1)`, `count([1,2,3], # > 1)`, `map(split("a,b", ","), upper(#))`, `map([1,2], {let y = # * 10; y + #index})`, `find([1,2,3], # > 1)`, `findIndex([1,2,3], # > 5)`,
+	`lower("ÀBC")`, `upper("straße")`, `lower("A\u212aB")`, `trim("  x  ")`, `trim("xxaxx", "x")`, `trimPrefix("foobar", "foo")`, `trimSuffix("foobar", "bar")`,
+	`replace("aaa", "a", "b", 2)`, `replace("aaa", "a", "b")`, `replace("abc", "", "-")`, `replace("abc", "", "-", 2)`, `replace("aaa", "a", "b", -1)`, `replace("abc", "x", "y", 1)`,
+	`split("a,b,,c", ",")`, `split("", ",")`, `split("abc", "")`, `split("a,b,c", ",", 2)`, `split("héé", "")`, `join(["a","b"], "-")`, `join(split("a b", " "))`, `join([], ",")`,
+	`repeat("ab", 3)`, `repeat("ab", 0)`, `repeat("ab", -1)`, `fromBase64("aGVsbG8=")`, `fromBase64("aGVsbG8")`, `fromBase64("aGVs\nbG8=")`, `fromBase64("aGVsbA==")`, `fromBase64("aGVsbA=")`, `fromBase64("aGVsbB==")`, `fromBase64("")`, `fromBase64("====")`, `fromBase64("aGVsbA==x")`, `fromBase64("/w==")`, `toBase64("hi")`,
+	`max(1, 2.5)`, `min(3, 1, 2)`, `max([1, 5, 3])`, `max(2, 2.0)`, `min(-1, -1.5)`, `max("a")`, `abs(-3)`, `abs(-2.5)`,
+	`entropy("abc")`, `entropy("")`, `entropy("aaaa")`, `entropy("aabbccdd")`, `entropy("Q9w8E7r6T5y4U3i2O1p0ZxCv")`, `entropy("héllo wörld")`,
+	`containsAny("Hello", ["ELL"])`, `containsAny(nil, ["a"])`, `containsAny(["x", "yz"], ["Z"])`, `containsAny("abc", [])`, `containsAny("\u212aey", ["key"])`, `containsAny("abc", ["", "q"])`,
+	`matchesAny(["x","yz"], ["^y"])`, `matchesAny("abc", [])`, `matchesAny(nil, ["a"])`, `matchesAny("abc", ["(?i)B", "zz"])`, `matchesAny([1, "a"], ["a"])`,
+	`findMatch("abc123def45", "[0-9]+")`, `findMatch(nil, "a*")`, `findMatch("aaa", "a|aa")`, `findMatch("xyz", "q")`,
+	`startsWithAny("abc", ["x", "a"])`, `startsWithAny("abc", [])`, `intersects(["a"], ["a","b"])`, `intersects("b", ["a","b"])`,
+	`setConfidence("medium")`, `setConfidence("bad")`, `setConfidence(nil)`, `let _ = setConfidence("low"); attributes["confidence"]`,
+	`entropy(nil)`, `entropy(1)`, `!nil`, `nil || true`, `false || "x"`, `true && 1`, `1 && true`, `"a" + 1`, `1 % 0`, `1.5 % 1`, `"abc"[10]`, `finding.secret.x`, `-"a"`, `findMatch(1, "a")`, `lower(nil)`, `len(1)`, `split(nil, ",")`, `max(nil, 1)`, `[1][1:"a"]`, `nil[0]`, `nil.x`, `1 > nil`, `"a" < 1`,
+	`[1,2,3] | map(# + 1)`, `1..3`, `{a: 1}.a`, `{"a": 1}["b"]`, `{"a": 1, "b": "x"}`, `0x1F + 0b11 + 1_000 + 0o7`, `1e3`, `.5 + 1`, `-(1 + 2)`, `+3`, `- -3`, `not true`, `!false`, `true and false`, `false or true`,
+	`'single\'quoted'`, `"tab\tnew\nline\u00e9\x41"`, "`raw\\n`", "`a``b`", `"\u{1F511}"`, `// comment
+1 /* block */ + 1`, `if true { 1 } else { 2 }`, `if false { 1 } else if true { 3 } else { 2 }`,
+	`type(1)`, `type("a")`, `type(nil)`, `type([1])`, `type(1.5)`, `type(true)`, `type({a: 1})`, `string(12)`, `string("x")`, `string(true)`, `int("12")`, `int(3.9)`, `float(2)`, `float("1.5")`,
+	`indexOf("chicken", "ken")`, `lastIndexOf("go gopher", "go")`, `hasPrefix("abc", "ab")`, `hasSuffix("abc", "bc")`, `first([1,2])`, `last([1,2])`, `first([])`,
+	`finding["secret"] == "Zz9Yy8Xx7Ww6Vv5Uu4Tt3"`, `finding["fragment_raw"][finding["match_start_idx"]:finding["match_end_idx"]]`, `finding["line"][-5:]`,
+	`9223372036854775807 + 1`, `-9223372036854775807 - 1`, `(-9223372036854775807 - 1) % -1`, `(-9223372036854775807 - 1) / -1`, `3 * -0.0`, `0.1 + 0.2`, `1e308 * 10`,
+	`let a = [1, 2]; a[0] + a[1]`, `let s = "x"; s + s`, `true ? nil : 1`, `nil ?? nil ?? 3`, `(nil ?? false) || true`, `1 ?? 2`,
+	`"a" == "a" && "b" != "c"`, `len(split(finding["fragment_raw"], "\n"))`, `lower(finding["secret"]) endsWith "tt3"`, `upper(finding["secret"])`, `max(len(finding["secret"]) - 30, 0)`,
+	// Dynamic (interface-typed) operands: runtime semantics instead of checker errors.
+	`entropy(finding["missing"])`, `entropy(finding["match_start_idx"])`, `tokenRatio(finding["missing"])`, `!finding["missing"]`, `finding["missing"] || true`, `false || finding["secret"]`,
+	`true && finding["match_start_idx"]`, `finding["missing"] && true`, `finding["secret"] + 1`, `finding["secret"] + finding["secret"]`, `finding["match_start_idx"] + 1.5`,
+	`findMatch(finding["missing"], "a*")`, `findMatch(finding["missing"], "")`, `findMatch(finding["match_start_idx"], "a")`, `findMatch(finding["secret"], finding["missing"])`,
+	`lower(finding["missing"])`, `upper(finding["match_start_idx"])`, `len(finding["missing"])`, `len(finding["match_start_idx"])`, `split(finding["missing"], ",")`, `join(finding["missing"])`,
+	`finding["missing"] contains "a"`, `finding["secret"] contains finding["missing"]`, `finding["match_start_idx"] contains "a"`, `finding["missing"] matches "a"`, `finding["secret"] matches finding["missing"]`,
+	`finding["match_start_idx"] matches "a"`, `finding["secret"] matches finding["description"]`, `finding["secret"] matches "["`, `finding["missing"] startsWith "a"`, `finding["secret"] endsWith finding["missing"]`,
+	`finding["missing"][0]`, `finding["secret"][0]`, `finding["secret"][-1]`, `finding["secret"][100]`, `finding["secret"][finding["missing"]]`, `finding["secret"][1.7]`, `finding["secret"]["a"]`,
+	`finding["missing"].x`, `finding["secret"].x`, `finding["match_start_idx"].x`, `finding["captures"][1]`, `finding["captures"][finding["missing"]]`, `finding[finding["missing"]]`,
+	`finding["secret"][finding["missing"]:]`, `finding["secret"][:finding["description"]]`, `finding["missing"][1:]`, `finding["match_start_idx"][1:]`, `finding["secret"][2.9:4.1]`,
+	`finding["match_start_idx"] > finding["missing"]`, `finding["missing"] < 1`, `finding["secret"] < finding["description"]`, `finding["secret"] < 1`, `finding["match_start_idx"] < 1.5`,
+	`finding["missing"] == nil`, `finding["missing"] == ""`, `finding["secret"] == 1`, `finding["match_start_idx"] == 0.0`, `finding["captures"] == finding["captures"]`,
+	`finding["missing"] % 2`, `finding["match_start_idx"] % 0`, `finding["match_start_idx"] % 2.0`, `finding["match_start_idx"] / 0`, `-finding["missing"]`, `-finding["secret"]`, `-finding["match_start_idx"]`,
+	`finding["missing"] ? 1 : 2`, `finding["secret"] ? 1 : 2`, `setConfidence(finding["missing"])`, `setConfidence(finding["match_start_idx"])`, `max(finding["missing"], 1)`, `max(finding["secret"])`, `max(finding["secret"], 1)`,
+	`min(finding["match_start_idx"], 2.5)`, `max([finding["match_start_idx"], -1.5])`, `max([])`, `finding["missing"] in ["a"]`, `finding["match_start_idx"] in ["a"]`, `finding["match_start_idx"] in [0, 1]`,
+	`finding["secret"] in finding["missing"]`, `finding["secret"] in finding["secret"]`, `finding["missing"] in finding`, `"" in attributes`, `finding["missing"] ?? finding["secret"]`,
+	`containsAny(finding["secret"], finding["missing"])`, `containsAny(finding["secret"], [1, "a"])`, `matchesAny(finding["secret"], finding["missing"])`, `matchesAny(finding["secret"], ["("])`,
+	`matchesAny(finding["match_start_idx"], ["("])`, `findMatch(finding["secret"], "(")`, `replace(finding["secret"], "Z", finding["missing"])`, `repeat(finding["secret"], finding["missing"])`,
+	`repeat("x", 1000001)`, `fromBase64(finding["missing"])`, `map(finding["missing"], #)`, `map(finding["secret"], #)`, `filter(finding["captures"], true)`, `split(finding["secret"], "Y")[1]`,
+	`split(finding["secret"], "Y")[9]`, `join(map([1], #))`, `join(["a", finding["missing"]])`, `finding["captures"]?.id`, `finding?.missing?.deeper`, `finding["missing"]?.x ?? "dflt"`,
+	`{a: finding["secret"]}.a`, `[finding["secret"], 1][0]`, `len([finding["missing"]])`, `type(finding["missing"])`, `type(finding["captures"])`, `string(finding["match_start_idx"])`,
+	`let v = finding["missing"]; v == nil ? "nil" : "set"`, `containsAny(finding["missing"], ["", "q"])`, `containsAny(finding["secret"], ["", "q"])`, `let raw = finding["fragment_raw"]; raw[max(finding["match_start_idx"] - 300, 0):min(finding["match_end_idx"] + 300, len(raw))]`,
+}
+
+func TestExportBloodFixtures(t *testing.T) {
+	dir := os.Getenv("BL_FIXTURE_DIR")
+	if dir == "" {
+		t.Skip("BL_FIXTURE_DIR not set")
+	}
+	raw, err := os.ReadFile("../../config/betterleaks.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Prefilter string `toml:"prefilter"`
+		Filter    string `toml:"filter"`
+		Rules     []struct {
+			ID     string `toml:"id"`
+			Filter string `toml:"filter"`
+		} `toml:"rules"`
+	}
+	if err := toml.Unmarshal(raw, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	var programs []fxProgram
+	index := map[string]int{}
+	add := func(kind, id, src string) {
+		key := kind + "\x00" + src
+		if i, ok := index[key]; ok {
+			programs[i].Rules = append(programs[i].Rules, id)
+			return
+		}
+		index[key] = len(programs)
+		programs = append(programs, fxProgram{ID: fmt.Sprintf("p%02d", len(programs)), Kind: kind, Src: src, Rules: []string{id}})
+	}
+	add("prefilter", "GLOBAL", cfg.Prefilter)
+	add("filter", "GLOBAL", cfg.Filter)
+	total := 2
+	for _, r := range cfg.Rules {
+		if r.Filter != "" {
+			add("filter", r.ID, r.Filter)
+			total++
+		}
+	}
+	t.Logf("programs: %d total, %d unique", total, len(programs))
+
+	counter, err := tokenizer.Default()
+	if err != nil {
+		t.Fatal(err)
+	}
+	samples := fxSamples()
+	for i := range samples {
+		secret := samples[i].Strs["secret"]
+		if _, ratio, ok := calculateTokenRatio(counter, secret); ok {
+			samples[i].TokenRatio = ratio
+		}
+		samples[i].TokenBits = fmt.Sprintf("%016x", math.Float64bits(samples[i].TokenRatio))
+		samples[i].FailsTE = failsTokenEfficiency(counter, secret)
+	}
+
+	rt := NewLocal(nil)
+	rt.SetTokenCounterProvider(func() *tokenizer.Counter { return counter })
+	results := make([][]string, len(programs))
+	for pi, p := range programs {
+		row := make([]string, len(samples))
+		var prg Program
+		var cerr error
+		if p.Kind == "prefilter" {
+			prg, cerr = rt.CompilePrefilter(p.Src)
+		} else {
+			prg, cerr = rt.CompileFilter(p.Src, counter)
+		}
+		if cerr != nil {
+			t.Fatalf("compile %s: %v", p.ID, cerr)
+		}
+		for si, s := range samples {
+			attrs := s.attrMap()
+			var skip bool
+			var err error
+			if p.Kind == "prefilter" {
+				skip, err = rt.EvalPrefilter(prg, attrs)
+			} else {
+				skip, err = rt.EvalFilter(prg, s.findingMap(), attrs)
+			}
+			row[si] = outcome(skip, err, attrs)
+		}
+		results[pi] = row
+	}
+
+	// Semantic expressions, evaluated against sample "captures".
+	semSample := samples[0]
+	for _, s := range samples {
+		if s.Name == "captures" {
+			semSample = s
+		}
+	}
+	e := &rt.runtime
+	semResults := make([]string, len(semanticExprs))
+	for i, src := range semanticExprs {
+		attrs := semSample.attrMap()
+		b := e.filterBindings(counter, semSample.findingMap(), attrs)
+		prg, err := expr.Compile(src, expr.Env(compileEnv(e.filterBindings(counter, emptyFilterFinding, emptyStringMap))))
+		if err != nil {
+			semResults[i] = "C"
+			continue
+		}
+		v, err := expr.Run(prg, b)
+		if err != nil {
+			semResults[i] = "E"
+			continue
+		}
+		semResults[i] = canon(v)
+	}
+
+	// Regex parity: every pattern used by matchesAny/findMatch/matches.
+	type rxPattern struct {
+		Src  string `json:"src"`
+		Find bool   `json:"find"`
+	}
+	var patterns []rxPattern
+	seen := map[string]int{}
+	addPat := func(src string, find bool) {
+		if i, ok := seen[src]; ok {
+			if find {
+				patterns[i].Find = true
+			}
+			return
+		}
+		seen[src] = len(patterns)
+		patterns = append(patterns, rxPattern{Src: src, Find: find})
+	}
+	for _, p := range programs {
+		tree, err := parser.Parse(p.Src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Find(tree.Node, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.CallNode:
+				if id, ok := x.Callee.(*ast.IdentifierNode); ok && len(x.Arguments) == 2 {
+					switch id.Value {
+					case "matchesAny":
+						if arr, ok := x.Arguments[1].(*ast.ArrayNode); ok {
+							for _, el := range arr.Nodes {
+								if s, ok := el.(*ast.StringNode); ok {
+									addPat(s.Value, false)
+								}
+							}
+						}
+					case "findMatch":
+						if s, ok := x.Arguments[1].(*ast.StringNode); ok {
+							addPat(s.Value, true)
+						}
+					}
+				}
+			case *ast.BinaryNode:
+				if x.Operator == "matches" {
+					if s, ok := x.Right.(*ast.StringNode); ok {
+						addPat(s.Value, false)
+					}
+				}
+			}
+			return false
+		})
+	}
+	hayset := map[string]bool{}
+	var hays []string
+	addHay := func(h string) {
+		if !hayset[h] {
+			hayset[h] = true
+			hays = append(hays, h)
+		}
+	}
+	for _, s := range samples {
+		for _, k := range []string{"secret", "match", "line"} {
+			addHay(s.Strs[k])
+		}
+		for _, v := range s.Attrs {
+			addHay(v)
+		}
+		if raw := s.Strs["fragment_raw"]; raw != "" {
+			ms, me := s.Ints["match_start_idx"], s.Ints["match_end_idx"]
+			addHay(raw[max(ms-150, 0):ms])
+			addHay(raw[max(ms-50, 0):ms])
+			addHay(raw[max(ms-300, 0):min(me+300, len(raw))])
+		}
+	}
+	extra := []string{
+		"", "true", "FALSE", "null", "aaaa", "****", "....", "$1", "${12}", "$HOME", "${HOME}", "{{ .Values.x }}", "${{ secrets.TOKEN }}", "%PATH%", "%s", "%+d", "{12}", "@VAR@",
+		"/Users/Bob/x y", "/etc/passwd", "/tmp/a b", "AKIAIOSFODNN7EXAMPLE", "hello world", "key\nvalue", "a\r\nb", "\u212a", "ſ", "éfooé", "x\xffy", "\xff", "abc\x00def",
+		"gitleaks.toml", "img/a.JPG", "fonts/x.woff2", "go.sum", "vendor/modules.txt", "a/node_modules/b", "package-lock.json", "jquery-3.1.min.js", "lib/python3.11/site-packages/x",
+		"foo-1.2.dist-info/METADATA", "venv/lib/python3.9/x", "docs/readme.md", "src/test_x.py", "x.example", "main.go", "app.py", "  password = foo", "# password = x", "// comment",
+		"password = \"\"", "password: ${PW}", "password => $pw", "passwd: config.db.password", "user = $USER", "username = nil", "email: admin@example.com",
+		"<password>x</password>", "{\"password\": {\"type\": \"string\"", "mongodb://user:pass@host", "postgres://foo:bar@example.com:5432", "redis://a:b@localhost",
+		"AES-256-GCM", "AES/CBC/PKCS5Padding", "TLS_AES_128_GCM_SHA256", "$2a$10$abcdefghijklmnopqrstuv", "{SSHA}abc", "ENC[AES256_GCM,data:x]", "vault:v1:abcdefghij",
+		"string", "^5.2.2", "1.0.0-beta+exp", "(.*)", "(?:[a-z]+)", "--password", "md50123456789abcdef0123456789abcdef", "15ms", "1h30m", "μs",
+		"client_id = 1", "client-secret: x", "github.com/login/oauth/x", "gh_client_id", "my-github-app-key", "kind: x\n---\ndata: y",
+		"pk_test_abcdefghijklmnopqrstuvwx", "sbp_0123456789", "s.AbCdEfGhIjKlMnOpQrStUvWx", "mdb_sa_sk_"+"0123456789012345678901234567890123456789",
+		"AIzaSyabcdefghijklmnopqrstuvwxyz1234567", "Database.refactorlog", "verification-metadata.xml", "0123abcd", "ABCDEF", "Iv1.1234567890abcdef",
+		"{\"u\":\"x\",\"a\":\"abc\"}", "{\"u\":\"x\" , \"a\" : \"abc\" }", "dev.user@example.com:0123abcd-4567-89ab-cdef-0123456789ab",
+		"my-db-vector.upstash.io", "MONKEY", "monkey", "Donkey", "keyboard", "api_version", "accessor", "secret_name", "public_key", "csrf_token", "my_service_token",
+		"<code>", "key. For example: <code>", "etag public ", "version 2 public\t", "LICENSE = \"MIT\"", "SRC_URI = \"abc\"", "import { a } from 'b'", "--mount=type=secret,id=x",
+	}
+	for _, h := range extra {
+		addHay(h)
+	}
+	matchRows := make([]string, len(patterns))
+	findRows := make([][]string, len(patterns))
+	for i := range findRows {
+		findRows[i] = []string{}
+	}
+	for pi, p := range patterns {
+		re, err := regexp.Compile(p.Src)
+		if err != nil {
+			matchRows[pi] = "E"
+			continue
+		}
+		var sb strings.Builder
+		for _, h := range hays {
+			if re.MatchString(h) {
+				sb.WriteByte('1')
+			} else {
+				sb.WriteByte('0')
+			}
+		}
+		matchRows[pi] = sb.String()
+		if p.Find {
+			row := make([]string, len(hays))
+			for hi, h := range hays {
+				loc := re.FindStringIndex(h)
+				if loc == nil {
+					row[hi] = "-"
+				} else {
+					row[hi] = fmt.Sprintf("%d:%d", loc[0], loc[1])
+				}
+			}
+			findRows[pi] = row
+		}
+	}
+	hexHays := make([]string, len(hays))
+	for i, h := range hays {
+		hexHays[i] = hex.EncodeToString([]byte(h))
+	}
+
+	write := func(name string, v any) {
+		data, err := json.MarshalIndent(v, "", " ")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type kv struct {
+		K string `json:"k"`
+		V string `json:"v"`
+		T string `json:"t"`
+		I int    `json:"i"`
+	}
+	type outSample struct {
+		Name       string `json:"name"`
+		NilFinding bool   `json:"nil_finding"`
+		NilAttrs   bool   `json:"nil_attrs"`
+		Fields     []kv   `json:"fields"`
+		Captures   []kv   `json:"captures"`
+		Attrs      []kv   `json:"attrs"`
+		TokenBits  string `json:"token_ratio_bits"`
+		FailsTE    bool   `json:"fails_token_efficiency"`
+	}
+	sorted := func(m map[string]string) []kv {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		out := []kv{}
+		for _, k := range keys {
+			out = append(out, kv{K: k, V: m[k]})
+		}
+		return out
+	}
+	var outs []outSample
+	for _, s := range samples {
+		o := outSample{Name: s.Name, NilFinding: s.NilFinding, NilAttrs: s.NilAttrs, Captures: sorted(s.Captures), Attrs: sorted(s.Attrs), TokenBits: s.TokenBits, FailsTE: s.FailsTE, Fields: []kv{}}
+		for _, k := range s.Keys {
+			if v, ok := s.Strs[k]; ok {
+				o.Fields = append(o.Fields, kv{K: k, V: v, T: "s"})
+			} else if v, ok := s.Ints[k]; ok {
+				o.Fields = append(o.Fields, kv{K: k, I: v, T: "i"})
+			} else if k == "captures" {
+				o.Fields = append(o.Fields, kv{K: k, T: "c"})
+			}
+		}
+		outs = append(outs, o)
+	}
+	type outResult struct {
+		Program string   `json:"program"`
+		Row     []string `json:"row"`
+	}
+	var rows []outResult
+	for i, p := range programs {
+		rows = append(rows, outResult{Program: p.ID, Row: results[i]})
+	}
+	write("filters.json", map[string]any{
+		"expr_version": "github.com/expr-lang/expr v1.17.8",
+		"programs":     programs,
+		"samples":      outs,
+		"results":      rows,
+	})
+	write("semantics.json", map[string]any{
+		"sample":  semSample.Name,
+		"exprs":   semanticExprs,
+		"results": semResults,
+	})
+	ents := make([]string, len(hays))
+	for i, h := range hays {
+		ents[i] = fmt.Sprintf("%016x", math.Float64bits(ShannonEntropy(h)))
+	}
+	write("regex.json", map[string]any{
+		"entropies": ents,
+		"patterns":  patterns,
+		"haystacks": hexHays,
+		"matches":   matchRows,
+		"finds":     findRows,
+	})
+}

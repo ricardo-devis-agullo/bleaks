@@ -1,0 +1,276 @@
+namespace bleaks.cli
+
+// betterleaks' console logger (`internal/logging/console.go`): `3:04PM LVL message key=value`,
+// on stderr, colored unless `--no-color` or `$NO_COLOR`. Levels follow slog: trace -8, debug -4,
+// info 0, warn 4, error 8, fatal 12.
+
+pub const TRACE: i64 = -8
+pub const DEBUG: i64 = -4
+pub const INFO: i64 = 0
+pub const WARN: i64 = 4
+pub const ERROR: i64 = 8
+pub const FATAL: i64 = 12
+
+@derive(Copy)
+pub struct Logger {
+    pub level: i64 = INFO
+    pub color: bool = true
+}
+
+/// One attribute: its key and its value already formatted (`quote` for strings).
+pub struct Attr {
+    pub key: str
+    pub value: str
+}
+
+/// `initLog`'s level names; an unknown name is info (the caller warns).
+pub fn level_from_name(name: str) -> Option<i64> {
+    match bleaks.config.ascii_lower(name) {
+        "trace" => .Some(TRACE),
+        "debug" => .Some(DEBUG),
+        "info" => .Some(INFO),
+        "warn" => .Some(WARN),
+        "err" => .Some(ERROR),
+        "error" => .Some(ERROR),
+        "fatal" => .Some(FATAL),
+        _ => .None,
+    }
+}
+
+priv fn short_level(level: i64) -> str {
+    if level < DEBUG { "TRC" } else if level < INFO { "DBG" } else if level < WARN { "INF" } else if level < ERROR { "WRN" } else if level < FATAL { "ERR" } else { "FTL" }
+}
+
+priv fn level_color(level: i64) -> u64 {
+    if level < DEBUG { 34 } else if level < INFO { 0 } else if level < WARN { 32 } else if level < ERROR { 33 } else { 31 }
+}
+
+priv fn colorize(mut out: str, value: str, color: u64, bold: bool, enabled: bool) {
+    if !enabled || (!bold && color == 0) {
+        out.push(value)
+        return
+    }
+    out.push("\x1b[")
+    if bold {
+        out.push("1")
+        if color != 0 {
+            out.push(";")
+        }
+    }
+    if color != 0 {
+        std.text.push_u64(mut out, color)
+    }
+    out.push("m")
+    out.push(value)
+    out.push("\x1b[0m")
+}
+
+/// `quoteValue`: printable ASCII without spaces, quotes or backslashes stays bare; anything else
+/// is Go-quoted.
+pub fn quote(value: str) -> str {
+    let b: [u8] = value
+    for c in b {
+        if c < 0x20 || c > 0x7e || c == ' ' || c == '\\' || c == '"' {
+            let out = std.bytes.Bytes.new()
+            out.push_byte('"')
+            bleaks.report.v2.push_go_quoted(mut out, b)
+            out.push_byte('"')
+            return out.to_str() ?? value.clone()
+        }
+    }
+    value.clone()
+}
+
+pub fn Logger.enabled(l: Logger, level: i64) -> bool { level >= l.level }
+
+/// Write one record. Attributes are written sorted by key, `error` first.
+pub fn Logger.log(l: Logger, level: i64, msg: str, attrs: Vec<Attr>) needs { std.sys.Stdio, std.sys.Clock } {
+    if level < l.level {
+        return
+    }
+    let line = ""
+    colorize(mut line, kitchen_time(), 90, false, l.color)
+    line.push(" ")
+    colorize(mut line, short_level(level), level_color(level), false, l.color)
+    if !msg.is_empty() {
+        line.push(" ")
+        colorize(mut line, msg, 0, level >= INFO, l.color)
+    }
+    let order: Vec<u64> = []
+    for i in 0..attrs.len() {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let ka = attrs[a].key
+        let kb = attrs[b].key
+        if ka == "error" && kb != "error" { Ordering.Less }
+        else if kb == "error" && ka != "error" { Ordering.Greater }
+        else { bleaks.report.v2.bytes_cmp(ka, kb) }
+    }
+    for i in order {
+        let a = attrs[i]
+        line.push(" ")
+        colorize(mut line, "${a.key}=", 36, false, l.color)
+        if a.key == "error" {
+            colorize(mut line, a.value, 31, true, l.color)
+        } else {
+            line.push(a.value)
+        }
+    }
+    line.push("\n")
+    std.sys.Stdio.write_err_bytes(line) catch { _ => {} }
+}
+
+pub fn Logger.info(l: Logger, msg: str) needs { std.sys.Stdio, std.sys.Clock } { l.log(INFO, msg, []) }
+pub fn Logger.warn(l: Logger, msg: str) needs { std.sys.Stdio, std.sys.Clock } { l.log(WARN, msg, []) }
+pub fn Logger.debug(l: Logger, msg: str) needs { std.sys.Stdio, std.sys.Clock } { l.log(DEBUG, msg, []) }
+
+/// `logger.Error(msg, "error", err)`.
+pub fn Logger.error(l: Logger, msg: str, err: str) needs { std.sys.Stdio, std.sys.Clock } {
+    l.log(ERROR, msg, [Attr { key: "error", value: quote(err) }])
+}
+
+/// `runtime.fatal(msg, "error", err)`; the caller exits 1. An empty `err` logs no attribute.
+pub fn Logger.fatal(l: Logger, msg: str, err: str) needs { std.sys.Stdio, std.sys.Clock } {
+    if err.is_empty() {
+        l.log(FATAL, msg, [])
+    } else {
+        l.log(FATAL, msg, [Attr { key: "error", value: quote(err) }])
+    }
+}
+
+/// Go's `time.Kitchen` (`3:04PM`) of the local wall clock.
+priv fn kitchen_time() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let offset = std.sys.Clock.zone_offset(now) ?? 0
+    let secs = floor_div(now.ns, 1_000_000_000) + offset
+    let day_secs = secs - floor_div(secs, 86400) * 86400
+    let hour = day_secs / 3600
+    let minute = (day_secs % 3600) / 60
+    let h12 = if hour % 12 == 0 { 12 } else { hour % 12 }
+    let out = ""
+    std.text.push_i64(mut out, h12)
+    out.push(":")
+    if minute < 10 {
+        out.push("0")
+    }
+    std.text.push_i64(mut out, minute)
+    out.push(if hour < 12 { "AM" } else { "PM" })
+    out
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+/// `bytesConvert`: `78 bytes`, `1.43 KB`, `12.5 MB`, `0` (decimal units, `%.2f` with `.00` cut).
+pub fn bytes_text(n: u64) -> str {
+    if n == 0 {
+        return "0"
+    }
+    let (value, unit) = if n >= 1_000_000_000 {
+        (n.to_f64() / 1e9, "GB")
+    } else if n >= 1_000_000 {
+        (n.to_f64() / 1e6, "MB")
+    } else if n >= 1000 {
+        (n.to_f64() / 1e3, "KB")
+    } else {
+        (n.to_f64(), "bytes")
+    }
+    let text = std.text.fmt_f64_fixed_ties_even(value, 2)
+    if text.ends_with(".00") {
+        text = text[0..text.len() - 3].clone()
+    }
+    "$text $unit"
+}
+
+/// `FormatDuration`: round to three significant digits of the largest power-of-ten second scale
+/// below `ns`, then Go's `Duration.String`.
+pub fn duration_text(ns: u64) -> str {
+    let scale: u64 = 100_000_000_000
+    while scale > ns && scale > 1 {
+        scale /= 10
+    }
+    let unit = scale / 100
+    let d = if unit <= 1 { ns } else { (ns + unit / 2) / unit * unit }
+    go_duration(d)
+}
+
+/// Go `time.Duration.String` for a non-negative duration.
+pub fn go_duration(d: u64) -> str {
+    if d == 0 {
+        return "0s"
+    }
+    if d < 1000 {
+        return "${d}ns"
+    }
+    if d < 1_000_000 {
+        return "${frac(d, 1000)}µs"
+    }
+    if d < 1_000_000_000 {
+        return "${frac(d, 1_000_000)}ms"
+    }
+    let total_s = d / 1_000_000_000
+    let nanos = d % 1_000_000_000
+    let h = total_s / 3600
+    let m = (total_s % 3600) / 60
+    let s = total_s % 60
+    let out = ""
+    if h > 0 {
+        out.push("${h}h")
+    }
+    if h > 0 || m > 0 {
+        out.push("${m}m")
+    }
+    out.push("$s")
+    if nanos > 0 {
+        let f = "${nanos + 1_000_000_000}"
+        let digits = f[1..f.len()].clone()
+        while digits.ends_with("0") {
+            digits = digits[0..digits.len() - 1].clone()
+        }
+        out.push(".")
+        out.push(digits)
+    }
+    out.push("s")
+    out
+}
+
+/// `v / unit` with its fraction, trailing zeros removed.
+priv fn frac(v: u64, unit: u64) -> str {
+    let whole = v / unit
+    let rest = v % unit
+    if rest == 0 {
+        return "$whole"
+    }
+    let width = "$unit".len() - 1
+    let f = "${rest + unit}"
+    let digits = f[1..1 + width].clone()
+    while digits.ends_with("0") {
+        digits = digits[0..digits.len() - 1].clone()
+    }
+    "$whole.$digits"
+}
+
+test "durations format like Go" {
+    assert duration_text(70_312_345) == "70.3ms"
+    assert duration_text(155_000_000) == "155ms"
+    assert duration_text(1_234_567_890) == "1.23s"
+    assert duration_text(7_390_000) == "7.39ms"
+    assert duration_text(125_000_000_000) == "2m5s"
+    assert go_duration(1500) == "1.5µs"
+}
+
+test "byte counts format like bytesConvert" {
+    assert bytes_text(0) == "0"
+    assert bytes_text(78) == "78 bytes"
+    assert bytes_text(1435) == "1.44 KB" || bytes_text(1435) == "1.43 KB"
+    assert bytes_text(2_000_000) == "2 MB"
+}
+
+test "log values are quoted only when needed" {
+    assert quote("abc") == "abc"
+    assert quote("a b") == "\"a b\""
+    assert quote("lstat x: no such file") == "\"lstat x: no such file\""
+}

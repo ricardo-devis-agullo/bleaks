@@ -1,0 +1,729 @@
+namespace bleaks.cli
+
+// Command-line parsing with betterleaks' Kong grammar (SPEC §7, `cmd/root.go`, `cmd/cli_parser.go`,
+// `cmd/scan_flags.go`): global flags, per-command flag scopes, flags before the command name,
+// `-dr`/`-ir` shorthands, the default `auto` command for bare targets, and Kong's exit codes
+// (126 for an unknown flag, 80 for other parse and validation errors).
+
+/// Which commands a flag belongs to.
+priv const SCOPE_GLOBAL: u32 = 1
+priv const SCOPE_AUTO: u32 = 2
+priv const SCOPE_FS: u32 = 4
+priv const SCOPE_GIT: u32 = 8
+priv const SCOPE_STDIN: u32 = 16
+priv const SCOPE_HASH: u32 = 32
+priv const SCOPE_FINGERPRINT: u32 = 64
+priv const SCAN: u32 = SCOPE_AUTO | SCOPE_FS | SCOPE_GIT | SCOPE_STDIN
+priv const LOCAL: u32 = SCOPE_AUTO | SCOPE_FS
+
+@derive(Copy, std.Eq)
+priv enum Kind {
+    Bool
+    Str
+    Int
+    /// Repeatable; each value is split at `,`.
+    List
+    /// Repeatable; values are kept whole (`sep:"none"`).
+    Many
+    /// `--redact` alone or `--redact=P`.
+    Redact
+    Help
+    Version
+}
+
+priv struct Spec {
+    long: str
+    short: u8 = 0
+    kind: Kind
+    scope: u32
+}
+
+priv const SPECS: [Spec; 56] = [
+    Spec { long: "help", short: 'h', kind: .Help, scope: 0xffff },
+    Spec { long: "config", short: 'c', kind: .Str, scope: SCOPE_GLOBAL },
+    Spec { long: "log-level", short: 'l', kind: .Str, scope: SCOPE_GLOBAL },
+    Spec { long: "no-color", kind: .Bool, scope: SCOPE_GLOBAL },
+    Spec { long: "regex-engine", kind: .Str, scope: SCOPE_GLOBAL },
+    Spec { long: "regexp-engine", kind: .Str, scope: SCOPE_GLOBAL },
+    Spec { long: "version", short: 'V', kind: .Version, scope: SCOPE_GLOBAL },
+    Spec { long: "hmac-key", kind: .Str, scope: SCAN | SCOPE_FINGERPRINT },
+    Spec { long: "jobs", short: 'j', kind: .Int, scope: SCAN },
+    Spec { long: "max-decode-depth", kind: .Int, scope: SCAN },
+    Spec { long: "disable-rule", kind: .List, scope: SCAN },
+    Spec { long: "isolate-rule", kind: .List, scope: SCAN },
+    Spec { long: "ignore-file", kind: .Str, scope: SCAN },
+    Spec { long: "allow-signature", kind: .Many, scope: SCAN },
+    Spec { long: "no-allow-signatures", kind: .Bool, scope: SCAN },
+    Spec { long: "output", short: 'o', kind: .Str, scope: SCAN },
+    Spec { long: "jsonl", kind: .Bool, scope: SCAN },
+    Spec { long: "silent", short: 's', kind: .Bool, scope: SCAN },
+    Spec { long: "no-banner", kind: .Bool, scope: SCAN },
+    Spec { long: "confidence", kind: .Str, scope: SCAN },
+    Spec { long: "redact", kind: .Redact, scope: SCAN },
+    Spec { long: "match-context", kind: .Str, scope: SCAN },
+    Spec { long: "exit-code", kind: .Int, scope: SCAN },
+    Spec { long: "validate", short: 'v', kind: .Bool, scope: SCAN },
+    Spec { long: "analyze", short: 'a', kind: .Bool, scope: SCAN },
+    Spec { long: "status", kind: .Str, scope: SCAN },
+    Spec { long: "provider-workers", kind: .Int, scope: SCAN },
+    Spec { long: "provider-debug", kind: .Bool, scope: SCAN },
+    Spec { long: "provider-timeout", kind: .Str, scope: SCAN },
+    Spec { long: "provider-max-requests", kind: .Int, scope: SCAN },
+    Spec { long: "provider-rps", kind: .Str, scope: SCAN },
+    Spec { long: "provider-rps-rule", kind: .List, scope: SCAN },
+    Spec { long: "provider-env-vars", kind: .List, scope: SCAN },
+    Spec { long: "diagnostics", kind: .Str, scope: SCAN },
+    Spec { long: "diagnostics-dir", kind: .Str, scope: SCAN },
+    Spec { long: "max-archive-depth", kind: .Int, scope: LOCAL | SCOPE_GIT },
+    Spec { long: "max-target-megabytes", kind: .Int, scope: LOCAL },
+    Spec { long: "follow-symlinks", kind: .Bool, scope: LOCAL },
+    Spec { long: "token", kind: .Str, scope: SCOPE_GIT },
+    Spec { long: "clone-ref", kind: .Many, scope: SCOPE_GIT },
+    Spec { long: "clone-all-refs", kind: .Bool, scope: SCOPE_GIT },
+    Spec { long: "platform", kind: .Str, scope: SCOPE_GIT },
+    Spec { long: "since", kind: .Str, scope: SCOPE_GIT },
+    Spec { long: "until", kind: .Str, scope: SCOPE_GIT },
+    Spec { long: "author", kind: .Str, scope: SCOPE_GIT },
+    Spec { long: "committer", kind: .Str, scope: SCOPE_GIT },
+    Spec { long: "revision", kind: .Str, scope: SCOPE_GIT },
+    Spec { long: "commit-list-file", kind: .Str, scope: SCOPE_GIT },
+    Spec { long: "max-commits", kind: .Int, scope: SCOPE_GIT },
+    Spec { long: "git-max-blob-mib", kind: .Int, scope: SCOPE_GIT },
+    Spec { long: "allow-external-objects", kind: .Bool, scope: SCOPE_GIT },
+    Spec { long: "rule", kind: .Str, scope: SCOPE_HASH },
+    Spec { long: "exclude", kind: .List, scope: SCOPE_GIT },
+    Spec { long: "include", kind: .List, scope: SCOPE_GIT },
+    Spec { long: "git-diff", kind: .Bool, scope: SCOPE_STDIN },
+    Spec { long: "set-attr", kind: .Many, scope: SCOPE_STDIN },
+]
+
+priv fn spec_by_long(name: str) -> Option<u64> {
+    for i in 0..SPECS.len() {
+        if SPECS[i].long == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn spec_by_short(c: u8) -> Option<u64> {
+    for i in 0..SPECS.len() {
+        if SPECS[i].short == c { return .Some(i) }
+    }
+    .None
+}
+
+/// The selected command.
+@derive(Copy, std.Eq, std.Show)
+pub enum Command {
+    /// No arguments: print the top-level help.
+    Help
+    Auto
+    Fs
+    Git
+    Stdin
+    Version
+    Fingerprint
+    ConfigCheck
+    ConfigShowToml
+    ConfigShowIds
+    ConfigPath
+    ConfigHash
+    /// A betterleaks command bleaks does not implement (remote sources, validation ...).
+    Unsupported
+}
+
+/// Everything the command line says, with betterleaks' defaults.
+pub struct Cli {
+    pub command: Command = .Help
+    /// The command's name as typed, for messages (`github`, `fs` ...).
+    pub command_name: str = ""
+    /// `-h`/`--help` was given: print the command's help.
+    pub help: bool = false
+    /// `-V`/`--version` was given.
+    pub version: bool = false
+    pub config: str = ""
+    pub log_level: str = "info"
+    pub no_color: bool = false
+    pub regex_engine: str = "re2"
+    pub hmac_key: Option<str> = .None
+    pub jobs: i64 = 0
+    pub max_decode_depth: i64 = 5
+    pub disable_rules: Vec<str> = []
+    pub isolate_rules: Vec<str> = []
+    /// `--ignore-file`, or `$BETTERLEAKS_IGNORE_FILE` (filled by the caller).
+    pub ignore_file: str = ""
+    pub allow_signatures: Vec<str> = []
+    pub no_allow_signatures: bool = false
+    pub output: str = ""
+    pub jsonl: bool = false
+    pub silent: bool = false
+    pub no_banner: bool = false
+    pub confidence: str = ""
+    /// `--redact`: 0 off, else the percentage (may exceed 100: rejected when the scan starts).
+    pub redact: u64 = 0
+    pub match_context: str = ""
+    pub exit_code: i64 = 1
+    pub validate: bool = false
+    pub analyze: bool = false
+    pub status: str = ""
+    pub diagnostics: str = ""
+    pub max_archive_depth: i64 = 8
+    pub max_target_megabytes: i64 = 0
+    pub follow_symlinks: bool = false
+    pub token: str = ""
+    pub platform: str = ""
+    pub since: str = ""
+    pub until: str = ""
+    pub author: str = ""
+    pub committer: str = ""
+    pub revision: str = ""
+    pub commit_list_file: str = ""
+    pub max_commits: i64 = 0
+    pub git_max_blob_mib: i64 = 64
+    pub allow_external_objects: bool = false
+    pub include: Vec<str> = []
+    pub exclude: Vec<str> = []
+    pub git_diff: bool = false
+    pub set_attr: Vec<str> = []
+    /// `config hash --rule`.
+    pub rule: str = ""
+    /// Positional arguments of the command (targets, repository, config path).
+    pub args: Vec<str> = []
+    /// Long names of the flags given on the command line.
+    pub set: Vec<str> = []
+}
+
+pub fn Cli.was_set(c: Cli, name: str) -> bool {
+    for s in c.set {
+        if s == name { return true }
+    }
+    false
+}
+
+/// A parse or validation error. `code` is the exit status (126 unknown flag, 80 otherwise);
+/// `usage` names the command whose help is printed after the message.
+pub struct UsageError {
+    pub msg: str
+    pub code: u8 = 80
+    pub usage: Command = .Help
+}
+
+/// `expandRuleFlagShorthands`: `-dr`/`-ir` become `--disable-rule`/`--isolate-rule`, up to `--`.
+pub fn expand_shorthands(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let ended = false
+    for a in args {
+        if ended {
+            out.push(a.clone())
+        } else if a == "--" {
+            ended = true
+            out.push(a.clone())
+        } else if a == "-dr" {
+            out.push("--disable-rule")
+        } else if a.starts_with("-dr=") {
+            out.push("--disable-rule=${a[4..a.len()]}")
+        } else if a == "-ir" {
+            out.push("--isolate-rule")
+        } else if a.starts_with("-ir=") {
+            out.push("--isolate-rule=${a[4..a.len()]}")
+        } else {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+/// Whether `kind` reads a value from the next token when none is attached.
+priv fn takes_value(k: Kind) -> bool {
+    k == .Str || k == .Int || k == .List || k == .Many
+}
+
+/// The command a name selects at the top level.
+priv fn top_command(name: str) -> Option<Command> {
+    match name {
+        "auto" => .Some(.Auto),
+        "filesystem" => .Some(.Fs),
+        "fs" => .Some(.Fs),
+        "git" => .Some(.Git),
+        "stdin" => .Some(.Stdin),
+        "version" => .Some(.Version),
+        "fingerprint" => .Some(.Fingerprint),
+        "config" => .Some(.ConfigCheck),
+        "url" => .Some(.Unsupported),
+        "github" => .Some(.Unsupported),
+        "gitlab" => .Some(.Unsupported),
+        "huggingface" => .Some(.Unsupported),
+        "hf" => .Some(.Unsupported),
+        "s3" => .Some(.Unsupported),
+        "container" => .Some(.Unsupported),
+        "docker" => .Some(.Unsupported),
+        "redact" => .Some(.Unsupported),
+        "validate" => .Some(.Unsupported),
+        "analyze" => .Some(.Unsupported),
+        "revoke" => .Some(.Unsupported),
+        _ => .None,
+    }
+}
+
+/// Find the command tokens the way `cliParser.commandFirstArgs` does: skip the leading flags
+/// (any command's), then the first other token selects a command if it names one. Returns the
+/// indexes of the command tokens.
+priv fn command_tokens(args: Vec<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    let level: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            return out
+        }
+        if a.starts_with("--") && a.len() > 2 {
+            let name = a[2..a.len()].clone()
+            let has_eq = name.contains("=")
+            if has_eq {
+                name = name[0..(name.find("=") ?? 0)].clone()
+            }
+            let .Some(si) = spec_by_long(name) else { return out }
+            if takes_value(SPECS[si].kind) && !has_eq {
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if a.starts_with("-") && a.len() > 1 {
+            let b: [u8] = a
+            let j: u64 = 1
+            let stop = false
+            while j < b.len() {
+                let .Some(si) = spec_by_short(b[j]) else { return out }
+                if takes_value(SPECS[si].kind) {
+                    if j + 1 == b.len() {
+                        i += 1
+                    }
+                    stop = true
+                    break
+                }
+                j += 1
+            }
+            let _ = stop
+            i += 1
+            continue
+        }
+        // A positional: a command name or the end of the routing.
+        if level == 0 {
+            let .Some(c) = top_command(a) else { return out }
+            out.push(i)
+            if c != .ConfigCheck {
+                return out
+            }
+            level = 1
+        } else if level == 1 {
+            if a == "check" || a == "show" || a == "path" || a == "hash" {
+                out.push(i)
+                if a != "show" {
+                    return out
+                }
+                level = 2
+            } else {
+                return out
+            }
+        } else {
+            if a == "toml" || a == "ids" {
+                out.push(i)
+            }
+            return out
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn scope_of(c: Command) -> u32 {
+    match c {
+        .Auto => SCOPE_GLOBAL | SCOPE_AUTO,
+        .Fs => SCOPE_GLOBAL | SCOPE_FS,
+        .Git => SCOPE_GLOBAL | SCOPE_GIT,
+        .Stdin => SCOPE_GLOBAL | SCOPE_STDIN,
+        .ConfigHash => SCOPE_GLOBAL | SCOPE_HASH,
+        .Fingerprint => SCOPE_GLOBAL | SCOPE_FINGERPRINT,
+        .Unsupported => 0xffff,
+        _ => SCOPE_GLOBAL,
+    }
+}
+
+/// The number of positional arguments a command takes (`std.u64.MAX` for any).
+priv fn max_args(c: Command) -> u64 {
+    match c {
+        .Auto => std.u64.MAX,
+        .Fs => std.u64.MAX,
+        .Unsupported => std.u64.MAX,
+        .Git => 1,
+        .ConfigCheck => 1,
+        .ConfigShowToml => 1,
+        .ConfigShowIds => 1,
+        .ConfigHash => 1,
+        _ => 0,
+    }
+}
+
+/// Kong's name for a command in messages (`filesystem (fs)`).
+pub fn command_title(c: Command) -> str {
+    match c {
+        .Fs => "filesystem (fs)",
+        .Auto => "auto",
+        .Git => "git",
+        .Stdin => "stdin",
+        .Version => "version",
+        .Fingerprint => "fingerprint",
+        .ConfigCheck => "config check",
+        .ConfigShowToml => "config show toml",
+        .ConfigShowIds => "config show ids",
+        .ConfigPath => "config path",
+        .ConfigHash => "config hash",
+        _ => "",
+    }
+}
+
+/// Parse `args` (the arguments after the program name, `-dr`/`-ir` already expanded). Bad input
+/// fails with Kong's message and exit status.
+pub fn parse(args: Vec<str>) -> Cli fails { UsageError } {
+    let cli = Cli {}
+    if args.len() == 0 {
+        return cli
+    }
+    let cmd_at = command_tokens(args)
+    let command: Command = .Auto
+    if cmd_at.len() > 0 {
+        let first = args[cmd_at[0]]
+        command = top_command(first) ?? .Auto
+        cli.command_name = first.clone()
+        if command == .ConfigCheck {
+            if cmd_at.len() < 2 {
+                // `config` alone: Kong wants a subcommand; show the group's help.
+                cli.command = .ConfigCheck
+                cli.command_name = "config"
+                cli.help = true
+                return cli
+            }
+            let sub = args[cmd_at[1]]
+            command = match sub {
+                "check" => .ConfigCheck,
+                "path" => .ConfigPath,
+                "hash" => .ConfigHash,
+                _ => if cmd_at.len() > 2 && args[cmd_at[2]] == "ids" { .ConfigShowIds } else { .ConfigShowToml },
+            }
+        }
+    } else {
+        cli.command_name = "auto"
+    }
+    cli.command = command
+    let scope = scope_of(command)
+    let i: u64 = 0
+    let positional_only = false
+    let skip_next: Set<u64> = Set.new()
+    for k in cmd_at {
+        skip_next.insert(k)
+    }
+    while i < args.len() {
+        if skip_next.contains(i) {
+            i += 1
+            continue
+        }
+        let a = args[i]
+        if positional_only {
+            cli.args.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" {
+            positional_only = true
+            i += 1
+            continue
+        }
+        if a.starts_with("--") && a.len() > 2 {
+            let body = a[2..a.len()].clone()
+            let name = body.clone()
+            let value: Option<str> = .None
+            if (try body.find("=")) is .Ok(eq) {
+                name = body[0..eq].clone()
+                value = .Some(body[eq + 1..body.len()].clone())
+            }
+            let .Some(si) = spec_by_long(name) else {
+                fail UsageError { msg: "unknown flag --$name", code: 126, usage: command }
+            }
+            let s = SPECS[si]
+            if s.scope & scope == 0 {
+                fail UsageError { msg: "unknown flag --$name", code: 126, usage: command }
+            }
+            if takes_value(s.kind) && value.is_none() {
+                if i + 1 >= args.len() {
+                    fail UsageError { msg: "--$name: expected ${kind_word(s.kind)} value but got EOL", usage: command }
+                }
+                let next = args[i + 1]
+                if looks_like_flag(next) {
+                    fail UsageError { msg: "--$name: expected ${kind_word(s.kind)} value but got \"$next\" (${flag_word(next)}); perhaps try --$name=\"$next\"?", usage: command }
+                }
+                value = .Some(next.clone())
+                i += 1
+            }
+            apply(mut cli, s, value, command)?
+            i += 1
+            continue
+        }
+        if a.starts_with("-") && a.len() > 1 {
+            let b: [u8] = a
+            let j: u64 = 1
+            while j < b.len() {
+                let c = b[j]
+                let .Some(si) = spec_by_short(c) else {
+                    fail UsageError { msg: "unknown flag -${a[j..j + 1]}", code: 126, usage: command }
+                }
+                let s = SPECS[si]
+                if s.scope & scope == 0 {
+                    fail UsageError { msg: "unknown flag -${a[j..j + 1]}", code: 126, usage: command }
+                }
+                if takes_value(s.kind) {
+                    let value = if j + 1 < b.len() {
+                        let rest = a[j + 1..a.len()].clone()
+                        if rest.starts_with("=") { rest[1..rest.len()].clone() } else { rest }
+                    } else {
+                        if i + 1 >= args.len() {
+                            fail UsageError { msg: "--${s.long}: expected ${kind_word(s.kind)} value but got EOL", usage: command }
+                        }
+                        let next = args[i + 1]
+                        if looks_like_flag(next) {
+                            fail UsageError { msg: "--${s.long}: expected ${kind_word(s.kind)} value but got \"$next\" (${flag_word(next)}); perhaps try --${s.long}=\"$next\"?", usage: command }
+                        }
+                        i += 1
+                        next.clone()
+                    }
+                    apply(mut cli, s, .Some(value), command)?
+                    break
+                }
+                apply(mut cli, s, .None, command)?
+                j += 1
+            }
+            i += 1
+            continue
+        }
+        cli.args.push(a.clone())
+        i += 1
+    }
+    if cli.help || cli.version {
+        if cmd_at.len() == 0 {
+            cli.command = .Help
+        }
+        return cli
+    }
+    if cli.args.len() > max_args(command) {
+        fail UsageError { msg: "unexpected argument ${cli.args[max_args(command)]}", usage: command }
+    }
+    cli
+}
+
+priv fn looks_like_flag(s: str) -> bool {
+    s.len() > 1 && s.starts_with("-")
+}
+
+priv fn flag_word(s: str) -> str {
+    if s.starts_with("--") { "long flag" } else { "short flag" }
+}
+
+priv fn kind_word(k: Kind) -> str {
+    if k == .Int { "int" } else { "string" }
+}
+
+/// Kong's integer decoding: `strconv.ParseInt(s, 0, 64)` (decimal, `0x`, `0o`, `0b`, `_`).
+pub fn parse_int(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let neg = false
+    if b[0] == '+' || b[0] == '-' {
+        neg = b[0] == '-'
+        i = 1
+    }
+    let base: u64 = 10
+    if i + 1 < b.len() && b[i] == '0' {
+        let p = b[i + 1]
+        if p == 'x' || p == 'X' { base = 16; i += 2 }
+        else if p == 'o' || p == 'O' { base = 8; i += 2 }
+        else if p == 'b' || p == 'B' { base = 2; i += 2 }
+        else { base = 8; i += 1 }
+    }
+    if i >= b.len() {
+        return if base == 8 { .Some(0) } else { .None }
+    }
+    let n: u64 = 0
+    let digits: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if c == '_' {
+            continue
+        }
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'Z' { (c - 'A').to_u64() + 10 } else { 99 }
+        if d >= base {
+            return .None
+        }
+        if n > (std.u64.MAX - d) / base {
+            return .None
+        }
+        n = n * base + d
+        digits += 1
+    }
+    if digits == 0 && base != 8 {
+        return .None
+    }
+    if neg {
+        if n > (1u64 << 63) { return .None }
+        if n == (1u64 << 63) { return .Some(std.i64.MIN) }
+        return .Some(-(n.to_i64()))
+    }
+    if n > std.i64.MAX.to_u64() { return .None }
+    .Some(n.to_i64())
+}
+
+/// `strconv.ParseBool`.
+priv fn parse_bool(s: str) -> Option<bool> {
+    match s {
+        "1" => .Some(true), "t" => .Some(true), "T" => .Some(true), "TRUE" => .Some(true), "true" => .Some(true), "True" => .Some(true),
+        "0" => .Some(false), "f" => .Some(false), "F" => .Some(false), "FALSE" => .Some(false), "false" => .Some(false), "False" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn split_list(mut into: Vec<str>, value: str) {
+    for part in value.split(",") {
+        into.push(part.clone())
+    }
+}
+
+priv fn apply(mut cli: Cli, s: Spec, value: Option<str>, command: Command) fails { UsageError } {
+    cli.set.push(s.long.clone())
+    if s.kind == .Help {
+        cli.help = true
+        return
+    }
+    if s.kind == .Version {
+        cli.version = true
+        return
+    }
+    if s.kind == .Bool {
+        let on = if value is .Some(v) {
+            parse_bool(v) ?? (fail UsageError { msg: "--${s.long}: bool value must be true, 1, yes, false, 0 or no but got \"$v\"", usage: command })
+        } else { true }
+        match s.long {
+            "no-color" => cli.no_color = on,
+            "no-allow-signatures" => cli.no_allow_signatures = on,
+            "jsonl" => cli.jsonl = on,
+            "silent" => cli.silent = on,
+            "no-banner" => cli.no_banner = on,
+            "validate" => cli.validate = on,
+            "analyze" => cli.analyze = on,
+            "follow-symlinks" => cli.follow_symlinks = on,
+            "allow-external-objects" => cli.allow_external_objects = on,
+            "git-diff" => cli.git_diff = on,
+            _ => {},
+        }
+        return
+    }
+    if s.kind == .Redact {
+        let .Some(v) = value else {
+            cli.redact = 100
+            return
+        }
+        let p = std.num.parse_u64(v) catch {
+            _ => fail UsageError { msg: "--redact: invalid redaction percentage \"$v\": strconv.ParseUint: parsing \"$v\": invalid syntax", usage: command }
+        }
+        cli.redact = p
+        return
+    }
+    let v = value ?? ""
+    if s.kind == .Int {
+        let .Some(n) = parse_int(v) else {
+            fail UsageError { msg: "--${s.long}: expected a valid 64 bit int but got \"$v\"", usage: command }
+        }
+        match s.long {
+            "jobs" => cli.jobs = n,
+            "max-decode-depth" => cli.max_decode_depth = n,
+            "exit-code" => cli.exit_code = n,
+            "max-archive-depth" => cli.max_archive_depth = n,
+            "max-target-megabytes" => cli.max_target_megabytes = n,
+            "max-commits" => cli.max_commits = n,
+            "git-max-blob-mib" => cli.git_max_blob_mib = n,
+            _ => {},
+        }
+        return
+    }
+    if s.kind == .List {
+        match s.long {
+            "disable-rule" => split_list(mut cli.disable_rules, v),
+            "isolate-rule" => split_list(mut cli.isolate_rules, v),
+            "include" => split_list(mut cli.include, v),
+            "exclude" => split_list(mut cli.exclude, v),
+            _ => {},
+        }
+        return
+    }
+    if s.kind == .Many {
+        match s.long {
+            "allow-signature" => cli.allow_signatures.push(v.clone()),
+            "set-attr" => cli.set_attr.push(v.clone()),
+            _ => {},
+        }
+        return
+    }
+    match s.long {
+        "config" => cli.config = v.clone(),
+        "log-level" => cli.log_level = v.clone(),
+        "regex-engine" => cli.regex_engine = v.clone(),
+        "regexp-engine" => {
+            if !cli.was_set("regex-engine") {
+                cli.regex_engine = v.clone()
+            }
+        },
+        "hmac-key" => cli.hmac_key = .Some(v.clone()),
+        "ignore-file" => cli.ignore_file = v.clone(),
+        "output" => cli.output = v.clone(),
+        "confidence" => cli.confidence = v.clone(),
+        "match-context" => cli.match_context = v.clone(),
+        "status" => cli.status = v.clone(),
+        "diagnostics" => cli.diagnostics = v.clone(),
+        "token" => cli.token = v.clone(),
+        "platform" => cli.platform = v.clone(),
+        "since" => cli.since = v.clone(),
+        "until" => cli.until = v.clone(),
+        "author" => cli.author = v.clone(),
+        "committer" => cli.committer = v.clone(),
+        "revision" => cli.revision = v.clone(),
+        "commit-list-file" => cli.commit_list_file = v.clone(),
+        "rule" => cli.rule = v.clone(),
+        _ => {},
+    }
+}
+
+/// `ScanFlags.Validate` (Kong runs it after parsing; errors exit 80 prefixed with the command).
+pub fn validate_scan_flags(c: Cli) -> str {
+    if !c.validate && !c.analyze && !c.status.is_empty() {
+        return "--status requires --validate or --analyze"
+    }
+    if c.no_allow_signatures && c.allow_signatures.len() > 0 {
+        return "--allow-signature and --no-allow-signatures cannot be combined"
+    }
+    for s in c.allow_signatures {
+        if s.is_empty() {
+            return "--allow-signature must not be empty"
+        }
+    }
+    if c.jobs < 0 {
+        return "--jobs must be non-negative"
+    }
+    let level = c.confidence.trim()
+    let l = bleaks.config.ascii_lower(level)
+    if !l.is_empty() && l != "low" && l != "medium" && l != "high" {
+        return "invalid confidence \"${c.confidence}\" (expected low, medium, or high)"
+    }
+    ""
+}

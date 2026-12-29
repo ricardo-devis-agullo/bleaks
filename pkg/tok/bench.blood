@@ -1,0 +1,89 @@
+namespace tok
+
+// `blood bench`: one call per step on typical candidate secrets.
+
+priv const GITHUB_TOKEN: str = "ghp_aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5"
+priv const BASE64_KEY: str = "u3Jk9QxZ0bVt7LwRcY2mNa8PdE5sHfG1kT6vXq4WzBy0="
+priv const HEX_KEY: str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+priv const PLACEHOLDER: str = "this-is-a-long-readable-placeholder-value"
+priv const IDENTIFIER: str = "MIGRATE_HELM_2TO3"
+
+pub fn bench_count_github_token(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        acc += count_tokens(GITHUB_TOKEN)
+    }
+    acc
+}
+
+pub fn bench_count_base64(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        acc += count_tokens(BASE64_KEY)
+    }
+    acc
+}
+
+pub fn bench_count_hex(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        acc += count_tokens(HEX_KEY)
+    }
+    acc
+}
+
+pub fn bench_count_placeholder(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        acc += count_tokens(PLACEHOLDER)
+    }
+    acc
+}
+
+pub fn bench_fails_github_token(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if fails_token_efficiency(GITHUB_TOKEN) {
+            acc += 1
+        }
+    }
+    acc
+}
+
+pub fn bench_fails_base64(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if fails_token_efficiency(BASE64_KEY) {
+            acc += 1
+        }
+    }
+    acc
+}
+
+pub fn bench_fails_placeholder(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if fails_token_efficiency(PLACEHOLDER) {
+            acc += 1
+        }
+    }
+    acc
+}
+
+pub fn bench_fails_identifier(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        if fails_token_efficiency(IDENTIFIER) {
+            acc += 1
+        }
+    }
+    acc
+}
+
+pub fn bench_ratio_github_token(mut b: std.perf.Bencher) -> u64 {
+    let acc: u64 = 0
+    while b.step() {
+        acc += token_ratio(GITHUB_TOKEN).to_bits() & 1
+    }
+    acc
+}

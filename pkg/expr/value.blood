@@ -1,0 +1,357 @@
+namespace expr
+
+/// A program that Expr would refuse to compile (syntax, unknown name, bad literal).
+@derive(std.Show)
+pub struct CompileError {
+    pub msg: str
+    pub at: u64
+}
+
+/// A runtime failure. Expr reports these as `expr.Run` errors; betterleaks treats a filter
+/// that fails this way as "do not skip".
+@derive(std.Show)
+pub struct EvalError {
+    pub msg: str
+}
+
+priv const SRC_CONST: u8 = 0
+priv const SRC_ENV: u8 = 1
+priv const SRC_ARENA: u8 = 2
+
+/// Bytes owned by the program (constants), the environment, or the per-evaluation arena.
+/// Strings are byte strings: like Go, slices may split a UTF-8 scalar.
+@derive(Copy)
+pub struct Text {
+    pub src: u8
+    pub lo: u64
+    pub hi: u64
+}
+
+pub fn Text.len(t: Text) -> u64 { t.hi - t.lo }
+
+priv const MAP_FINDING: u8 = 0
+priv const MAP_ATTRS: u8 = 1
+priv const MAP_CAPTURES: u8 = 2
+priv const MAP_PAIRS: u8 = 3
+
+/// A list lives in the program's constant values or in the evaluation arena.
+@derive(Copy)
+pub struct ListRef {
+    pub src: u8
+    pub lo: u64
+    pub hi: u64
+}
+
+pub fn ListRef.len(l: ListRef) -> u64 { l.hi - l.lo }
+
+/// A map: the `finding`, `attributes` or `captures` maps of the environment, or a literal
+/// `{k: v}` whose keys and values alternate in a list.
+@derive(Copy)
+pub struct MapRef {
+    pub kind: u8
+    pub src: u8
+    pub lo: u64
+    pub hi: u64
+}
+
+/// An Expr value. Every variant is a few words and copies freely; strings, lists and maps
+/// point into storage owned by the program, the environment or the `Scratch` arena.
+@derive(Copy)
+pub enum Value {
+    Nil
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(Text)
+    List(ListRef)
+    Map(MapRef)
+}
+
+// ---------------------------------------------------------------------------
+// Environment: `finding` and `attributes`.
+
+/// Fields of the betterleaks `finding` map, in the order `Env` stores them.
+pub const F_SECRET: u64 = 0
+pub const F_MATCH: u64 = 1
+pub const F_LINE: u64 = 2
+pub const F_RULE_ID: u64 = 3
+pub const F_DESCRIPTION: u64 = 4
+pub const F_CONFIDENCE: u64 = 5
+pub const F_CONTEXT: u64 = 6
+pub const F_ENTROPY: u64 = 7
+pub const F_FRAGMENT_RAW: u64 = 8
+pub const F_MATCH_START_IDX: u64 = 9
+pub const F_MATCH_END_IDX: u64 = 10
+pub const F_MATCH_LINE_START_IDX: u64 = 11
+pub const F_MATCH_LINE_END_IDX: u64 = 12
+pub const F_CAPTURES: u64 = 13
+priv const N_STR_FIELDS: u64 = 9
+priv const N_FIELDS: u64 = 14
+
+/// The name Expr programs use for a finding field (`finding["secret"]`).
+pub fn field_name(f: u64) -> str {
+    match f {
+        0 => "secret",
+        1 => "match",
+        2 => "line",
+        3 => "rule_id",
+        4 => "description",
+        5 => "confidence",
+        6 => "context",
+        7 => "entropy",
+        8 => "fragment_raw",
+        9 => "match_start_idx",
+        10 => "match_end_idx",
+        11 => "match_line_start_idx",
+        12 => "match_line_end_idx",
+        13 => "captures",
+        _ => "",
+    }
+}
+
+/// The field number for `name`, or `N_FIELDS` when `finding` has no such key.
+pub fn field_id(name: [u8]) -> u64 {
+    for f in 0..N_FIELDS {
+        if bytes_eq_str(name, field_name(f)) { return f }
+    }
+    N_FIELDS
+}
+
+priv fn bytes_eq_str(a: [u8], b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b.byte(i) { return false }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct Kv {
+    klo: u64
+    khi: u64
+    vlo: u64
+    vhi: u64
+}
+
+/// The values a filter sees: the `finding` map (fields above, each present or absent, plus
+/// `captures`) and the `attributes` string map. All text lives in one buffer, so building
+/// an `Env` per finding costs a few appends; `clear` keeps the capacity.
+pub struct Env {
+    priv buf: std.bytes.Bytes
+    priv flo: Vec<u64>
+    priv fhi: Vec<u64>
+    priv ints: Vec<i64>
+    priv present: u64
+    priv caps: Vec<Kv>
+    priv attrs: Vec<Kv>
+}
+
+/// An empty environment: no finding fields and no attributes.
+pub fn Env.new() -> Env {
+    Env {
+        buf: std.bytes.Bytes.new()
+        flo: Vec.filled(N_STR_FIELDS, 0)
+        fhi: Vec.filled(N_STR_FIELDS, 0)
+        ints: Vec.filled(4, 0)
+        present: 0
+        caps: []
+        attrs: []
+    }
+}
+
+/// Forget every field, capture and attribute, keeping the buffers.
+pub fn Env.clear(mut e: Env) {
+    e.buf.clear()
+    e.present = 0
+    e.caps.clear()
+    e.attrs.clear()
+}
+
+/// Set a string field of `finding` (`F_SECRET` .. `F_FRAGMENT_RAW`).
+pub fn Env.set_field(mut e: Env, f: u64, v: [u8]) requires f < N_STR_FIELDS {
+    let lo = e.buf.len()
+    e.buf.push_bytes(v)
+    e.flo[f] = lo
+    e.fhi[f] = e.buf.len()
+    e.present = e.present | (1u64 << f)
+}
+
+/// Set a string field from text.
+pub fn Env.set_field_str(mut e: Env, f: u64, v: str) requires f < N_STR_FIELDS {
+    e.set_field(f, std.bytes.of_str(v))
+}
+
+/// Set an integer field of `finding` (`F_MATCH_START_IDX` .. `F_MATCH_LINE_END_IDX`).
+pub fn Env.set_int(mut e: Env, f: u64, v: i64) requires f >= F_MATCH_START_IDX && f <= F_MATCH_LINE_END_IDX {
+    e.ints[f - F_MATCH_START_IDX] = v
+    e.present = e.present | (1u64 << f)
+}
+
+/// Mark `finding["captures"]` present (empty until `add_capture`).
+pub fn Env.set_captures_present(mut e: Env) {
+    e.present = e.present | (1u64 << F_CAPTURES)
+}
+
+/// Add a named capture; marks `captures` present.
+pub fn Env.add_capture(mut e: Env, name: [u8], v: [u8]) {
+    let klo = e.buf.len()
+    e.buf.push_bytes(name)
+    let khi = e.buf.len()
+    e.buf.push_bytes(v)
+    e.caps.push(Kv { klo, khi, vlo: khi, vhi: e.buf.len() })
+    e.set_captures_present()
+}
+
+/// Set an attribute. A later value for the same key replaces the earlier one.
+pub fn Env.set_attr(mut e: Env, key: [u8], v: [u8]) {
+    let klo = e.buf.len()
+    e.buf.push_bytes(key)
+    let khi = e.buf.len()
+    e.buf.push_bytes(v)
+    e.attrs.push(Kv { klo, khi, vlo: khi, vhi: e.buf.len() })
+}
+
+/// Set an attribute from text.
+pub fn Env.set_attr_str(mut e: Env, key: str, v: str) {
+    e.set_attr(std.bytes.of_str(key), std.bytes.of_str(v))
+}
+
+/// Make every finding field present with the zero values betterleaks uses when it evaluates a
+/// filter without a finding (`emptyFilterFinding`): empty strings, zero offsets, no captures,
+/// and no `confidence` key.
+pub fn Env.set_empty_finding(mut e: Env) {
+    for f in 0..N_STR_FIELDS {
+        if f != F_CONFIDENCE { e.set_field(f, []) }
+    }
+    for f in F_MATCH_START_IDX..F_CAPTURES {
+        e.set_int(f, 0)
+    }
+    e.set_captures_present()
+}
+
+/// Whether `finding` has field `f`.
+pub fn Env.has_field(e: Env, f: u64) -> bool {
+    f < N_FIELDS && (e.present & (1u64 << f)) != 0
+}
+
+priv fn Env.attr_index(e: Env, key: [u8]) -> Option<u64> {
+    let i = e.attrs.len()
+    while i > 0 {
+        i -= 1
+        let kv = e.attrs[i]
+        if key.eq(e.buf.view_range(kv.klo, kv.khi)) { return .Some(i) }
+    }
+    .None
+}
+
+/// The current value of attribute `key`, if any (including one `setConfidence` wrote).
+pub fn Env.attr(e: Env, key: [u8]) -> Option<[u8]> from { e } {
+    let .Some(i) = e.attr_index(key) else { return .None }
+    let kv = e.attrs[i]
+    .Some(e.buf.view_range(kv.vlo, kv.vhi))
+}
+
+/// The `confidence` attribute, set by `setConfidence` or by the caller.
+pub fn Env.confidence(e: Env) -> Option<[u8]> from { e } {
+    e.attr(b"confidence")
+}
+
+/// Number of distinct attributes.
+priv fn env_attr_count(e: Env) -> u64 {
+    let n: u64 = 0
+    for i in 0..e.attrs.len() {
+        let kv = e.attrs[i]
+        let k = e.buf.view_range(kv.klo, kv.khi)
+        let dup = false
+        for j in (i + 1)..e.attrs.len() {
+            let kv2 = e.attrs[j]
+            if k.eq(e.buf.view_range(kv2.klo, kv2.khi)) { dup = true }
+        }
+        if !dup { n += 1 }
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Host hooks.
+
+/// A value passed to or returned from a host function the caller registers by name.
+pub enum HostValue {
+    Nil
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(Vec<u8>)
+    Unsupported
+}
+
+/// The functions betterleaks leaves to the scanner. `token_ratio` and
+/// `fails_token_efficiency` back `tokenRatio(s)` and `failsTokenEfficiency(s)` (betterleaks
+/// returns `0` and `false` without a tokenizer); `call` runs any other function the program
+/// was compiled with (`CompileOptions.host_functions`).
+pub trait Host {
+    fn token_ratio(mut h: Self, s: [u8]) -> f64
+    fn fails_token_efficiency(mut h: Self, s: [u8]) -> bool
+    fn call(mut h: Self, name: str, args: Vec<HostValue>) -> HostValue fails { EvalError }
+}
+
+/// A host with no tokenizer and no extra functions.
+@derive(Copy)
+pub struct NoHost {}
+
+impl Host for NoHost {
+    fn token_ratio(mut h: NoHost, s: [u8]) -> f64 { 0.0 }
+    fn fails_token_efficiency(mut h: NoHost, s: [u8]) -> bool { false }
+    fn call(mut h: NoHost, name: str, args: Vec<HostValue>) -> HostValue fails { EvalError } {
+        fail EvalError { msg: "unknown host function $name" }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Per-evaluation scratch state, reused across evaluations.
+
+@derive(Copy)
+priv struct Scope {
+    list: ListRef
+    index: u64
+    item: Value
+}
+
+/// Reusable working memory for `eval`: the string arena, list values, `let` slots and regex
+/// work buffers. Keep one per thread; after the first few evaluations it stops allocating.
+pub struct Scratch {
+    priv arena: std.bytes.Bytes
+    priv tmp: std.bytes.Bytes
+    priv vals: Vec<Value>
+    priv vars: Vec<Value>
+    priv scopes: Vec<Scope>
+    priv rxc: RxCache
+    priv short: bool
+    priv mem: u64
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch {
+        arena: std.bytes.Bytes.new()
+        tmp: std.bytes.Bytes.new()
+        vals: []
+        vars: []
+        scopes: []
+        rxc: RxCache {}
+        short: false
+        mem: 0
+    }
+}
+
+priv fn scratch_reset(mut sc: Scratch, nvars: u64) {
+    sc.arena.clear()
+    sc.tmp.clear()
+    sc.vals.clear()
+    sc.scopes.clear()
+    sc.short = false
+    sc.mem = 0
+    sc.vars.clear()
+    for _ in 0..nvars {
+        sc.vars.push(.Nil)
+    }
+}

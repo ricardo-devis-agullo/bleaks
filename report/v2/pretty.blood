@@ -1,0 +1,959 @@
+namespace bleaks.report.v2
+
+// betterleaks' terminal output for findings (`report/print_pretty.go`, `WritePretty`), for local
+// scans: no analysis block and every component set without a validation status. Text is handled
+// as bytes, as Go does, so a cut never traps on a character boundary.
+
+priv const DEFAULT_COLS: i64 = 100
+priv const MIN_COLS: i64 = 60
+priv const TAB_STOP: i64 = 8
+priv const ELLIPSIS: str = "…"
+priv const MAX_HEAD_LINES: i64 = 3
+priv const MAX_TAIL_LINES: i64 = 1
+
+/// How findings are printed. `color` is betterleaks' `!--no-color && stdout is a terminal`
+/// (`internal/color` emits nothing when stdout is not a TTY).
+@derive(Copy, std.Eq, std.Show)
+pub struct PrettyOptions {
+    pub color: bool = false
+    /// `--redact` percentage, 0 for none.
+    pub redact: u64 = 0
+    /// Terminal width in columns; 0 means 100 and values below 60 mean 60.
+    pub width: u64 = 0
+}
+
+/// The width the collector passes: `$COLUMNS` read with `strconv.Atoi`, or 100 when it is unset,
+/// malformed or below 60 (`cmd/findings_collector.go`).
+pub fn pretty_width(columns: str) -> u64 {
+    let b: [u8] = columns
+    let i: u64 = 0
+    let neg = false
+    if b.len() > 0 && (b[0] == '+' || b[0] == '-') {
+        neg = b[0] == '-'
+        i = 1
+    }
+    if i == b.len() {
+        return 100
+    }
+    let n: u64 = 0
+    while i < b.len() {
+        if b[i] < '0' || b[i] > '9' || n > 100000000000 {
+            return 100
+        }
+        n = n * 10 + (b[i] - '0').to_u64()
+        i += 1
+    }
+    if neg || n < 60 { 100 } else { n }
+}
+
+/// Append one finding as betterleaks prints it on stdout.
+pub fn write_pretty(mut out: std.bytes.Bytes, finding: ReportFinding, options: PrettyOptions) {
+    let width = if options.width == 0 { DEFAULT_COLS } else { std.num.max(options.width.to_i64(), MIN_COLS) }
+    let p = Pretty { width: width, color: options.color }
+    p.finding(mut out, finding, options.redact)
+}
+
+@derive(Copy)
+priv struct Pretty {
+    width: i64
+    color: bool
+}
+
+// ---------------------------------------------------------------------------------------------
+// UTF-8 helpers with Go's decoding: an ill-formed byte is one U+FFFD rune of width 1.
+
+@derive(Copy)
+priv struct Rune {
+    r: u32
+    size: u64
+    /// Whether this is an ill-formed byte (`RuneError` with size 1).
+    bad: bool
+}
+
+priv fn decode(s: [u8], i: u64) -> Rune {
+    let c = s[i]
+    if c < 0x80 {
+        return Rune { r: c.to_u32(), size: 1, bad: false }
+    }
+    let size = utf8_rune_size(s, i)
+    if size == 0 {
+        return Rune { r: 0xfffd, size: 1, bad: true }
+    }
+    let r: u32 = if size == 2 {
+        (c & 0x1f).to_u32()
+    } else if size == 3 {
+        (c & 0x0f).to_u32()
+    } else {
+        (c & 0x07).to_u32()
+    }
+    for k in 1..size {
+        r = (r << 6) | (s[i + k] & 0x3f).to_u32()
+    }
+    Rune { r: r, size: size, bad: false }
+}
+
+priv fn push_rune(mut out: std.bytes.Bytes, r: u32) {
+    if r < 0x80 {
+        out.push_byte(r.to_u8())
+    } else if r < 0x800 {
+        out.push_byte((0xc0 | (r >> 6)).to_u8())
+        out.push_byte((0x80 | (r & 0x3f)).to_u8())
+    } else if r < 0x10000 {
+        out.push_byte((0xe0 | (r >> 12)).to_u8())
+        out.push_byte((0x80 | ((r >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (r & 0x3f)).to_u8())
+    } else {
+        out.push_byte((0xf0 | (r >> 18)).to_u8())
+        out.push_byte((0x80 | ((r >> 12) & 0x3f)).to_u8())
+        out.push_byte((0x80 | ((r >> 6) & 0x3f)).to_u8())
+        out.push_byte((0x80 | (r & 0x3f)).to_u8())
+    }
+}
+
+priv fn bytes_of(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+priv fn is_valid_utf8(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = decode(s, i)
+        if d.bad {
+            return false
+        }
+        i += d.size
+    }
+    true
+}
+
+/// Display columns: one per rune (`displayWidth`).
+priv fn display_width(s: [u8]) -> i64 {
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        i += decode(s, i).size
+        n += 1
+    }
+    n
+}
+
+priv fn rune_prefix_width(s: [u8], byte_end: i64) -> i64 {
+    let end = std.num.clamp(byte_end, 0, s.len().to_i64())
+    display_width(s[0..end.to_u64()])
+}
+
+/// The byte index of the rune at column `target`, or `len(s)`.
+priv fn byte_at_col(s: [u8], target: i64) -> i64 {
+    let col: i64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if col == target {
+            return i.to_i64()
+        }
+        col += 1
+        i += decode(s, i).size
+    }
+    s.len().to_i64()
+}
+
+priv fn index_of(s: [u8], sub: [u8], from: u64) -> i64 {
+    if sub.len() == 0 {
+        return from.to_i64()
+    }
+    if sub.len() > s.len() {
+        return -1
+    }
+    let i = from
+    while i + sub.len() <= s.len() {
+        if bytes_at(s, i, sub) {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+priv fn last_index_of(s: [u8], sub: [u8]) -> i64 {
+    if sub.len() > s.len() {
+        return -1
+    }
+    let i = s.len() - sub.len() + 1
+    while i > 0 {
+        i -= 1
+        if bytes_at(s, i, sub) {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+priv fn bytes_at(s: [u8], i: u64, sub: [u8]) -> bool {
+    if i + sub.len() > s.len() {
+        return false
+    }
+    for j in 0..sub.len() {
+        if s[i + j] != sub[j] {
+            return false
+        }
+    }
+    true
+}
+
+/// `strings.TrimRight(s, set)` for an ASCII `set`.
+priv fn trim_right(s: [u8], set: str) -> [u8] {
+    let end = s.len()
+    while end > 0 && set.contains(byte_str(s[end - 1])) {
+        end -= 1
+    }
+    s[0..end]
+}
+
+priv fn byte_str(b: u8) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(b)
+    out.to_str() ?? "\u{0}"
+}
+
+// ---------------------------------------------------------------------------------------------
+// strconv quoting and snippet escaping.
+
+priv fn push_hex(mut out: std.bytes.Bytes, v: u32, digits: u64) {
+    let k = digits
+    while k > 0 {
+        k -= 1
+        let d = ((v >> (4 * k).to_u32()) & 0xf).to_u8()
+        out.push_byte(if d < 10 { '0' + d } else { 'a' + d - 10 })
+    }
+}
+
+/// `strconv.appendEscapedRune` for a rune that is not shown raw.
+priv fn push_escaped_rune(mut out: std.bytes.Bytes, r: u32) {
+    if r == 7 {
+        out.push_str("\\a")
+    } else if r == 8 {
+        out.push_str("\\b")
+    } else if r == 12 {
+        out.push_str("\\f")
+    } else if r == 10 {
+        out.push_str("\\n")
+    } else if r == 13 {
+        out.push_str("\\r")
+    } else if r == 9 {
+        out.push_str("\\t")
+    } else if r == 11 {
+        out.push_str("\\v")
+    } else if r < 0x20 || r == 0x7f {
+        out.push_str("\\x")
+        push_hex(mut out, r, 2)
+    } else if r < 0x10000 {
+        out.push_str("\\u")
+        push_hex(mut out, r, 4)
+    } else {
+        out.push_str("\\U")
+        push_hex(mut out, r, 8)
+    }
+}
+
+/// `strconv.Quote` (graphic = false) or `strconv.QuoteToGraphic` (graphic = true) without the
+/// surrounding quotes.
+priv fn push_quoted_inner(mut out: std.bytes.Bytes, s: [u8], graphic: bool) {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = decode(s, i)
+        if d.bad {
+            out.push_str("\\x")
+            push_hex(mut out, s[i].to_u32(), 2)
+        } else if d.r == 0x22 || d.r == 0x5c {
+            out.push_byte('\\')
+            out.push_byte(d.r.to_u8())
+        } else if (graphic && is_graphic(d.r)) || (!graphic && is_print(d.r)) {
+            out.push_bytes(s[i..i + d.size])
+        } else {
+            push_escaped_rune(mut out, d.r)
+        }
+        i += d.size
+    }
+}
+
+priv fn quote_to_graphic(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    push_quoted_inner(mut out, s, true)
+    out.push_byte('"')
+    out
+}
+
+/// `escapeSnippet`: non-printable runes (except tab and newline) and ill-formed bytes quoted.
+priv fn escape_snippet(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let d = decode(s, i)
+        if d.bad || (d.r != 9 && d.r != 10 && !is_print(d.r)) {
+            push_quoted_inner(mut out, s[i..i + d.size], false)
+        } else {
+            out.push_bytes(s[i..i + d.size])
+        }
+        i += d.size
+    }
+    out
+}
+
+/// `escapeInline`: `escape_snippet` with tabs and newlines written as `\t` and `\n`.
+priv fn escape_inline(s: [u8]) -> std.bytes.Bytes {
+    let e = escape_snippet(s)
+    let out = std.bytes.Bytes.with_capacity(e.len())
+    for b in e.view_of() {
+        if b == '\t' {
+            out.push_str("\\t")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+priv fn has_binary_bytes(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = decode(s, i)
+        if d.bad || (d.r != 10 && d.r != 13 && d.r != 9 && !is_print(d.r)) {
+            return true
+        }
+        i += d.size
+    }
+    false
+}
+
+/// `readableContext`: whitespace flattened to spaces, binary runs shown once as `⟨binary⟩`.
+priv fn readable_context(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let in_binary = false
+    let i: u64 = 0
+    while i < s.len() {
+        let d = decode(s, i)
+        if d.r == 10 || d.r == 13 || d.r == 9 {
+            out.push_byte(' ')
+            in_binary = false
+        } else if d.bad || !is_print(d.r) {
+            if !in_binary {
+                out.push_str(" ⟨binary⟩ ")
+            }
+            in_binary = true
+        } else {
+            out.push_bytes(s[i..i + d.size])
+            in_binary = false
+        }
+        i += d.size
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Layout helpers.
+
+/// `expandTabsForBody`: tabs expanded for a body that starts at column `gutter`, with the new
+/// offset of every rune start (inner bytes of a rune map to 0, as in Go).
+priv struct Expanded {
+    text: std.bytes.Bytes
+    mapping: Vec<i64>
+}
+
+priv fn expand_tabs(s: [u8], gutter: i64) -> Expanded {
+    let mapping: Vec<i64> = Vec.filled(s.len() + 1, 0)
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let col = gutter
+    let i: u64 = 0
+    while i < s.len() {
+        let d = decode(s, i)
+        mapping[i] = b.len().to_i64()
+        if d.r == 9 {
+            let w = TAB_STOP - (col % TAB_STOP)
+            for _k in 0..w.to_u64() {
+                b.push_byte(' ')
+            }
+            col += w
+        } else {
+            push_rune(mut b, d.r)
+            col += 1
+        }
+        i += d.size
+    }
+    mapping[s.len()] = b.len().to_i64()
+    Expanded { text: b, mapping: mapping }
+}
+
+priv fn line_num_width(start_line: i64, count: i64) -> i64 {
+    let m = std.num.max(start_line + count - 1, 1)
+    let w: i64 = 0
+    while m > 0 {
+        w += 1
+        m = m / 10
+    }
+    std.num.max(w, 1)
+}
+
+priv fn split_lines(s: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s[i] == '\n' {
+            out.push(bytes_of(trim_right(s[start..i], "\r")))
+            start = i + 1
+        }
+    }
+    out.push(bytes_of(trim_right(s[start..s.len()], "\r")))
+    out
+}
+
+/// `locateMatch`: the byte index of `m` in `line` near the one-based column hint, or -1.
+priv fn locate_match(line: [u8], m: [u8], start_col: i64) -> i64 {
+    if line.len() == 0 || m.len() == 0 {
+        return -1
+    }
+    if start_col > 0 {
+        let idx = start_col - 1
+        if idx + m.len().to_i64() <= line.len().to_i64() && bytes_at(line, idx.to_u64(), m) {
+            return idx
+        }
+        let from = std.num.min(idx, line.len().to_i64()).to_u64()
+        let rel = index_of(line, m, from)
+        if rel >= 0 {
+            return rel
+        }
+        let prev = last_index_of(line[0..from], m)
+        if prev >= 0 {
+            return prev
+        }
+    }
+    index_of(line, m, 0)
+}
+
+@derive(Copy)
+priv struct Bounds {
+    start: i64
+    len: i64
+    ok: bool
+}
+
+/// `secretByteBounds`.
+priv fn secret_byte_bounds(line: [u8], m: [u8], secret: [u8], start_col: i64, value_offset: i64) -> Bounds {
+    if secret.len() > 0 && value_offset > 0 {
+        let off = value_offset - 1
+        if bytes_at(line, off.to_u64(), secret) {
+            return Bounds { start: off, len: secret.len().to_i64(), ok: true }
+        }
+    }
+    if secret.len() == 0 {
+        let mi = locate_match(line, m, start_col)
+        let at = if mi < 0 { index_of(line, m, 0) } else { mi }
+        if at < 0 {
+            return Bounds { start: 0, len: 0, ok: false }
+        }
+        return Bounds { start: at, len: m.len().to_i64(), ok: true }
+    }
+    let mi = locate_match(line, m, start_col)
+    if mi >= 0 {
+        let rel = index_of(m, secret, 0)
+        if rel >= 0 && bytes_at(line, (mi + rel).to_u64(), secret) {
+            return Bounds { start: mi + rel, len: secret.len().to_i64(), ok: true }
+        }
+    }
+    let si = index_of(line, secret, 0)
+    if si >= 0 {
+        return Bounds { start: si, len: secret.len().to_i64(), ok: true }
+    }
+    if start_col > 0 && bytes_at(line, (start_col - 1).to_u64(), secret) {
+        return Bounds { start: start_col - 1, len: secret.len().to_i64(), ok: true }
+    }
+    Bounds { start: 0, len: 0, ok: false }
+}
+
+priv struct Window {
+    display: std.bytes.Bytes
+    start_col: i64
+    len_col: i64
+    truncated: bool
+}
+
+/// `windowLine`: fit a tab-free line to `budget` columns around the secret.
+priv fn window_line(line: [u8], secret_start: i64, secret_len: i64, budget_in: i64) -> Window {
+    let budget = std.num.max(budget_in, 10)
+    let n = line.len().to_i64()
+    let start = std.num.min(std.num.max(secret_start, 0), n)
+    let end = std.num.max(std.num.min(start + secret_len, n), start)
+    let full_cols = display_width(line)
+    let start_abs = rune_prefix_width(line, start)
+    if full_cols <= budget {
+        return Window { display: bytes_of(line), start_col: start_abs, len_col: display_width(line[start.to_u64()..end.to_u64()]), truncated: false }
+    }
+    let context_before = std.num.max(budget / 4, 6)
+    let win_start_col = std.num.max(start_abs - context_before, 0)
+    let inner = budget - 2
+    if inner < 4 {
+        inner = budget - 1
+    }
+    let win_end_col = win_start_col + inner
+    if win_end_col > full_cols {
+        win_end_col = full_cols
+        win_start_col = std.num.max(win_end_col - inner, 0)
+    }
+    let win_start = byte_at_col(line, win_start_col)
+    let win_end = std.num.max(byte_at_col(line, win_end_col), win_start)
+    let display = std.bytes.Bytes.new()
+    let lead_cols: i64 = 0
+    if win_start > 0 {
+        display.push_str(ELLIPSIS)
+        lead_cols = 1
+    }
+    display.push_bytes(line[win_start.to_u64()..win_end.to_u64()])
+    if win_end < n {
+        display.push_str(ELLIPSIS)
+    }
+    let win_start_actual = rune_prefix_width(line, win_start)
+    let start_col = if start >= win_start { lead_cols + (start_abs - win_start_actual) } else { lead_cols }
+    let vis_start = std.num.max(start, win_start)
+    let vis_end = std.num.max(std.num.min(end, win_end), vis_start)
+    Window {
+        display: display,
+        start_col: start_col,
+        len_col: display_width(line[vis_start.to_u64()..vis_end.to_u64()]),
+        truncated: vis_start != start || vis_end != end,
+    }
+}
+
+/// `fitToBudget`.
+priv fn fit_to_budget(s: [u8], budget: i64) -> std.bytes.Bytes {
+    let t = trim_right(s, " \r")
+    if display_width(t) <= budget {
+        return bytes_of(t)
+    }
+    let cut = byte_at_col(t, budget - 1)
+    let out = bytes_of(t[0..cut.to_u64()])
+    out.push_str(ELLIPSIS)
+    out
+}
+
+/// `redactForDisplay`.
+priv fn redact_for_display(secret: str, redact: u64) -> str {
+    if redact >= 100 {
+        return "REDACTED"
+    }
+    let s = if redact > 0 { mask_secret(secret, redact) } else { secret.clone() }
+    let t = go_trim_space(s)
+    if rune_count(t) > 40 {
+        let cut = rune_prefix(t, 40)
+        cut.push("...")
+        return cut
+    }
+    t
+}
+
+// ---------------------------------------------------------------------------------------------
+// Rendering.
+
+priv fn write_header(mut out: std.bytes.Bytes, f: ReportFinding) {
+    out.push_str("┌─")
+    out.push_str(f.rule_id)
+    out.push_str("──○\n│\n")
+}
+
+priv fn write_row(mut out: std.bytes.Bytes, line_num: i64, pad: i64, body: [u8]) {
+    out.push_str("│ ")
+    let digits = ""
+    std.text.push_i64(mut digits, line_num)
+    out.push_str(digits)
+    for _k in digits.len().to_i64()..pad {
+        out.push_byte(' ')
+    }
+    out.push_str(" │ ")
+    out.push_bytes(body)
+    out.push_byte('\n')
+}
+
+priv fn gutter(mut out: std.bytes.Bytes, pad: i64) {
+    out.push_str("│ ")
+    for _k in 0..pad {
+        out.push_byte(' ')
+    }
+    out.push_str(" │ ")
+}
+
+priv fn Pretty.write_caret_row(p: Pretty, mut out: std.bytes.Bytes, pad: i64, pad_cols: i64, ptr_cols: i64, ptr_truncated: bool, label: str) {
+    let body = std.bytes.Bytes.new()
+    for _k in 0..std.num.max(pad_cols, 0) {
+        body.push_byte(' ')
+    }
+    let carets = std.num.max(ptr_cols, 0)
+    for k in 0..carets {
+        body.push_byte(if ptr_truncated && k == carets - 1 { '.' } else { '^' })
+    }
+    body.push_str(label)
+    gutter(mut out, pad)
+    if p.color {
+        out.push_str("\x1b[1;38;2;239;68;68m")
+        out.push_bytes(body.view_of())
+        out.push_str("\x1b[0m")
+    } else {
+        out.push_bytes(body.view_of())
+    }
+    out.push_byte('\n')
+}
+
+priv fn write_more_lines_row(mut out: std.bytes.Bytes, pad: i64, hidden: i64) {
+    gutter(mut out, pad)
+    out.push_str("… (")
+    out.push_i64(hidden)
+    out.push_str(" more lines)\n")
+}
+
+priv fn write_footer(mut out: std.bytes.Bytes) {
+    out.push_str("└○\n\n\n")
+}
+
+priv fn Pretty.finding(p: Pretty, mut out: std.bytes.Bytes, finding: ReportFinding, redact: u64) {
+    let f = if redact > 0 { redacted_copy(finding, redact) } else { finding.clone() }
+    if go_trim_space(f.matched.full).starts_with("file detected:") {
+        p.file_only(mut out, f)
+        return
+    }
+    let work = f.clone()
+    let off = work.matched.line_column_offset
+    if off > 0 && work.location.start_column > off {
+        work.location.start_column -= off
+    }
+    let decoded = f.encodings.len() > 0
+    if decoded {
+        work.matched.line = if work.matched.full.is_empty() { work.matched.value.clone() } else { work.matched.full.clone() }
+        work.location.start_column = 1
+        work.matched.value_offset = 0
+    }
+    if !work.matched.value.is_empty() && (decoded || has_binary_bytes(work.matched.line)) {
+        write_header(mut out, f)
+        p.binary_snippet(mut out, work)
+        p.meta(mut out, f)
+        write_footer(mut out)
+        return
+    }
+    let n = normalize_snippet(work)
+    write_header(mut out, f)
+    let line: [u8] = n.line.view_of()
+    let raw_lines = split_lines(line)
+    let start_line = n.start_line
+    let pad = line_num_width(start_line, raw_lines.len().to_i64())
+    let gutter_cols = pad + 5
+    let budget = std.num.max(p.width - gutter_cols, MIN_COLS - 10)
+    let lines: Vec<std.bytes.Bytes> = []
+    let mappings: Vec<Vec<i64>> = []
+    for l in raw_lines {
+        let e = expand_tabs(l.view_of(), gutter_cols)
+        lines.push(e.text)
+        mappings.push(e.mapping)
+    }
+    let b = secret_byte_bounds(line, n.full.view_of(), n.value.view_of(), n.start_column, n.value_offset)
+    if !b.ok {
+        if f.matched.value.is_empty() {
+            p.render_lines_only(mut out, lines, start_line, pad, budget)
+        } else {
+            out.push_str("│ value: ")
+            out.push_bytes(fit_to_budget(quote_to_graphic(f.matched.value).view_of(), p.width - 9).view_of())
+            out.push_str("\n│ source: line ")
+            out.push_u64(f.location.start_line)
+            out.push_str(", column ")
+            out.push_u64(f.location.start_column)
+            out.push_byte('\n')
+        }
+        p.meta(mut out, n.finding)
+        write_footer(mut out)
+        return
+    }
+    let seg_idx: u64 = 0
+    let line_start: i64 = 0
+    let stop = std.num.min(b.start, line.len().to_i64())
+    for i in 0..stop.to_u64() {
+        if line[i] == '\n' {
+            seg_idx += 1
+            line_start = i.to_i64() + 1
+        }
+    }
+    let raw_in_seg = stop - line_start
+    seg_idx = std.num.min(seg_idx, lines.len() - 1)
+    let mapping = mappings[seg_idx].clone()
+    let last = mapping.len().to_i64() - 1
+    let secret_in_seg = mapping[std.num.min(raw_in_seg, last).to_u64()]
+    let raw_bytes_in_seg = std.num.max(std.num.min(b.len, raw_lines[seg_idx].len().to_i64() - raw_in_seg), 0)
+    let bytes_in_seg = mapping[std.num.min(raw_in_seg + raw_bytes_in_seg, last).to_u64()] - secret_in_seg
+    if lines.len() == 1 {
+        p.render_line_with_caret(mut out, lines[seg_idx].view_of(), start_line, secret_in_seg, bytes_in_seg, b.len, budget, pad)
+    } else {
+        p.render_multi_line(mut out, lines, start_line, seg_idx.to_i64(), secret_in_seg, bytes_in_seg, b.len, budget, pad)
+    }
+    p.meta(mut out, n.finding)
+    write_footer(mut out)
+}
+
+/// The snippet fields after `normalizeSnippet`, as bytes, with the finding for its metadata.
+priv struct Normalized {
+    finding: ReportFinding
+    line: std.bytes.Bytes
+    full: std.bytes.Bytes
+    value: std.bytes.Bytes
+    start_line: i64
+    start_column: i64
+    value_offset: i64
+}
+
+priv fn normalize_snippet(f: ReportFinding) -> Normalized {
+    let line0 = trim_right(f.matched.line, "\r\n")
+    let full = trim_right(f.matched.full, "\r\n")
+    let value = trim_right(f.matched.value, "\r\n")
+    let k: u64 = 0
+    while k < line0.len() && (line0[k] == '\n' || line0[k] == '\r') {
+        k += 1
+    }
+    let line = line0[k..line0.len()]
+    let sc = f.location.start_column.to_i64()
+    let vo = f.matched.value_offset.to_i64()
+    let n = k.to_i64()
+    if n > 0 {
+        sc = if sc > n { sc - n } else { 0 }
+        vo = if vo > n { vo - n } else { 0 }
+    }
+    if sc > 0 {
+        let cut = std.num.min(sc - 1, line.len().to_i64()).to_u64()
+        sc = escape_snippet(line[0..cut]).len().to_i64() + 1
+    }
+    if vo > 0 {
+        let cut = std.num.min(vo - 1, line.len().to_i64()).to_u64()
+        vo = escape_snippet(line[0..cut]).len().to_i64() + 1
+    }
+    Normalized {
+        finding: f.clone(),
+        line: escape_snippet(line),
+        full: escape_snippet(full),
+        value: escape_snippet(value),
+        start_line: f.location.start_line.to_i64(),
+        start_column: sc,
+        value_offset: vo,
+    }
+}
+
+priv fn Pretty.render_line_with_caret(p: Pretty, mut out: std.bytes.Bytes, line: [u8], line_num: i64, secret_start: i64, bytes_in_seg: i64, full_len: i64, budget: i64, pad: i64) {
+    let w = window_line(line, secret_start, bytes_in_seg, budget)
+    write_row(mut out, line_num, pad, w.display.view_of())
+    let trunc = w.truncated || bytes_in_seg < full_len
+    let label = if trunc { " (${full_len} bytes)" } else { "" }
+    p.write_caret_row(mut out, pad, w.start_col, w.len_col, trunc, label)
+}
+
+priv fn Pretty.binary_snippet(p: Pretty, mut out: std.bytes.Bytes, f: ReportFinding) {
+    let line = bytes_of(f.matched.line)
+    let full: [u8] = f.matched.full
+    let value: [u8] = f.matched.value
+    let b = secret_byte_bounds(line.view_of(), full, value, f.location.start_column.to_i64(), f.matched.value_offset.to_i64())
+    if !b.ok {
+        line = bytes_of(full)
+        b = secret_byte_bounds(line.view_of(), full, value, 1, 0)
+        if !b.ok {
+            line = bytes_of(value)
+            b = Bounds { start: 0, len: value.len().to_i64(), ok: true }
+        }
+    }
+    let l = line.view_of()
+    let s = b.start.to_u64()
+    let e = (b.start + b.len).to_u64()
+    let prefix = readable_context(l[0..s])
+    let secret = std.bytes.Bytes.new()
+    push_quoted_inner(mut secret, l[s..e], true)
+    let text = bytes_of(prefix.view_of())
+    text.push_bytes(secret.view_of())
+    text.push_bytes(readable_context(l[e..l.len()]).view_of())
+    let start_line = f.location.start_line.to_i64()
+    let pad = line_num_width(start_line, 1)
+    let budget = std.num.max(p.width - pad - 5, MIN_COLS - 10)
+    p.render_line_with_caret(mut out, text.view_of(), start_line, prefix.len().to_i64(), secret.len().to_i64(), b.len, budget, pad)
+}
+
+/// Rows to show: the first three, the last, and `also` (or -1).
+priv fn marks(n: i64, also: i64) -> Vec<bool> {
+    let mark: Vec<bool> = Vec.filled(n.to_u64(), false)
+    for i in 0..std.num.min(MAX_HEAD_LINES, n) {
+        mark[i.to_u64()] = true
+    }
+    for i in std.num.max(n - MAX_TAIL_LINES, 0)..n {
+        mark[i.to_u64()] = true
+    }
+    if also >= 0 {
+        mark[also.to_u64()] = true
+    }
+    mark
+}
+
+priv fn Pretty.render_lines_only(p: Pretty, mut out: std.bytes.Bytes, lines: Vec<std.bytes.Bytes>, start_line: i64, pad: i64, budget: i64) {
+    let n = lines.len().to_i64()
+    let mark = marks(n, -1)
+    let i: i64 = 0
+    while i < n {
+        if mark[i.to_u64()] {
+            write_row(mut out, start_line + i, pad, fit_to_budget(lines[i.to_u64()].view_of(), budget).view_of())
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n && !mark[j.to_u64()] {
+            j += 1
+        }
+        write_more_lines_row(mut out, pad, j - i)
+        i = j
+    }
+}
+
+priv fn Pretty.render_multi_line(p: Pretty, mut out: std.bytes.Bytes, lines: Vec<std.bytes.Bytes>, start_line: i64, seg_idx: i64, secret_start: i64, bytes_in_seg: i64, full_len: i64, budget: i64, pad: i64) {
+    let n = lines.len().to_i64()
+    let mark = marks(n, seg_idx)
+    let i: i64 = 0
+    while i < n {
+        if mark[i.to_u64()] {
+            if i == seg_idx {
+                p.render_line_with_caret(mut out, lines[i.to_u64()].view_of(), start_line + i, secret_start, bytes_in_seg, full_len, budget, pad)
+            } else {
+                write_row(mut out, start_line + i, pad, fit_to_budget(lines[i.to_u64()].view_of(), budget).view_of())
+            }
+            i += 1
+            continue
+        }
+        let j = i
+        while j < n && !mark[j.to_u64()] {
+            j += 1
+        }
+        write_more_lines_row(mut out, pad, j - i)
+        i = j
+    }
+}
+
+priv fn Pretty.file_only(p: Pretty, mut out: std.bytes.Bytes, f: ReportFinding) {
+    write_header(mut out, f)
+    p.meta(mut out, f)
+    write_footer(mut out)
+}
+
+/// `dotLeader`: `│   key ... value` with the dots padding `key` to `max_key + 6`.
+priv fn dot_leader(mut out: std.bytes.Bytes, key: [u8], value: [u8], max_key: i64) {
+    out.push_str("│   ")
+    out.push_bytes(key)
+    out.push_byte(' ')
+    for _k in 0..std.num.max(max_key + 6 - key.len().to_i64(), 0) {
+        out.push_byte('.')
+    }
+    out.push_byte(' ')
+    out.push_bytes(value)
+    out.push_byte('\n')
+}
+
+priv fn attr(f: ReportFinding, key: str) -> str {
+    for a in f.attributes {
+        if a.key == key {
+            return a.value.clone()
+        }
+    }
+    ""
+}
+
+priv fn Pretty.meta(p: Pretty, mut out: std.bytes.Bytes, f: ReportFinding) {
+    let has_path = !f.location.path.is_empty()
+    let has_conf = !f.confidence.is_empty()
+    let has_enc = f.encodings.len() > 0
+    if has_path || has_conf || has_enc {
+        let max_key: i64 = if has_conf { 10 } else if has_enc { 8 } else { 4 }
+        out.push_str("│\n")
+        if has_path {
+            dot_leader(mut out, "path", escape_inline(f.location.path).view_of(), max_key)
+        }
+        if has_conf {
+            dot_leader(mut out, "confidence", escape_inline(to_upper(f.confidence)).view_of(), max_key)
+        }
+        if has_enc {
+            dot_leader(mut out, "encoding", escape_inline(std.text.join(f.encodings, ", ")).view_of(), max_key)
+        }
+    }
+    let attrs = report_attributes(f.attributes)
+    let resource = attr(f, "resource")
+    if resource.starts_with("git.") && attr(f, "url").is_empty() {
+        let replaced = false
+        for a in mut attrs {
+            if a.key == "url" {
+                a.value = "local only"
+                replaced = true
+            }
+        }
+        if !replaced {
+            attrs.push(Pair { key: "url", value: "local only" })
+        }
+    }
+    if attrs.len() > 0 {
+        if !has_path && !has_conf && !has_enc {
+            out.push_str("│\n")
+        }
+        out.push_str("│ attributes:\n")
+        let max_k: i64 = 0
+        for a in attrs {
+            max_k = std.num.max(max_k, escape_inline(a.key).len().to_i64())
+        }
+        for i in sorted_order(attrs) {
+            dot_leader(mut out, escape_inline(attrs[i].key).view_of(), escape_inline(attrs[i].value).view_of(), max_k)
+        }
+    }
+    p.components(mut out, f)
+}
+
+/// `strings.ToUpper` for the confidence label (ASCII letters; other text is kept).
+priv fn to_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for c in b {
+        out.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn Pretty.components(p: Pretty, mut out: std.bytes.Bytes, f: ReportFinding) {
+    if f.component_sets_truncated {
+        out.push_str("│ components: combination limit reached; additional combinations omitted\n")
+    }
+    if f.component_sets.len() == 0 {
+        return
+    }
+    let max_key: i64 = 0
+    for set in f.component_sets {
+        for c in set.components {
+            max_key = std.num.max(max_key, "${c.rule_id}:${c.location.start_line}".len().to_i64())
+        }
+    }
+    out.push_str("│ components:\n")
+    let icon = if p.color { "\x1b[38;2;192;192;192m-\x1b[0m" } else { "-" }
+    for set in f.component_sets {
+        for j in 0..set.components.len() {
+            let c = set.components[j]
+            let key = "${c.rule_id}:${c.location.start_line}"
+            if j == 0 {
+                out.push_str("│   ")
+                out.push_str(icon)
+                out.push_str("  ")
+            } else {
+                out.push_str("│      ")
+            }
+            out.push_str(key)
+            out.push_byte(' ')
+            for _k in 0..std.num.max(max_key + 6 - key.len().to_i64(), 0) {
+                out.push_byte('.')
+            }
+            out.push_byte(' ')
+            out.push_str(redact_for_display(c.matched.value, 0))
+            out.push_byte('\n')
+        }
+    }
+}

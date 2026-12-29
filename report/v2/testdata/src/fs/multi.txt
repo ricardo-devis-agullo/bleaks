@@ -1,0 +1,6 @@
+line1
+BEGIN KEY
+abc<def>
+ghi&jkl
+END KEY
+tail

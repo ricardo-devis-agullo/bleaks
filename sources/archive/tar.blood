@@ -1,0 +1,513 @@
+namespace bleaks.sources.archive
+
+// A port of the parts of Go's `archive/tar` Reader.Next that decide which entries
+// betterleaks sees (`mholt/archives` Tar.Extract over `tar.NewReader`): header checksums
+// and formats (V7, USTAR, PAX, GNU, STAR), PAX and GNU long-name records, and the
+// conditions that end the walk. Any read error ends the walk like io.EOF does, because
+// betterleaks keeps the entries it already handled and only logs the error.
+
+priv const TAR_BLOCK: u64 = 512
+priv const TAR_MAX_SPECIAL: u64 = 1048576
+
+/// One tar entry as Go's tar.Reader returns it. `data_start..data_end` is the entry's
+/// content inside the archive buffer, clipped to the buffer; `truncated` is set when the
+/// buffer ends before `size` bytes.
+pub struct TarEntry {
+    pub name: str
+    pub typeflag: u8
+    pub mode: i64
+    pub size: u64
+    pub data_start: u64
+    pub data_end: u64
+    pub truncated: bool
+    /// Where the next header starts (after the content and its block padding).
+    pub next: u64
+}
+
+pub enum TarStep {
+    Entry(TarEntry)
+    End
+}
+
+@derive(Copy)
+priv enum TarFormat { Unknown, V7, Ustar, Gnu, Star }
+
+/// The entry whose header starts at `pos`, following PAX and GNU meta headers.
+pub fn tar_next(data: [u8], pos: u64) -> TarStep {
+    let at = pos
+    let pax_path = ""
+    let pax_size: Option<i64> = .None
+    let long_name = ""
+    loop {
+        if at > data.len() || data.len() - at < TAR_BLOCK {
+            return .End
+        }
+        let blk = data[at..at + TAR_BLOCK]
+        if all_zero(blk) {
+            return .End
+        }
+        let format = tar_format(blk)
+        if format is .Unknown {
+            return .End
+        }
+        let typeflag = blk[156]
+        let name = c_string(blk[0..100])
+        let ok = true
+        let size = parse_numeric(blk[124..136], mut ok)
+        let mode = parse_numeric(blk[100..108], mut ok)
+        let _ = parse_numeric(blk[108..116], mut ok)
+        let _ = parse_numeric(blk[116..124], mut ok)
+        let _ = parse_numeric(blk[136..148], mut ok)
+        let prefix = ""
+        if !(format is .V7) {
+            let _ = parse_numeric(blk[329..337], mut ok)
+            let _ = parse_numeric(blk[337..345], mut ok)
+            match format {
+                .Ustar => {
+                    prefix = c_string(blk[345..500])
+                }
+                .Star => {
+                    prefix = c_string(blk[345..476])
+                    let _ = parse_numeric(blk[476..488], mut ok)
+                    let _ = parse_numeric(blk[488..500], mut ok)
+                }
+                .Gnu => {
+                    let gnu_ok = true
+                    if blk[345] != 0 {
+                        let _ = parse_numeric(blk[345..357], mut gnu_ok)
+                    }
+                    if blk[357] != 0 {
+                        let _ = parse_numeric(blk[357..369], mut gnu_ok)
+                    }
+                    if !gnu_ok {
+                        let s = c_string(blk[345..500])
+                        if is_ascii(s) {
+                            prefix = s
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !ok {
+            return .End
+        }
+        if prefix.len() > 0 {
+            let joined = prefix.clone()
+            joined.push("/")
+            joined.push(name)
+            name = joined
+        }
+        let start = at + TAR_BLOCK
+        if size < 0 {
+            return .End
+        }
+        let nb = if header_only(typeflag) { 0 } else { size.to_u64() }
+        let padded = nb + block_padding(nb)
+        if typeflag == 'x' || typeflag == 'g' || typeflag == 'L' || typeflag == 'K' {
+            if nb > TAR_MAX_SPECIAL || start > data.len() || data.len() - start < nb {
+                return .End
+            }
+            let body = data[start..start + nb]
+            if typeflag == 'x' || typeflag == 'g' {
+                let recs = parse_pax(body)
+                let .Some(records) = recs else { return .End }
+                if typeflag == 'g' {
+                    return .Entry(TarEntry { name, typeflag, mode, size: 0, data_start: start, data_end: start, truncated: false, next: start + padded })
+                }
+                // A later PAX header replaces an earlier one, as Go's reader does.
+                pax_path = ""
+                pax_size = .None
+                for rec in records {
+                    let (k, v) = rec
+                    if v.is_empty() {
+                        continue
+                    }
+                    if k == "path" {
+                        pax_path = v.clone()
+                    } else if k == "size" {
+                        let .Some(n) = parse_decimal_i64(v) else { return .End }
+                        pax_size = .Some(n)
+                    } else if k == "uid" || k == "gid" {
+                        if parse_decimal_i64(v) is .None {
+                            return .End
+                        }
+                    } else if k == "atime" || k == "mtime" || k == "ctime" {
+                        if !valid_pax_time(v) {
+                            return .End
+                        }
+                    }
+                }
+            } else if typeflag == 'L' {
+                long_name = c_string(body)
+            }
+            if start + padded > data.len() {
+                return .End
+            }
+            at = start + padded
+            continue
+        }
+        if pax_path.len() > 0 {
+            name = pax_path.clone()
+        }
+        if pax_size is .Some(ps) {
+            size = ps
+        }
+        if long_name.len() > 0 {
+            name = long_name.clone()
+        }
+        if typeflag == 0 {
+            typeflag = if name.ends_with("/") { '5' } else { '0' }
+        }
+        if size < 0 {
+            return .End
+        }
+        let body_len = if header_only(typeflag) { 0 } else { size.to_u64() }
+        let data_start = start
+        if typeflag == 'S' {
+            // Old GNU sparse files continue their sparse map in extension blocks.
+            let ext = blk[482] != 0
+            while ext {
+                if data_start > data.len() || data.len() - data_start < TAR_BLOCK {
+                    return .End
+                }
+                ext = data[data_start + 504] != 0
+                data_start += TAR_BLOCK
+            }
+        }
+        let avail = if data_start >= data.len() { 0 } else { data.len() - data_start }
+        let end = data_start + std.num.min(avail, body_len)
+        return .Entry(TarEntry {
+            name,
+            typeflag,
+            mode,
+            size: body_len,
+            data_start,
+            data_end: end,
+            truncated: avail < body_len,
+            next: data_start + body_len + block_padding(body_len),
+        })
+    }
+}
+
+/// Go's `tar.Reader.Next` succeeds on the first header (mholt `Tar.Match` by stream).
+pub fn tar_first_ok(data: [u8]) -> bool {
+    tar_next(data, 0) is .Entry(_)
+}
+
+/// `hdr.FileInfo().Mode().IsRegular()` for a tar header.
+pub fn tar_is_regular(e: TarEntry) -> bool {
+    let t = e.typeflag
+    if t == '2' || t == '3' || t == '4' || t == '5' || t == '6' {
+        return false
+    }
+    // fs.FileMode(mode) keeps the low 32 bits; c_ISDIR, c_ISFIFO, c_ISLNK, c_ISBLK,
+    // c_ISCHR and c_ISSOCK are compared after clearing 07777.
+    let m = (e.mode & 0xFFFFF000).to_u64()
+    !(m == 0x4000 || m == 0x1000 || m == 0xA000 || m == 0x6000 || m == 0x2000 || m == 0xC000)
+}
+
+priv fn header_only(t: u8) -> bool {
+    t == '1' || t == '2' || t == '3' || t == '4' || t == '5' || t == '6'
+}
+
+priv fn block_padding(n: u64) -> u64 {
+    (TAR_BLOCK - n % TAR_BLOCK) % TAR_BLOCK
+}
+
+priv fn all_zero(b: [u8]) -> bool {
+    for c in b {
+        if c != 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 0x80 {
+            return false
+        }
+    }
+    true
+}
+
+/// Go's `parser.parseString`: the bytes up to the first NUL.
+priv fn c_string(b: [u8]) -> str {
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 {
+        n += 1
+    }
+    bytes_to_str(b[0..n])
+}
+
+/// Bytes as Go's JSON encoder writes a Go string holding them: valid UTF-8 is kept and
+/// each byte of an ill-formed sequence becomes U+FFFD.
+pub fn bytes_to_str(b: [u8]) -> str {
+    let whole = try std.text.from_utf8_slice(b)
+    if whole is .Ok(s) {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    let i: u64 = 0
+    while i < b.len() {
+        let n = utf8_seq_len(b, i)
+        if n == 0 {
+            out.push_str("\u{FFFD}")
+            i += 1
+        } else {
+            out.push_bytes(b[i..i + n])
+            i += n
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// The length of the valid UTF-8 sequence at `i`, or 0.
+priv fn utf8_seq_len(b: [u8], i: u64) -> u64 {
+    let c = b[i]
+    if c < 0x80 {
+        return 1
+    }
+    let n: u64 = if c >= 0xC2 && c <= 0xDF { 2 } else if c >= 0xE0 && c <= 0xEF { 3 } else if c >= 0xF0 && c <= 0xF4 { 4 } else { 0 }
+    if n == 0 || b.len() - i < n {
+        return 0
+    }
+    let lo: u8 = if c == 0xE0 { 0xA0 } else if c == 0xF0 { 0x90 } else { 0x80 }
+    let hi: u8 = if c == 0xED { 0x9F } else if c == 0xF4 { 0x8F } else { 0xBF }
+    if b[i + 1] < lo || b[i + 1] > hi {
+        return 0
+    }
+    for k in 2..n {
+        if b[i + k] < 0x80 || b[i + k] > 0xBF {
+            return 0
+        }
+    }
+    n
+}
+
+/// `block.getFormat`: the checksum must match the unsigned or signed byte sum.
+priv fn tar_format(blk: [u8]) -> TarFormat {
+    let ok = true
+    let want = parse_octal(blk[148..156], mut ok)
+    if !ok {
+        return .Unknown
+    }
+    let unsigned: i64 = 0
+    let signed: i64 = 0
+    for i in 0..TAR_BLOCK {
+        let c = if i >= 148 && i < 156 { ' ' } else { blk[i] }
+        unsigned += c.to_i64()
+        signed += if c >= 0x80 { c.to_i64() - 256 } else { c.to_i64() }
+    }
+    if want != unsigned && want != signed {
+        return .Unknown
+    }
+    let ustar = blk[257] == 'u' && blk[258] == 's' && blk[259] == 't' && blk[260] == 'a' && blk[261] == 'r'
+    if ustar && blk[262] == 0 {
+        if blk[508] == 't' && blk[509] == 'a' && blk[510] == 'r' && blk[511] == 0 {
+            return .Star
+        }
+        return .Ustar
+    }
+    if ustar && blk[262] == ' ' && blk[263] == ' ' && blk[264] == 0 {
+        return .Gnu
+    }
+    .V7
+}
+
+/// `parser.parseNumeric`: base-256 when the high bit is set, else octal.
+priv fn parse_numeric(b: [u8], mut ok: bool) -> i64 {
+    if b.len() > 0 && b[0] & 0x80 != 0 {
+        let inv: u8 = if b[0] & 0x40 != 0 { 0xFF } else { 0 }
+        let x: u64 = 0
+        for i in 0..b.len() {
+            let c = b[i] ^ inv
+            if i == 0 {
+                c = c & 0x7F
+            }
+            if (x >> 56) > 0 {
+                ok = false
+                return 0
+            }
+            x = (x << 8) | c.to_u64()
+        }
+        if (x >> 63) > 0 {
+            ok = false
+            return 0
+        }
+        if inv == 0xFF {
+            return -(x.to_i64()) - 1
+        }
+        return x.to_i64()
+    }
+    parse_octal(b, mut ok)
+}
+
+/// `parser.parseOctal`: trim spaces and NULs, cut at a NUL, then strconv.ParseUint(s, 8, 64).
+priv fn parse_octal(b: [u8], mut ok: bool) -> i64 {
+    let lo: u64 = 0
+    let hi = b.len()
+    while lo < hi && (b[lo] == ' ' || b[lo] == 0) {
+        lo += 1
+    }
+    while hi > lo && (b[hi - 1] == ' ' || b[hi - 1] == 0) {
+        hi -= 1
+    }
+    if lo == hi {
+        return 0
+    }
+    let end = lo
+    while end < hi && b[end] != 0 {
+        end += 1
+    }
+    if end == lo {
+        ok = false
+        return 0
+    }
+    let x: u64 = 0
+    for i in lo..end {
+        let c = b[i]
+        if c < '0' || c > '7' || (x >> 61) > 0 {
+            ok = false
+            return 0
+        }
+        x = (x << 3) | (c - '0').to_u64()
+    }
+    x.to_i64()
+}
+
+/// strconv.ParseInt(s, 10, 64).
+priv fn parse_decimal_i64(s: str) -> Option<i64> {
+    let i: u64 = 0
+    let neg = false
+    if s.len() > 0 && (s.byte(0) == '+' || s.byte(0) == '-') {
+        neg = s.byte(0) == '-'
+        i = 1
+    }
+    if i == s.len() {
+        return .None
+    }
+    let x: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+        let d = (c - '0').to_u64()
+        if x > (std.u64.MAX - d) / 10 {
+            return .None
+        }
+        x = x * 10 + d
+        i += 1
+    }
+    if neg {
+        if x > 9223372036854775808 {
+            return .None
+        }
+        if x == 9223372036854775808 {
+            return .Some(std.i64.MIN)
+        }
+        return .Some(-(x.to_i64()))
+    }
+    if x > 9223372036854775807 {
+        return .None
+    }
+    .Some(x.to_i64())
+}
+
+priv fn valid_pax_time(v: str) -> bool {
+    let dot = v.find(".") ?? v.len()
+    if parse_decimal_i64(v[0..dot]) is .None {
+        return false
+    }
+    if dot + 1 >= v.len() {
+        return true
+    }
+    for i in dot + 1..v.len() {
+        let c = v.byte(i)
+        if c < '0' || c > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// `parsePAX`: "%d %s=%s\n" records. None on a malformed record (ErrHeader).
+priv fn parse_pax(body: [u8]) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    let pos: u64 = 0
+    let sparse_count: u64 = 0
+    while pos < body.len() {
+        let rest = body[pos..body.len()]
+        let sp: u64 = 0
+        while sp < rest.len() && rest[sp] != ' ' {
+            sp += 1
+        }
+        if sp == rest.len() {
+            return .None
+        }
+        let n_str = rest[0..sp]
+        let n: u64 = 0
+        if n_str.len() == 0 {
+            return .None
+        }
+        let start_digit: u64 = if n_str[0] == '+' || n_str[0] == '-' { 1 } else { 0 }
+        if n_str.len() > 0 && n_str[0] == '-' {
+            return .None
+        }
+        if start_digit == n_str.len() {
+            return .None
+        }
+        for i in start_digit..n_str.len() {
+            let c = n_str[i]
+            if c < '0' || c > '9' || n > 1000000000000 {
+                return .None
+            }
+            n = n * 10 + (c - '0').to_u64()
+        }
+        if n < 5 || n > rest.len() || n <= sp + 1 {
+            return .None
+        }
+        let rec = rest[sp + 1..n - 1]
+        if rest[n - 1] != '\n' {
+            return .None
+        }
+        let eq: u64 = 0
+        while eq < rec.len() && rec[eq] != '=' {
+            eq += 1
+        }
+        if eq == rec.len() || eq == 0 {
+            return .None
+        }
+        let k = bytes_to_str(rec[0..eq])
+        let vb = rec[eq + 1..rec.len()]
+        let v = bytes_to_str(vb)
+        let path_like = k == "path" || k == "linkpath" || k == "uname" || k == "gname"
+        if path_like {
+            for c in vb {
+                if c == 0 {
+                    return .None
+                }
+            }
+        } else {
+            for c in rec[0..eq] {
+                if c == 0 {
+                    return .None
+                }
+            }
+        }
+        if k == "GNU.sparse.offset" || k == "GNU.sparse.numbytes" {
+            let want_offset = sparse_count % 2 == 0
+            if (want_offset && k != "GNU.sparse.offset") || (!want_offset && k != "GNU.sparse.numbytes") || v.contains(",") {
+                return .None
+            }
+            sparse_count += 1
+        } else {
+            out.push((k, v))
+        }
+        pos += n
+    }
+    .Some(out)
+}

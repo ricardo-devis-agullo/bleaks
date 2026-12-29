@@ -1,0 +1,276 @@
+namespace bleaks.guards
+
+// guards/testdata/equivalence.txt holds, for ~3000 fragments, the ranges betterleaks v2.0.3
+// searches with each rule's regex and the matches it finds there, dumped by betterleaks' own
+// code (tools/guards/gen.sh fixture, BleaksSearches in tools/guards/overlay/export.go). The
+// fragments are files of the benchmark corpora and of betterleaks' testdata, by path and hash,
+// and the rules' own test inputs, which stay out of the repository (they are full of realistic
+// fake secrets): generate them with
+//   tools/guards/gen.sh ruletests > /tmp/bleaks-guards-ruletests.txt
+// Override the locations with BLEAKS_CORPORA, BETTERLEAKS_SRC and GUARDS_RULETESTS. Run with
+// `--show-output` for the regex input the windows and guards save.
+
+priv struct Expected {
+    priv id: str
+    priv ranges: Vec<Span>
+    priv matches: Vec<Span>
+}
+
+priv struct Fragment {
+    priv name: str
+    priv len: u64
+    priv hash: str
+    priv eligible: u64 = 0
+    priv searches: Vec<Expected> = []
+}
+
+priv fn parse_spans(s: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    if s == "-" {
+        return out
+    }
+    for part in s.split(",") {
+        let ends = part.split("-")
+        out.push(Span { start: std.num.parse_u64(ends[0]) ?? 0, end: std.num.parse_u64(ends[1]) ?? 0 })
+    }
+    out
+}
+
+priv fn parse_fixture(text: str) -> Vec<Fragment> {
+    let out: Vec<Fragment> = []
+    for line in text.lines() {
+        if line.starts_with("F ") {
+            let f = line.split(" ")
+            out.push(Fragment { name: f[1].clone(), len: std.num.parse_u64(f[2]) ?? 0, hash: f[3].clone() })
+        } else if line.starts_with("E ") {
+            let last = out.len() - 1
+            out[last].eligible = std.num.parse_u64(line.split(" ")[1]) ?? 0
+        } else if line.starts_with("S ") {
+            let f = line.split(" ")
+            let last = out.len() - 1
+            out[last].searches.push(Expected { id: f[1].clone(), ranges: parse_spans(f[2]), matches: parse_spans(f[3]) })
+        }
+    }
+    out
+}
+
+/// `ruletests/<id>/<n>` inputs: records of "name length\n", the bytes, "\n".
+priv fn parse_ruletests(data: [u8]) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let i: u64 = 0
+    while i < data.len() {
+        let nl = std.bytes.find_byte(data, i, data.len(), '\n')
+        let header = std.text.from_utf8_slice(data[i..nl]) ?? ""
+        let parts = header.split(" ")
+        let n = std.num.parse_u64(parts[1]) ?? 0
+        out.insert(parts[0].clone(), std.text.from_utf8_slice(data[nl + 1..nl + 1 + n]) ?? "")
+        i = nl + 2 + n
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn fnv64a(data: [u8]) -> str {
+    let h: u64 = 0xcbf29ce484222325
+    for b in data {
+        h = h ^ b.to_u64()
+        h = h * 0x100000001b3
+    }
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for k in 0..16 {
+        out.push_byte(digits.byte((h >> (60 - 4 * k)) & 15))
+    }
+    out.to_str() ?? ""
+}
+
+/// Go's `FindAllStringIndex`: successive leftmost-first matches; an empty match right after
+/// the previous match is skipped (regexp.go `allMatches`).
+priv fn find_all(m: regex.Matcher, hay: str) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let b: [u8] = hay
+    let from: u64 = 0
+    let prev_end: Option<u64> = .None
+    while from <= b.len() {
+        let .Some(sp) = m.find_bytes_at(b, from) else { break }
+        let .Some(caps) = m.captures_at(hay, sp.lo) else { break }
+        let (s, e) = caps.group(0) ?? (sp.lo, sp.hi)
+        if s == e {
+            if prev_end != .Some(e) {
+                out.push(Span { start: s, end: e })
+            }
+            from = if e >= b.len() { e + 1 } else { e + utf8_width(b[e]) }
+        } else {
+            out.push(Span { start: s, end: e })
+            from = e
+        }
+        prev_end = .Some(e)
+    }
+    out
+}
+
+priv fn utf8_width(lead: u8) -> u64 {
+    if lead < 0xc0 { 1 } else if lead < 0xe0 { 2 } else if lead < 0xf0 { 3 } else { 4 }
+}
+
+priv fn show_spans(xs: [Span]) -> str {
+    if xs.is_empty() {
+        return "-"
+    }
+    let parts: Vec<str> = []
+    for x in xs {
+        parts.push("${x.start}-${x.end}")
+    }
+    std.text.join(parts, ",")
+}
+
+priv fn mb(bytes: u64) -> str {
+    "${bytes / 1000000}.${(bytes % 1000000) / 100000}"
+}
+
+priv fn percent_saved(after: u64, before: u64) -> str {
+    if before == 0 {
+        return "-"
+    }
+    let tenths = 1000 - (after * 1000 + before / 2) / before
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+@tag("corpora")
+test "windows and guards give the regexes exactly betterleaks' input and matches" {
+    provide { std.sys.Host } {
+        let corpora = std.sys.Env.var("BLEAKS_CORPORA") ?? "/tmp/bleak-benchmark-corpora.noindex"
+        let reference = std.sys.Env.var("BETTERLEAKS_SRC") ?? "../betterleaks"
+        let ruletests_path = std.sys.Env.var("GUARDS_RULETESTS") ?? "/tmp/bleaks-guards-ruletests.txt"
+        let fixture = parse_fixture(std.sys.Fs.read_text("guards/testdata/equivalence.txt")?)
+        let ruletests = parse_ruletests(std.sys.Fs.read(ruletests_path)?)
+        let t = default_table()
+        let sc = t.scratch()
+        let out = Ranges {}
+        let compiled: Map<u64, regex.Matcher> = Map.new()
+        let admitted: Vec<bool> = Vec.filled(t.rules.len(), false)
+        let window_diffs: Vec<str> = []
+        let match_diffs: Vec<str> = []
+        let missing: Vec<str> = []
+        let fragments: u64 = 0
+        let total_bytes: u64 = 0
+        let gate_runs: u64 = 0
+        let gate_bytes: u64 = 0
+        let rules_run: u64 = 0
+        let regex_calls: u64 = 0
+        let regex_bytes: u64 = 0
+        let matches: u64 = 0
+        for f in fixture {
+            let text: str = ""
+            if f.name.starts_with("ruletests/") {
+                let .Some(input) = ruletests.lookup(f.name) else {
+                    missing.push(f.name.clone())
+                    continue
+                }
+                text = input
+            } else {
+                let path = if f.name.starts_with("corpora/") {
+                    std.path.join(corpora, f.name.replace("corpora/", ""))
+                } else {
+                    std.path.join(std.path.join(reference, "testdata"), f.name.replace("testdata/", ""))
+                }
+                let data = std.sys.Fs.read(path) catch { e => {
+                    missing.push("${f.name}: $e")
+                    continue
+                } }
+                if data.len() < f.len {
+                    missing.push(f.name.clone())
+                    continue
+                }
+                text = std.text.from_utf8_slice(data[0..f.len])?
+            }
+            let tb: [u8] = text
+            if fnv64a(tb) != f.hash {
+                missing.push("${f.name} (changed)")
+                continue
+            }
+            fragments += 1
+            total_bytes += tb.len()
+            t.prepare(tb, mut sc)
+            // The keyword gate alone: what bleak runs, every admitted rule over the whole text.
+            for i in 0..admitted.len() {
+                admitted[i] = false
+            }
+            for h in sc.hits {
+                for ri in t.keyword_rules[h.pattern.to_u64()] {
+                    admitted[ri.to_u64()] = true
+                }
+            }
+            for ri in t.no_keyword {
+                admitted[ri.to_u64()] = true
+            }
+            let eligible: u64 = 0
+            for ri in 0..t.rules.len() {
+                if admitted[ri] && t.rules[ri].has_regex {
+                    eligible += 1
+                }
+            }
+            if eligible != f.eligible {
+                window_diffs.push("${f.name}: $eligible rules admitted by keywords, betterleaks ${f.eligible}")
+            }
+            gate_runs += eligible
+            gate_bytes += eligible * tb.len()
+            let k: u64 = 0
+            for ri in 0..t.rules.len() {
+                if !t.ranges(ri, tb, sc, mut out) {
+                    continue
+                }
+                let id = t.rules[ri].id.clone()
+                rules_run += 1
+                regex_calls += out.spans.len()
+                for s in out.spans {
+                    regex_bytes += s.end - s.start
+                }
+                if k >= f.searches.len() || f.searches[k].id != id {
+                    window_diffs.push("${f.name}: $id searches ${show_spans(out.spans)}, betterleaks does not run it")
+                    continue
+                }
+                let want = f.searches[k]
+                k += 1
+                if out.spans != want.ranges {
+                    window_diffs.push("${f.name}: $id searches ${show_spans(out.spans)}, betterleaks ${show_spans(want.ranges)}")
+                    continue
+                }
+                if !compiled.contains(ri) {
+                    compiled.insert(ri, bleaks.config.compile_regex(t.rules[ri].regex)?)
+                }
+                let m = compiled.get(ri)?
+                let found: Vec<Span> = []
+                for s in out.spans {
+                    for x in find_all(m, text[s.start..s.end]) {
+                        found.push(Span { start: x.start + s.start, end: x.end + s.start })
+                    }
+                }
+                matches += found.len()
+                if found != want.matches {
+                    match_diffs.push("${f.name}: $id matches ${show_spans(found)}, betterleaks ${show_spans(want.matches)}")
+                }
+            }
+            while k < f.searches.len() {
+                window_diffs.push("${f.name}: betterleaks searches ${f.searches[k].id} ${show_spans(f.searches[k].ranges)}, bleaks does not")
+                k += 1
+            }
+        }
+        for d in window_diffs {
+            std.sys.Stdio.eprintln("window: $d")
+        }
+        for d in match_diffs {
+            std.sys.Stdio.eprintln("match: $d")
+        }
+        for d in missing {
+            std.sys.Stdio.eprintln("missing fragment: $d")
+        }
+        std.sys.Stdio.eprintln("guards equivalence: $fragments fragments (${mb(total_bytes)} MB), $rules_run rule searches, $matches matches")
+        std.sys.Stdio.eprintln("keyword gate only: $gate_runs regex runs over ${mb(gate_bytes)} MB")
+        std.sys.Stdio.eprintln("windows and guards: $regex_calls regex runs over ${mb(regex_bytes)} MB (${percent_saved(regex_calls, gate_runs)} fewer runs, ${percent_saved(regex_bytes, gate_bytes)} less text)")
+        assert missing.is_empty()
+        assert fragments == fixture.len()
+        assert window_diffs.is_empty()
+        assert match_diffs.is_empty()
+    }
+}

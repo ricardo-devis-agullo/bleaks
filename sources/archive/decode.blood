@@ -1,0 +1,138 @@
+namespace bleaks.sources.archive
+
+// Decoders for the compression formats betterleaks recognises. Each returns the bytes it
+// could decode and how the stream ended, so callers can mirror Go readers that hand out
+// data before reporting an error. gzip, zlib, raw deflate and zstd use `std.compress`;
+// bzip2, xz, lzip, lz4 and Snappy framing are implemented in this directory. MinLZ and
+// Brotli have no decoder (Status.Unsupported).
+
+/// klauspost/compress/zstd's default window ceiling (`MaxWindowSize`, 512 MiB).
+priv const ZSTD_MAX_WINDOW: u64 = 536870912
+
+pub fn decompress(comp: Compression, data: [u8]) -> Content {
+    match comp {
+        .Gz => decode_gzip(data),
+        .Zstd => decode_zstd(data),
+        .Zlib => decode_zlib(data),
+        .Bz2 => decode_bzip2(data),
+        .Xz => decode_xz(data),
+        .Lz4 => decode_lz4(data),
+        .Lzip => decode_lzip(data),
+        .Snappy => decode_snappy(data),
+        .MinLz | .Brotli => Content { data: [], status: .Unsupported },
+    }
+}
+
+/// Whether the Go decoder's constructor (`OpenReader`) succeeds or fails with exactly
+/// io.EOF. gzip, xz and lzip read and check their stream header there; the others are
+/// lazy.
+pub fn decoder_opens(comp: Compression, data: [u8]) -> bool {
+    match comp {
+        .Gz => gzip_header_len(data) is .Some(_),
+        .Xz => xz_stream_header_ok(data),
+        .Lzip => lzip_header_ok(data),
+        _ => true,
+    }
+}
+
+/// compress/gzip `Reader.readHeader`: the header length, or None on any error.
+priv fn gzip_header_len(d: [u8]) -> Option<u64> {
+    if d.len() < 10 || d[0] != 0x1F || d[1] != 0x8B || d[2] != 8 {
+        return .None
+    }
+    let flg = d[3]
+    let pos: u64 = 10
+    if flg & 4 != 0 {
+        if d.len() - pos < 2 {
+            return .None
+        }
+        let n = d[pos].to_u64() | (d[pos + 1].to_u64() << 8)
+        pos += 2
+        if d.len() - pos < n {
+            return .None
+        }
+        pos += n
+    }
+    for bit in [8u8, 16] {
+        if flg & bit != 0 {
+            // readString: at most 511 bytes before the NUL.
+            let i: u64 = 0
+            loop {
+                if i >= 512 || pos + i >= d.len() {
+                    return .None
+                }
+                if d[pos + i] == 0 {
+                    break
+                }
+                i += 1
+            }
+            pos += i + 1
+        }
+    }
+    if flg & 2 != 0 {
+        if d.len() - pos < 2 {
+            return .None
+        }
+        let want = d[pos].to_u64() | (d[pos + 1].to_u64() << 8)
+        let got = std.hash.crc32(d[0..pos]).to_u64() & 0xFFFF
+        if want != got {
+            return .None
+        }
+        pos += 2
+    }
+    .Some(pos)
+}
+
+priv fn status_of_gzip(e: std.compress.gzip.Error) -> Status {
+    if e is .Truncated { .Truncated } else { .Corrupt }
+}
+
+pub fn decode_gzip(data: [u8]) -> Content {
+    let out: Vec<u8> = []
+    let dec = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+    let pushed = try dec.push_bounded(data, std.u64.MAX, mut out)
+    if pushed is .Err(e) {
+        return Content { data: out, status: status_of_gzip(e) }
+    }
+    let fin = try dec.finish(mut out)
+    if fin is .Err(e) {
+        return Content { data: out, status: status_of_gzip(e) }
+    }
+    Content { data: out, status: .Ok }
+}
+
+pub fn decode_zstd(data: [u8]) -> Content {
+    let out: Vec<u8> = []
+    let opts = std.compress.zstd.DecodeOptions { max_out: std.u64.MAX, max_window: ZSTD_MAX_WINDOW }
+    let dec = std.compress.zstd.Decoder.with_options(opts)
+    let pushed = try dec.push_bounded(data, std.u64.MAX, mut out)
+    if pushed is .Err(e) {
+        return Content { data: out, status: if e is .Truncated { .Truncated } else { .Corrupt } }
+    }
+    let fin = try dec.finish(mut out)
+    if fin is .Err(e) {
+        return Content { data: out, status: if e is .Truncated { .Truncated } else { .Corrupt } }
+    }
+    Content { data: out, status: .Ok }
+}
+
+priv fn deflate_options() -> std.compress.deflate.Options {
+    std.compress.deflate.Options { max_out: std.u64.MAX, max_blocks: std.u64.MAX, ..std.compress.deflate.Options.default() }
+}
+
+pub fn decode_zlib(data: [u8]) -> Content {
+    let res = try std.compress.deflate.inflate_zlib(data, deflate_options())
+    match res {
+        .Ok(v) => Content { data: v, status: .Ok },
+        .Err(e) => Content { data: [], status: if e is .Truncated { .Truncated } else { .Corrupt } },
+    }
+}
+
+/// A raw deflate stream (zip method 8); bytes after the final block are ignored.
+pub fn inflate_stream(data: [u8]) -> Content {
+    let res = try std.compress.deflate.inflate_consumed(data, deflate_options(), std.compress.deflate.WINDOW)
+    match res {
+        .Ok(r) => Content { data: r.bytes, status: .Ok },
+        .Err(e) => Content { data: [], status: if e is .Truncated { .Truncated } else { .Corrupt } },
+    }
+}

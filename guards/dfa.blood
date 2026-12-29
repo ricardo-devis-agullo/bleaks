@@ -1,0 +1,93 @@
+namespace bleaks.guards
+
+/// A guard examines at most this many bytes per hit (`maxGuardBytes`).
+pub const MAX_GUARD_BYTES: u64 = 512
+
+/// A compiled guard DFA (`guardDFA`, scan/context_guard.go:614-620): it recognizes the strings
+/// that can begin an expression (or, for a reversed one, end it). State 0 is dead. The tables
+/// stay in the compact text form table.blood stores them in: `classes` has one character per
+/// ASCII byte (class + '0'), `next` two per transition (`(c0 - 48) * 64 + (c1 - 48)`, row
+/// `state * stride`), `accept` a `1` per accepting state.
+pub struct Dfa {
+    pub classes: str
+    pub stride: u64
+    pub next: str
+    pub accept: str
+    pub start: u64
+}
+
+@inline
+priv fn Dfa.accepts(d: Dfa, state: u64) -> bool {
+    d.accept.byte(state) == '1'
+}
+
+@inline
+priv fn Dfa.step(d: Dfa, state: u64, b: u8) -> u64 {
+    let i = 2 * (state * d.stride + (d.classes.byte(b.to_u64()) - 48).to_u64())
+    (d.next.byte(i) - 48).to_u64() * 64 + (d.next.byte(i + 1) - 48).to_u64()
+}
+
+/// `lazyGuardDFA.forward` (scan/context_guard.go:656-680): can a match continue from `pos`?
+/// Non-ASCII bytes and the end of the examined stretch accept.
+pub fn Dfa.forward(d: Dfa, text: [u8], pos: u64) -> bool {
+    let n = text.len()
+    let limit = std.num.min(n, pos + MAX_GUARD_BYTES)
+    let state = d.start
+    let i = pos
+    loop {
+        if d.accepts(state) {
+            return true
+        }
+        if i == n {
+            return false
+        }
+        if i == limit || text[i] >= 128 {
+            return true
+        }
+        state = d.step(state, text[i])
+        if state == 0 {
+            return false
+        }
+        i += 1
+    }
+}
+
+/// `lazyGuardDFA.backward` (scan/context_guard.go:682-706): can the text before `pos` end the
+/// syntax preceding the keyword? The DFA is built from the reversed syntax.
+pub fn Dfa.backward(d: Dfa, text: [u8], pos: u64) -> bool {
+    let limit = if pos > MAX_GUARD_BYTES { pos - MAX_GUARD_BYTES } else { 0 }
+    let state = d.start
+    let i = pos
+    loop {
+        if d.accepts(state) {
+            return true
+        }
+        if i == 0 {
+            return false
+        }
+        if i == limit || text[i - 1] >= 128 {
+            return true
+        }
+        state = d.step(state, text[i - 1])
+        if state == 0 {
+            return false
+        }
+        i -= 1
+    }
+}
+
+/// `forward` with DFA `d` of the table; no DFA leaves the side unconstrained.
+pub fn Table.forward(t: Table, d: Option<u32>, text: [u8], pos: u64) -> bool {
+    if d is .Some(i) {
+        return t.dfas[i.to_u64()].forward(text, pos)
+    }
+    true
+}
+
+/// `backward` with DFA `d` of the table; no DFA leaves the side unconstrained.
+pub fn Table.backward(t: Table, d: Option<u32>, text: [u8], pos: u64) -> bool {
+    if d is .Some(i) {
+        return t.dfas[i.to_u64()].backward(text, pos)
+    }
+    true
+}

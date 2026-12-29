@@ -1,0 +1,374 @@
+namespace bleaks.sources.archive
+
+priv const SECRET_TEXT: str = "key = AKIAFAKEFAKEFAKE0000\nkey = AKIAFAKEFAKEFAKE0000\nkey = AKIAFAKEFAKEFAKE0000\n"
+
+priv struct Piece {
+    path: str
+    data: Vec<u8>
+}
+
+priv struct Run {
+    pieces: Vec<Piece>
+    warnings: Vec<str>
+}
+
+priv fn run_with(data: [u8], path: str, options: Options, skip: str -> bool) -> Run {
+    let pieces: Vec<Piece> = []
+    let report = expand(data, path, options, skip) { p, bytes =>
+        pieces.push(Piece { path: p.clone(), data: std.slice.to_vec(bytes) })
+    }
+    Run { pieces, warnings: report.warnings }
+}
+
+priv fn run(data: [u8], path: str) -> Run {
+    run_with(data, path, Options {}, { _ => false })
+}
+
+priv fn paths(r: Run) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in r.pieces {
+        out.push(p.path.clone())
+    }
+    out
+}
+
+priv fn text(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn octal(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    // width - 1 octal digits, then NUL
+    let digits: Vec<u8> = Vec.filled(width - 1, '0')
+    let x = v
+    let i = width - 1
+    while i > 0 {
+        i -= 1
+        digits[i] = '0' + (x & 7).to_u8()
+        x = x >> 3
+    }
+    out.push_bytes(digits)
+    out.push_byte(0)
+}
+
+/// A USTAR header block for `name` (≤ 100 bytes) followed by `data` and padding.
+priv fn tar_entry(mut out: std.bytes.Bytes, name: str, typeflag: u8, data: [u8]) {
+    let h = std.bytes.Bytes.new()
+    h.push_str(name)
+    for _ in name.len()..100 {
+        h.push_byte(0)
+    }
+    octal(mut h, 420, 8)
+    octal(mut h, 0, 8)
+    octal(mut h, 0, 8)
+    octal(mut h, data.len(), 12)
+    octal(mut h, 0, 12)
+    h.push_str("        ")
+    h.push_byte(typeflag)
+    for _ in 0..100 {
+        h.push_byte(0)
+    }
+    h.push_str("ustar")
+    h.push_byte(0)
+    h.push_str("00")
+    while h.len() < 512 {
+        h.push_byte(0)
+    }
+    let sum: u64 = 0
+    let v = h.view_of()
+    for i in 0..512u64 {
+        sum += v[i].to_u64()
+    }
+    let block = std.bytes.Bytes.into_vec(move h)
+    let digits: Vec<u8> = Vec.filled(6, '0')
+    let x = sum
+    let i: u64 = 6
+    while i > 0 {
+        i -= 1
+        digits[i] = '0' + (x & 7).to_u8()
+        x = x >> 3
+    }
+    for k in 0..6u64 {
+        block[148 + k] = digits[k]
+    }
+    block[154] = 0
+    block[155] = ' '
+    out.push_bytes(block)
+    out.push_bytes(data)
+    let pad = (512 - data.len() % 512) % 512
+    for _ in 0..pad {
+        out.push_byte(0)
+    }
+}
+
+priv fn tar_end(mut out: std.bytes.Bytes) {
+    for _ in 0..1024u64 {
+        out.push_byte(0)
+    }
+}
+
+priv fn tar_of(entries: Vec<(str, Vec<u8>)>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for e in entries {
+        let (name, data) = e
+        tar_entry(mut out, name, '0', data)
+    }
+    tar_end(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct ZipIn {
+    name: str
+    data: Vec<u8>
+    deflate: bool = false
+    unix_mode: u64 = 0x81A4
+}
+
+/// A zip archive (store or deflate, Unix creator) built the way Go's writer lays it out.
+priv fn zip_of(entries: Vec<ZipIn>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let central = std.bytes.Bytes.new()
+    for e in entries {
+        let offset = out.len()
+        let body = if e.deflate { std.compress.deflate.deflate(e.data) } else { e.data.clone() }
+        let method: u64 = if e.deflate { 8 } else { 0 }
+        let crc = std.hash.crc32(e.data)
+        out.push_u32_le(0x04034B50)
+        out.push_u16_le(20)
+        out.push_u16_le(0)
+        out.push_u16_le(method.to_u16())
+        out.push_u32_le(0)
+        out.push_u32_le(crc)
+        out.push_u32_le(body.len().to_u32())
+        out.push_u32_le(e.data.len().to_u32())
+        out.push_u16_le(e.name.len().to_u16())
+        out.push_u16_le(0)
+        out.push_str(e.name)
+        out.push_bytes(body)
+        central.push_u32_le(0x02014B50)
+        central.push_u16_le(0x0314)
+        central.push_u16_le(20)
+        central.push_u16_le(0)
+        central.push_u16_le(method.to_u16())
+        central.push_u32_le(0)
+        central.push_u32_le(crc)
+        central.push_u32_le(body.len().to_u32())
+        central.push_u32_le(e.data.len().to_u32())
+        central.push_u16_le(e.name.len().to_u16())
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u16_le(0)
+        central.push_u32_le((e.unix_mode << 16).to_u32())
+        central.push_u32_le(offset.to_u32())
+        central.push_str(e.name)
+    }
+    let dir_offset = out.len()
+    let dir_size = central.len()
+    out.push_bytes(central.view_of())
+    out.push_u32_le(0x06054B50)
+    out.push_u16_le(0)
+    out.push_u16_le(0)
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u16_le(entries.len().to_u16())
+    out.push_u32_le(dir_size.to_u32())
+    out.push_u32_le(dir_offset.to_u32())
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "a plain file is handed over unchanged under its own path" {
+    let r = run(text(SECRET_TEXT), "./src/a.go")
+    assert r.pieces.len() == 1
+    assert r.pieces[0].path == "./src/a.go"
+    assert r.pieces[0].data == text(SECRET_TEXT)
+    assert r.warnings.len() == 0
+}
+
+test "empty files yield nothing" {
+    let empty: Vec<u8> = []
+    assert run(empty, "e.txt").pieces.len() == 0
+}
+
+test "a gzip stream keeps the file's path" {
+    let gz = std.compress.gzip.compress(text(SECRET_TEXT))
+    let r = run(gz, "dir/c.txt.gz")
+    assert paths(r) == ["dir/c.txt.gz"]
+    assert r.pieces[0].data == text(SECRET_TEXT)
+}
+
+test "zstd and zlib streams decode by content" {
+    let z = std.compress.zstd.compress(text(SECRET_TEXT))
+    assert run(z, "noext").pieces[0].data == text(SECRET_TEXT)
+    let zz = std.compress.deflate.deflate_zlib(text(SECRET_TEXT))
+    let r = run(zz, "c.zz")
+    assert paths(r) == ["c.zz"]
+    assert r.pieces[0].data == text(SECRET_TEXT)
+}
+
+test "tar members get outer!inner paths cleaned like filepath.Clean" {
+    let out = std.bytes.Bytes.new()
+    tar_entry(mut out, "./a/s.txt", '0', text("one"))
+    tar_entry(mut out, "d/", '5', [])
+    tar_entry(mut out, "link", '2', [])
+    tar_entry(mut out, "x//y/../s.txt", '0', text("two"))
+    tar_entry(mut out, "empty.txt", '0', [])
+    tar_end(mut out)
+    let r = run(out.view_of(), "t.tar")
+    assert paths(r) == ["t.tar!a/s.txt", "t.tar!x/s.txt"]
+    assert r.pieces[1].data == text("two")
+}
+
+test "zip members are read in central-directory order with store and deflate" {
+    let z = zip_of([
+        ZipIn { name: "files/", data: [], unix_mode: 0x41ED },
+        ZipIn { name: "files/a.txt", data: text(SECRET_TEXT), deflate: true },
+        ZipIn { name: "files/lnk", data: text("target"), unix_mode: 0xA1FF },
+        ZipIn { name: "files/b.txt", data: text("plain") },
+    ])
+    let r = run(z, "z.zip")
+    assert paths(r) == ["z.zip!files/a.txt", "z.zip!files/b.txt"]
+    assert r.pieces[0].data == text(SECRET_TEXT)
+    assert r.pieces[1].data == text("plain")
+}
+
+test "nested archives join every level with !" {
+    let inner = zip_of([ZipIn { name: "c.txt", data: text(SECRET_TEXT) }, ZipIn { name: "d.gz", data: std.compress.gzip.compress(text("gz")) }])
+    let tgz = std.compress.gzip.compress(tar_of([("b.zip", inner)]))
+    let outer = zip_of([ZipIn { name: "a.tgz", data: tgz, deflate: true }])
+    let r = run(outer, "o.zip")
+    assert paths(r) == ["o.zip!a.tgz!b.zip!c.txt", "o.zip!a.tgz!b.zip!d.gz"]
+    assert r.pieces[1].data == text("gz")
+}
+
+test "archives beyond the depth limit are skipped, not scanned as text" {
+    let inner = zip_of([ZipIn { name: "s.txt", data: text(SECRET_TEXT) }])
+    let outer = zip_of([ZipIn { name: "in.zip", data: inner }, ZipIn { name: "top.txt", data: text("t") }])
+    let r = run_with(outer, "o.zip", Options { max_depth: 1 }, { _ => false })
+    assert paths(r) == ["o.zip!top.txt"]
+    assert r.warnings.len() == 1
+    // A gzip stream uses one depth level too.
+    let gz2 = std.compress.gzip.compress(std.compress.gzip.compress(text("x")))
+    assert run_with(gz2, "c.gz", Options { max_depth: 1 }, { _ => false }).pieces.len() == 0
+    assert run_with(gz2, "c.gz", Options { max_depth: 2 }, { _ => false }).pieces[0].data == text("x")
+}
+
+test "depth zero skips archive names and scans everything else as text" {
+    let z = zip_of([ZipIn { name: "s.txt", data: text("s") }])
+    let opts = Options { max_depth: 0 }
+    assert run_with(z, "a.zip", opts, { _ => false }).pieces.len() == 0
+    assert run_with(text("plain"), "fake.gz", opts, { _ => false }).pieces.len() == 0
+    let r = run_with(z, "a.bin", opts, { _ => false })
+    assert paths(r) == ["a.bin"]
+    assert r.warnings.len() == 0
+}
+
+test "name fallbacks follow betterleaks" {
+    // A .gz name whose content matches nothing stays a plain file.
+    assert paths(run(text(SECRET_TEXT), "state.gz")) == ["state.gz"]
+    // Other archive names with non-archive content are skipped entirely.
+    assert run(text(SECRET_TEXT), "fake.zip").pieces.len() == 0
+    assert run(text(SECRET_TEXT), "fake.tar.txt").pieces.len() == 0
+    assert run(text(SECRET_TEXT), "fake.XZ").pieces.len() == 0
+    // Magic bytes that fail to decode fall back to text when the name is not an archive's.
+    let bzh = text("BZh")
+    bzh.append_copy(text(SECRET_TEXT))
+    assert paths(run(bzh, "notes.txt")) == ["notes.txt"]
+}
+
+test "tgz and upper-case names are archives" {
+    let t = std.compress.gzip.compress(tar_of([("s.txt", text("s"))]))
+    assert paths(run(t, "x.TGZ")) == ["x.TGZ!s.txt"]
+    let z = zip_of([ZipIn { name: "s.txt", data: text("s") }])
+    assert paths(run(z, "UP.ZIP")) == ["UP.ZIP!s.txt"]
+}
+
+test "the prefilter sees inner and full member paths" {
+    let t = tar_of([("keep.txt", text("k")), ("skip.txt", text("s")), ("sub/x.txt", text("x"))])
+    let r = run_with(t, "t.tar", Options {}, { p => p == "skip.txt" || p == "t.tar!sub/x.txt" })
+    assert paths(r) == ["t.tar!keep.txt"]
+}
+
+test "a truncated tar.gz keeps the members before the cut" {
+    let big: Vec<u8> = Vec.filled(4000, 'b')
+    let t = tar_of([("a.txt", text(SECRET_TEXT)), ("b.txt", big)])
+    let gz = std.compress.gzip.compress(t)
+    let cut = gz.slice(0, gz.len() - 40)
+    let r = run(cut, "t.tar.gz")
+    assert r.pieces.len() >= 1
+    assert r.pieces[0].path == "t.tar.gz!a.txt"
+}
+
+test "archive-only mode drops plain content" {
+    let opts = Options { archive_only: true }
+    assert run_with(text("plain"), "blob", opts, { _ => false }).pieces.len() == 0
+    let z = zip_of([ZipIn { name: "s.txt", data: text("s") }])
+    assert paths(run_with(z, "blob", opts, { _ => false })) == ["blob!s.txt"]
+}
+
+test "bzip2 xz lzip lz4 and snappy streams decode" {
+    let bz: Vec<u8> = [0x42, 0x5A, 0x68, 0x39, 0x31, 0x41, 0x59, 0x26, 0x53, 0x59, 0xE6, 0xBE, 0x17, 0x3D, 0x00, 0x00, 0x28, 0x5D, 0x80, 0x40, 0x10, 0x40, 0x00, 0x40, 0x02, 0x23, 0x28, 0x02, 0x08, 0x00, 0x20, 0x20, 0x00, 0x31, 0x00, 0xD0, 0x00, 0xDE, 0xAA, 0x10, 0xC2, 0x7A, 0x61, 0x65, 0x3D, 0x61, 0x26, 0x5F, 0x36, 0xDA, 0x4B, 0xB8, 0x93, 0xC8, 0xE2, 0xEB, 0x48, 0xA7, 0xEA, 0x74, 0x5D, 0xC9, 0x14, 0xE1, 0x42, 0x43, 0x9A, 0xF8, 0x5C, 0xF4]
+    let xz: Vec<u8> = [0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00, 0x00, 0x01, 0x69, 0x22, 0xDE, 0x36, 0x02, 0x00, 0x21, 0x01, 0x16, 0x00, 0x00, 0x00, 0x74, 0x2F, 0xE5, 0xA3, 0xE0, 0x00, 0x50, 0x00, 0x1A, 0x5D, 0x00, 0x35, 0x99, 0x4B, 0x94, 0x1F, 0x11, 0x2F, 0x5F, 0x0A, 0xD7, 0x36, 0x18, 0x30, 0x6B, 0xF8, 0xB1, 0xED, 0x5B, 0xAC, 0x46, 0x1A, 0xCE, 0xFD, 0xF6, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x6A, 0xE1, 0xB9, 0x69, 0x00, 0x01, 0x32, 0x51, 0x38, 0x80, 0x9A, 0xD1, 0x90, 0x42, 0x99, 0x0D, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x59, 0x5A]
+    let lz: Vec<u8> = [0x4C, 0x5A, 0x49, 0x50, 0x01, 0x10, 0x00, 0x35, 0x99, 0x4B, 0x94, 0x1F, 0x11, 0x2F, 0x5F, 0x0A, 0xD7, 0x36, 0x18, 0x30, 0x6B, 0xF8, 0xB1, 0xED, 0x5B, 0xAC, 0x46, 0x1A, 0xCF, 0x08, 0x6B, 0xE1, 0xFF, 0xFF, 0xFB, 0x3F, 0x00, 0x00, 0x6A, 0xE1, 0xB9, 0x69, 0x51, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+    let l4: Vec<u8> = [0x04, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82, 0x20, 0x00, 0x00, 0x00, 0xE4, 0x6B, 0x65, 0x79, 0x20, 0x3D, 0x20, 0x41, 0x4B, 0x49, 0x41, 0x46, 0x41, 0x4B, 0x45, 0x04, 0x00, 0x5F, 0x30, 0x30, 0x30, 0x30, 0x0A, 0x1B, 0x00, 0x1E, 0x50, 0x30, 0x30, 0x30, 0x30, 0x0A, 0x00, 0x00, 0x00, 0x00]
+    let sz: Vec<u8> = [0xFF, 0x06, 0x00, 0x00, 0x73, 0x4E, 0x61, 0x50, 0x70, 0x59, 0x00, 0x2E, 0x00, 0x00, 0x38, 0xC4, 0xD9, 0x0E, 0x28, 0x9C, 0x6B, 0x65, 0x79, 0x20, 0x3D, 0x20, 0x41, 0x4B, 0x49, 0x41, 0x46, 0x41, 0x4B, 0x45, 0x46, 0x41, 0x4B, 0x45, 0x46, 0x41, 0x4B, 0x45, 0x30, 0x30, 0x30, 0x30, 0x0A, 0x6B, 0x65, 0x79, 0x20, 0x3D, 0x20, 0x41, 0x4B, 0x49, 0x41, 0x46, 0x41, 0x4B, 0x01, 0x2D, 0x00, 0x00, 0xFC, 0x04, 0xAD, 0x8C, 0x45, 0x46, 0x41, 0x4B, 0x45, 0x46, 0x41, 0x4B, 0x45, 0x30, 0x30, 0x30, 0x30, 0x0A, 0x6B, 0x65, 0x79, 0x20, 0x3D, 0x20, 0x41, 0x4B, 0x49, 0x41, 0x46, 0x41, 0x4B, 0x45, 0x46, 0x41, 0x4B, 0x45, 0x46, 0x41, 0x4B, 0x45, 0x30, 0x30, 0x30, 0x30, 0x0A]
+    let want = text(SECRET_TEXT)
+    for c in [decode_bzip2(bz), decode_xz(xz), decode_lzip(lz), decode_lz4(l4), decode_snappy(sz)] {
+        assert c.status == Status.Ok
+        assert c.data == want
+    }
+    // Through expand, by content and without archive names.
+    assert run(bz, "a").pieces[0].data == want
+    assert run(xz, "b").pieces[0].data == want
+    assert run(lz, "c").pieces[0].data == want
+    assert run(l4, "d").pieces[0].data == want
+    assert run(sz, "e").pieces[0].data == want
+    // Truncated streams report Truncated and keep what decoded.
+    assert decode_xz(xz.slice(0, 40)).status == Status.Truncated
+    assert decode_bzip2(bz.slice(0, 30)).status == Status.Truncated
+}
+
+test "7z archives decode with an LZMA-encoded header" {
+    let a: Vec<u8> = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C, 0x00, 0x04, 0x33, 0x04, 0x74, 0x12, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x73, 0x06, 0x6F, 0x89, 0xE0, 0x00, 0x1A, 0x00, 0x17, 0x5D, 0x00, 0x35, 0x99, 0x4B, 0x94, 0x1F, 0x11, 0x2F, 0x5F, 0x0A, 0xD7, 0x36, 0x18, 0x30, 0x6B, 0xF8, 0xB1, 0xED, 0x5B, 0xAC, 0x44, 0x53, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0x33, 0x07, 0xAE, 0x0F, 0xCF, 0xFC, 0xF0, 0x6C, 0x0F, 0xEB, 0xEA, 0x9C, 0xBF, 0x36, 0x3D, 0xFE, 0x7A, 0x0D, 0xFE, 0x28, 0x01, 0x9B, 0xE4, 0xC6, 0xF9, 0xF7, 0xAC, 0x0C, 0xE3, 0xA7, 0xBB, 0xA3, 0x62, 0xD0, 0x26, 0x10, 0xF6, 0xB4, 0xBE, 0x6C, 0x9F, 0x74, 0x75, 0x90, 0x13, 0xFD, 0xDA, 0x65, 0xC3, 0x52, 0xEC, 0x72, 0x75, 0x7E, 0xAF, 0xDF, 0xF6, 0x1F, 0xF0, 0xF5, 0xBB, 0xE0, 0xFD, 0x20, 0x05, 0xF2, 0xCE, 0x6A, 0x41, 0x82, 0x21, 0x72, 0x0A, 0xD2, 0x63, 0x08, 0xC4, 0x79, 0x34, 0x2B, 0x0A, 0x56, 0x87, 0x62, 0x6B, 0x3D, 0x88, 0xA1, 0xD4, 0xBB, 0x63, 0xFB, 0x00, 0x00, 0x00, 0x17, 0x06, 0x1F, 0x01, 0x09, 0x62, 0x00, 0x07, 0x0B, 0x01, 0x00, 0x01, 0x23, 0x03, 0x01, 0x01, 0x05, 0x5D, 0x00, 0x10, 0x00, 0x00, 0x0C, 0x7A, 0x0A, 0x01, 0x64, 0x50, 0x75, 0x49, 0x00, 0x00]
+    let r = run(a, "x.7z")
+    assert paths(r) == ["x.7z!d/s.txt"]
+    assert r.pieces[0].data == text("key = AKIAFAKEFAKEFAKE0000\n")
+    // A broken copy is reported and skipped, not scanned as text.
+    let bad = a.slice(0, 100)
+    let rb = run(bad, "x.7z")
+    assert rb.pieces.len() == 0
+    assert rb.warnings.len() == 1
+}
+
+test "formats without a decoder are reported and skipped" {
+    let rar: Vec<u8> = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00, 0x00, 0x00]
+    let r = run(rar, "x.rar")
+    assert r.pieces.len() == 0
+    assert r.warnings.len() == 1
+    assert run(text("whatever"), "x.br").pieces.len() == 0
+}
+
+test "member names keep valid UTF-8 and replace each invalid byte" {
+    let raw: Vec<u8> = [0x61, 0xC3, 0xA9, 0xFF, 0x62]
+    assert bytes_to_str(raw) == "a\u{E9}\u{FFFD}b"
+}
+
+test "probe helpers match archive_probe.go" {
+    assert match_compression([0x1F, 0x8B]) == .Some(.Gz)
+    assert match_compression([0x78, 0x9C]) == .Some(.Zlib)
+    assert match_compression([0x78, 0x9D]) == .None
+    assert match_compression([0x28, 0xB5, 0x2F, 0xFD]) == .Some(.Zstd)
+    assert match_archive_header(text("PK\u{5}\u{6}")) == .Some(.Zip)
+    assert has_builtin_archive_name("a/b.tar.foo")
+    assert has_builtin_archive_name("x.ZST")
+    assert !has_builtin_archive_name("x.tgz")
+    assert !has_builtin_archive_name("tar.gzip")
+    assert maybe_archive("x.tgz", [])
+    assert identify_by_name("a.tar.gz") == .CompressedArchive { comp: .Gz, container: .Tar }
+    assert identify_by_name("a.s2") == .Compressed(.Snappy)
+    assert clean_path("") == "."
+    assert clean_path("./a/../../b") == "../b"
+    assert clean_path("/../x/") == "/x"
+    let t = tar_of([("s.txt", text("s"))])
+    assert could_be_tar(t)
+    assert !could_be_tar(t.slice(512, 1024))
+}

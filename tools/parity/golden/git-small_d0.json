@@ -1,0 +1,179 @@
+{
+ "schema_version": "1",
+ "findings": [
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "zricer@protonmail.com",
+   "git.author_name": "Zachary Rice",
+   "git.blob_sha": "4839f85db86edf55de544c65b7551b8ae66f2552",
+   "git.committer_date": "2021-11-02T23:37:53Z",
+   "git.committer_email": "noreply@github.com",
+   "git.committer_name": "GitHub",
+   "git.date": "2021-11-02T23:37:53Z",
+   "git.message": "Accidentally add a secret",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "1b6da43b82b22e4eaa10bcf8ee591e91abbfc587",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/1b6da43b82b22e4eaa10bcf8ee591e91abbfc587/main.go#L20"
+  },
+  "location": {
+   "path": "main.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 18,
+   "end_column": 37
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "rmgomez368@gmail.com",
+   "git.author_name": "Richard Gomez",
+   "git.blob_sha": "acbef43fdb053ec01e8e16697536d47853460cbc",
+   "git.committer_date": "2023-04-19T16:12:39Z",
+   "git.committer_email": "rmgomez368@gmail.com",
+   "git.committer_name": "Richard Gomez",
+   "git.date": "2023-04-19T16:12:39Z",
+   "git.message": "add .gitleaksignore test files",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "53cd7a3c6eb4937f413e3c25e4a9f39289afa69e",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/53cd7a3c6eb4937f413e3c25e4a9f39289afa69e/api/ignoreCommit.go#L20"
+  },
+  "location": {
+   "path": "api/ignoreCommit.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "rmgomez368@gmail.com",
+   "git.author_name": "Richard Gomez",
+   "git.blob_sha": "acbef43fdb053ec01e8e16697536d47853460cbc",
+   "git.committer_date": "2023-04-19T16:12:39Z",
+   "git.committer_email": "rmgomez368@gmail.com",
+   "git.committer_name": "Richard Gomez",
+   "git.date": "2023-04-19T16:12:39Z",
+   "git.message": "add .gitleaksignore test files",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "53cd7a3c6eb4937f413e3c25e4a9f39289afa69e",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/53cd7a3c6eb4937f413e3c25e4a9f39289afa69e/api/ignoreGlobal.go#L20"
+  },
+  "location": {
+   "path": "api/ignoreGlobal.go",
+   "start_line": 20,
+   "end_line": 20,
+   "start_column": 15,
+   "end_column": 34
+  }
+ },
+ {
+  "rule_id": "aws-access-token",
+  "rule_hash": "4f4c3eb08d87411a022f3d856faf2df62583f3a6ce9be803e592fa5e62a9c250",
+  "description": "Identified an AWS access key ID paired with a secret access key, which together can provide full access to AWS services.",
+  "confidence": "high",
+  "match": {
+   "full": "AKIALALEMEL33243OLIA",
+   "value": "AKIALALEMEL33243OLIA",
+   "entropy": 3.08,
+   "fingerprint": "a833f87ec2d3eac383f36705e94cb9e080ef98a3c7f199f85ffd9290cf964716"
+  },
+  "attributes": {
+   "git.author_email": "zricer@protonmail.com",
+   "git.author_name": "Zach Rice",
+   "git.blob_sha": "a5caae6d742e49a33982f1fdc608ce861ea59be5",
+   "git.committer_date": "2021-11-02T23:48:06Z",
+   "git.committer_email": "zricer@protonmail.com",
+   "git.committer_name": "Zach Rice",
+   "git.date": "2021-11-02T23:48:06Z",
+   "git.message": "adding foo package with secret",
+   "git.platform": "github",
+   "git.remote_url": "https://github.com/gitleaks/test",
+   "git.sha": "491504d5a31946ce75e22554cc34203d8e5ff3ca",
+   "resource": "git.patch_content",
+   "url": "https://github.com/gitleaks/test/blob/491504d5a31946ce75e22554cc34203d8e5ff3ca/foo/foo.go#L9"
+  },
+  "location": {
+   "path": "foo/foo.go",
+   "start_line": 9,
+   "end_line": 9,
+   "start_column": 16,
+   "end_column": 35
+  }
+ }
+]
+,
+ "scan": {
+  "state": "complete",
+  "source": {
+   "type": "git",
+   "targets": [
+    "."
+   ]
+  },
+  "started": "2026-12-29T09:16:16.643199Z",
+  "finished": "2026-12-29T09:16:16.784637Z",
+  "betterleaks_version": "2.0.3",
+  "config_hash": "ffcfc54b042bbad8dd2e9022697c6432825590d72229a76c4c337235cd3c7b9e",
+  "bytes_scanned": 1477,
+  "num_findings": 4,
+  "confidence_counts": {
+   "high": 4,
+   "medium": 0,
+   "low": 0,
+   "none": 0,
+   "other": 0
+  },
+  "severity_counts": {
+   "high": 0,
+   "medium": 0,
+   "unknown": 0,
+   "none": 4
+  },
+  "status_counts": {
+   "valid": 0,
+   "invalid": 0,
+   "revoked": 0,
+   "needs_validation": 0,
+   "unknown": 0,
+   "error": 0,
+   "none": 4
+  }
+ }
+}

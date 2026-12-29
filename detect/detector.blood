@@ -1,0 +1,1275 @@
+namespace bleaks.detect
+
+// betterleaks v2.0.3 detection (SPEC §3-4, `scan/scanner.go`): keyword gate, regex matching
+// with RE2 semantics, path rules, allow markers, filters, specificity, components, confidence,
+// ignore fingerprints and decoding.
+
+/// Components found beyond this many combinations are truncated (`internal/limits`).
+priv const MAX_COMPONENT_SETS: u64 = 100
+
+/// Long findings are indexed in blocks of this many lines (`findingLineBlockSize`).
+priv const LINE_BLOCK: i64 = 64
+
+/// Scanner settings (the scan flags of SPEC §7.3 that affect detection).
+pub struct Options {
+    /// `--max-decode-depth`: decode passes after the plain one; 0 disables decoding.
+    pub max_decode_depth: u64 = 5
+    /// `--confidence`: `""` (any), `low`, `medium` or `high`, already parsed.
+    pub min_confidence: str = ""
+    /// Allow markers: case-sensitive substrings of the matched lines.
+    pub allow_signatures: Vec<str> = ["betterleaks:allow", "gitleaks:allow"]
+    /// Ignored value fingerprints, formatted (`parse_ignore_file`).
+    pub ignored: Vec<str> = []
+    /// `--hmac-key`: keyed fingerprints when non-empty.
+    pub hmac_key: str = ""
+    /// `--match-context` (`parse_window` grammar); empty for none.
+    pub match_context: str = ""
+    /// `--redact`: 0 off, else the percentage hidden (stage 1 masking happens per fragment).
+    pub redact: u64 = 0
+}
+
+/// A rule's component, resolved (`compiledComponent`).
+@derive(Copy)
+priv struct CompiledComponent {
+    priv rule: u64
+    priv window: bleaks.config.Window
+    priv optional: bool
+}
+
+/// Rules compiled for scanning, shared read-only by every worker.
+pub struct Detector {
+    pub config: bleaks.config.Config
+    pub options: Options
+    /// Rule indexes in scan order: specificity descending, then config order.
+    priv order: Vec<u64>
+    priv keywords: KeywordSet
+    /// Per keyword id: positions in `order` it admits.
+    priv keyword_rules: Vec<Vec<u64>>
+    /// Positions in `order` of reported rules without keywords.
+    priv always: Vec<u64>
+    priv hashes: Vec<str>
+    priv components: Vec<Vec<CompiledComponent>>
+    priv global_filter: Option<Filter>
+    priv filters: Vec<Option<Filter>>
+    priv ignored: Set<str>
+    priv context: bleaks.config.Window
+    /// betterleaks' keyword windows and guards (`bleaks.guards`) when the table was generated
+    /// for this configuration; `.None` keeps the keyword gate and whole-fragment searches.
+    priv guards: Option<bleaks.guards.Table>
+    /// Per rule index: the guard table's index of that rule.
+    priv guard_rule: Vec<u64>
+    /// Per guard table index: the rule's position in `order`.
+    priv guard_pos: Vec<u64>
+}
+
+/// Per-worker reusable state.
+pub struct Scratch {
+    priv found: Vec<u32>
+    priv generation: u32 = 0
+    priv marked: Vec<bool>
+    /// The fragment's line offsets, computed on its first match (`offsets_ready`).
+    priv offsets: Vec<u64> = []
+    priv offsets_ready: bool = false
+    priv filter: FilterScratch
+    /// Per rule index: the regex search state, so lazy DFA states persist across fragments.
+    priv rx: Vec<regex.Scratch> = []
+    /// Per rule index: the path regex's search state.
+    priv px: Vec<regex.Scratch> = []
+    priv guard: bleaks.guards.Scratch
+    priv ranges: bleaks.guards.Ranges
+    priv chain: bleaks.codec.Chain
+    /// Developer timing (`bleaks.dev.prof`): nanoseconds per rule index and per phase.
+    pub profile: bool = false
+    pub rule_ns: Vec<u64> = []
+    pub filter_ns: u64 = 0
+    pub keyword_ns: u64 = 0
+    /// Of `keyword_ns` (counted twice): finding the guard table's keyword hits.
+    pub hits_ns: u64 = 0
+    pub decode_ns: u64 = 0
+}
+
+/// Build the scanner (`scan.New`): validate the ignore mode, order rules by specificity, build
+/// the keyword dispatch and compile every filter.
+pub fn Detector.new(move cfg: bleaks.config.Config, move options: Options) -> Detector fails { FilterError } {
+    check_ignore_mode(options.ignored, options.hmac_key)?
+    for sig in options.allow_signatures {
+        if sig.is_empty() {
+            fail FilterError { msg: "allow signatures must not be empty" }
+        }
+    }
+    let context = bleaks.config.parse_window(options.match_context) catch { e => fail FilterError { msg: e.msg } }
+    let n = cfg.rules.len()
+    let order: Vec<u64> = []
+    for i in 0..n {
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        let sa = cfg.rules[a].specificity
+        let sb = cfg.rules[b].specificity
+        if sa != sb { sb.cmp(sa) } else { a.cmp(b) }
+    }
+    let words: Vec<str> = []
+    let word_ids: Map<str, u64> = Map.new()
+    let keyword_rules: Vec<Vec<u64>> = []
+    let always: Vec<u64> = []
+    for pos in 0..n {
+        let r = cfg.rules[order[pos]]
+        if r.skip_report {
+            continue
+        }
+        if r.keywords.len() == 0 {
+            always.push(pos)
+            continue
+        }
+        for k in r.keywords {
+            let lk = std.text.lower(k)
+            let id = if word_ids.lookup(lk) is .Some(i) { i } else {
+                let i = words.len()
+                word_ids.insert(lk.clone(), i)
+                words.push(lk.clone())
+                keyword_rules.push([])
+                i
+            }
+            let list = keyword_rules[id].view_of()
+            if list.len() == 0 || list[list.len() - 1] != pos {
+                keyword_rules[id].push(pos)
+            }
+        }
+    }
+    let hashes: Vec<str> = []
+    let components: Vec<Vec<CompiledComponent>> = []
+    let filters: Vec<Option<Filter>> = []
+    for r in cfg.rules {
+        hashes.push(cfg.rule_hash(r))
+        let comps: Vec<CompiledComponent> = []
+        for c in r.components {
+            let w = bleaks.config.parse_window(c.within) ?? bleaks.config.Window {}
+            comps.push(CompiledComponent { rule: cfg.rule_index(c.rule_id) ?? 0, window: w, optional: c.optional })
+        }
+        components.push(comps)
+        if r.filter_expr.is_empty() {
+            filters.push(.None)
+        } else {
+            let f = Filter.compile(r.filter_expr) catch { e => fail FilterError { msg: "compiling rule ${r.id} filter: ${e.msg}" } }
+            filters.push(.Some(f))
+        }
+    }
+    let global_filter: Option<Filter> = if cfg.filter.is_empty() { .None } else {
+        .Some(Filter.compile(cfg.filter) catch { e => fail FilterError { msg: "compiling global filter: ${e.msg}" } })
+    }
+    let ignored: Set<str> = []
+    for e in options.ignored {
+        ignored.insert(e.clone())
+    }
+    let keywords = KeywordSet.build(words)
+    let (guards, guard_rule) = guard_table(cfg)
+    let guard_pos: Vec<u64> = Vec.filled(guard_rule.len(), 0u64)
+    for pos in 0..guard_rule.len() {
+        guard_pos[guard_rule[order[pos]]] = pos
+    }
+    Detector { config: cfg, options, order, keywords, keyword_rules, always, hashes, components, global_filter, filters, ignored, context, guards, guard_rule, guard_pos }
+}
+
+/// The guard table when it was generated for exactly `cfg`'s rules (`Table.agrees`), with the
+/// table index of each rule.
+priv fn guard_table(cfg: bleaks.config.Config) -> (Option<bleaks.guards.Table>, Vec<u64>) {
+    let ids: Vec<str> = []
+    let regexes: Vec<str> = []
+    let keywords: Vec<Vec<str>> = []
+    let skip_report: Vec<bool> = []
+    for r in cfg.rules {
+        ids.push(r.id.clone())
+        regexes.push(r.regex_source.clone())
+        keywords.push(r.keywords.clone())
+        skip_report.push(r.skip_report)
+    }
+    let t = bleaks.guards.default_table()
+    if !t.agrees(ids, regexes, keywords, skip_report) {
+        return (.None, [])
+    }
+    let index: Vec<u64> = []
+    for r in cfg.rules {
+        index.push(t.index(r.id) ?? 0)
+    }
+    (.Some(t), index)
+}
+
+/// Whether detection uses betterleaks' keyword windows and guards (the default configuration).
+pub fn Detector.uses_guards(d: Detector) -> bool { d.guards.is_some() }
+
+/// A worker's scratch. Keep one per worker for the whole scan: it holds the regexes' lazy DFA
+/// states.
+pub fn Detector.scratch(d: Detector) -> Scratch {
+    let rx: Vec<regex.Scratch> = Vec.with_capacity(d.config.rules.len())
+    let px: Vec<regex.Scratch> = Vec.with_capacity(d.config.rules.len())
+    for _ in 0..d.config.rules.len() {
+        rx.push(regex.Scratch.new())
+        px.push(regex.Scratch.new())
+    }
+    let guard = if d.guards is .Some(t) { t.scratch() } else { bleaks.guards.Scratch.empty() }
+    Scratch { found: Vec.filled(d.keywords.count, 0u32), marked: Vec.filled(d.order.len(), false), filter: FilterScratch.new(), rx, px, guard, ranges: bleaks.guards.Ranges.new(), chain: bleaks.codec.Chain.new() }
+}
+
+/// The hash of rule `i` (`finding.rule_hash`).
+pub fn Detector.rule_hash(d: Detector, i: u64) -> str { d.hashes[i].clone() }
+
+/// A rule match before acceptance (`ruleMatch`).
+priv struct RuleMatch {
+    priv finding: bleaks.Finding
+    /// Whether it overlapped a segment decoded in the current pass.
+    priv decoded: bool
+}
+
+/// The findings of one fragment so far, indexed by line for the specificity checks
+/// (`findingIndex`).
+priv struct Accepted {
+    priv findings: Vec<bleaks.Finding> = []
+    priv by_line: Map<i64, Vec<u64>> = Map.new()
+    priv by_block: Map<i64, Vec<u64>> = Map.new()
+}
+
+priv fn index_location(mut a: Accepted, i: u64, loc: bleaks.Location) {
+    let end = std.num.max(loc.start_line, loc.end_line)
+    if end - loc.start_line >= LINE_BLOCK {
+        let b = loc.start_line / LINE_BLOCK
+        while b <= end / LINE_BLOCK {
+            push_owner(mut a.by_block, b, i)
+            b += 1
+        }
+        return
+    }
+    let line = loc.start_line
+    while line <= end {
+        push_owner(mut a.by_line, line, i)
+        line += 1
+    }
+}
+
+priv fn push_owner(mut m: Map<i64, Vec<u64>>, key: i64, i: u64) {
+    let list: Vec<u64> = m.lookup(key) ?? []
+    if list.len() == 0 || list[list.len() - 1] != i {
+        list.push(i)
+        m.insert(key, list)
+    }
+}
+
+priv fn Accepted.add(mut a: Accepted, i: u64) {
+    let loc = a.findings[i].location.clone()
+    index_location(mut a, i, loc)
+    let sets = a.findings[i].component_sets.clone()
+    for s in sets {
+        for c in s.components {
+            index_location(mut a, i, c.location)
+        }
+    }
+}
+
+/// `findSamePrimary`: an earlier finding (index below `limit`) of the same rule, location and value.
+priv fn Accepted.same_primary(a: Accepted, f: bleaks.Finding, limit: u64) -> Option<u64> {
+    let long = std.num.max(f.location.start_line, f.location.end_line) - f.location.start_line >= LINE_BLOCK
+    let list: Vec<u64> = if long { a.by_block.lookup(f.location.start_line / LINE_BLOCK) ?? [] } else { a.by_line.lookup(f.location.start_line) ?? [] }
+    for i in list {
+        if i >= limit {
+            continue
+        }
+        let e = a.findings[i]
+        if e.rule_id == f.rule_id && e.location == f.location && e.matched.value == f.matched.value {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Scan one fragment and return its findings (`detectWithScratch`).
+pub fn Detector.detect(d: Detector, fragment: bleaks.Fragment, mut sc: Scratch) -> Vec<bleaks.Finding> {
+    let acc = Accepted {}
+    let suppressed: Vec<str> = []
+    sc.offsets_ready = false
+    // The worker's chain keeps its buffers; it goes back into the scratch below.
+    let chain = std.mem.replace(mut sc.chain, bleaks.codec.Chain.new())
+    chain.reset()
+    let later_fragment = fragment.attr(bleaks.ATTR_FS_FIRST_FRAGMENT) == "false"
+    // Pass 0 reads the fragment's text in place; decoded passes own theirs.
+    d.detect_pass(fragment, fragment.raw, chain, later_fragment, mut acc, mut sc, mut suppressed)
+    let current = ""
+    while chain.depth() + 1 <= d.options.max_decode_depth {
+        let t2 = if sc.profile { std.perf.now_ns() } else { 0 }
+        let decoded = if chain.depth() == 0 { chain.decode(fragment.raw) } else { chain.decode(current) }
+        if sc.profile { sc.decode_ns += std.perf.now_ns() - t2 }
+        let .Some(next) = decoded else { break }
+        current = next
+        d.detect_pass(fragment, current, chain, later_fragment, mut acc, mut sc, mut suppressed)
+    }
+    sc.chain = chain
+    if acc.findings.len() == 0 {
+        return []
+    }
+    let out = d.final_filter(acc)
+    if d.options.redact > 0 {
+        redact_source_text(mut out, d.options.redact, suppressed)
+    }
+    out
+}
+
+/// One pass of `detectWithScratch` over `current`, the text of pass `chain.depth()`.
+priv fn Detector.detect_pass(d: Detector, fragment: bleaks.Fragment, current: str, chain: bleaks.codec.Chain, later_fragment: bool, mut acc: Accepted, mut sc: Scratch, mut suppressed: Vec<str>) {
+    let depth = chain.depth()
+    let t0 = if sc.profile { std.perf.now_ns() } else { 0 }
+    d.mark_candidates(current, mut sc)
+    if sc.profile { sc.keyword_ns += std.perf.now_ns() - t0 }
+    let pass_start = acc.findings.len()
+    for pos in 0..d.order.len() {
+        if !sc.marked[pos] {
+            continue
+        }
+        let ri = d.order[pos]
+        if d.config.rules[ri].regex.is_none() && (depth > 0 || later_fragment) {
+            continue
+        }
+        let t1 = if sc.profile { std.perf.now_ns() } else { 0 }
+        let got = d.detect_rule(fragment, current, ri, chain, acc, false, mut sc, mut suppressed)
+        if sc.profile {
+            if sc.rule_ns.len() < d.config.rules.len() { sc.rule_ns = Vec.filled(d.config.rules.len(), 0u64) }
+            sc.rule_ns[ri] += std.perf.now_ns() - t1
+        }
+        for m in move got {
+            let f = m.finding
+            if !bleaks.config.confidence_meets(f.confidence, d.options.min_confidence) {
+                push_credentials(mut suppressed, f)
+                continue
+            }
+            let h = fingerprint(f.matched.value, d.options.hmac_key)
+            if d.ignored.contains(h) {
+                push_credentials(mut suppressed, f)
+                continue
+            }
+            if !f.matched.value.is_empty() {
+                f.matched.fingerprint = h
+            }
+            if depth > 0 && d.components[ri].len() > 0 {
+                if acc.same_primary(f, pass_start) is .Some(idx) {
+                    acc.findings[idx].component_sets = f.component_sets
+                    acc.findings[idx].component_sets_truncated = f.component_sets_truncated
+                    acc.add(idx)
+                    continue
+                }
+            }
+            acc.findings.push(move f)
+            acc.add(acc.findings.len() - 1)
+        }
+    }
+    for pos in 0..sc.marked.len() {
+        sc.marked[pos] = false
+    }
+}
+
+/// Mark the rules the keyword gate admits for `text`, plus rules without keywords. With the guard
+/// table, a rule is admitted only when its guard accepts a keyword hit (scan/scanner.go:783-815),
+/// and `sc.guard` keeps each rule's windows for `rule_ranges`.
+priv fn Detector.mark_candidates(d: Detector, text: str, mut sc: Scratch) {
+    if d.guards is .Some(t) {
+        let b: [u8] = text
+        if sc.profile {
+            let t0 = std.perf.now_ns()
+            t.matcher.visit(b, mut sc.guard.hits)
+            sc.hits_ns += std.perf.now_ns() - t0
+        }
+        t.prepare(b, mut sc.guard)
+        for ti in sc.guard.touched() {
+            let i = ti.to_u64()
+            if sc.guard.marked(i) {
+                sc.marked[d.guard_pos[i]] = true
+            }
+        }
+        return
+    }
+    sc.generation += 1
+    let generation = sc.generation
+    if d.keywords.count > 0 && d.keywords.scan_folded(text, mut sc.found, generation) > 0 {
+        for k in 0..d.keyword_rules.len() {
+            if sc.found[k] == generation {
+                for pos in d.keyword_rules[k] {
+                    sc.marked[pos] = true
+                }
+            }
+        }
+    }
+    for pos in d.always {
+        sc.marked[pos] = true
+    }
+}
+
+/// `filterIndexed` (§3.9): drop findings already reported as a component, then findings a
+/// higher-specificity finding of this fragment suppresses.
+priv fn Detector.final_filter(d: Detector, move acc: Accepted) -> Vec<bleaks.Finding> {
+    let comps: Set<str> = []
+    for f in acc.findings {
+        for s in f.component_sets {
+            for c in s.components {
+                comps.insert(component_key(c.rule_id, c.location, c.matched.value))
+            }
+        }
+    }
+    let keep: Vec<bool> = []
+    for f in acc.findings {
+        let k = component_key(f.rule_id, f.location, f.matched.value)
+        keep.push(!comps.contains(k) && !d.suppressed(f, acc))
+    }
+    let out: Vec<bleaks.Finding> = []
+    let i: u64 = 0
+    let Accepted { findings, by_line: _l, by_block: _b } = acc
+    for f in move findings {
+        if keep[i] {
+            out.push(move f)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn component_key(rule_id: str, l: bleaks.Location, value: str) -> str {
+    "$rule_id:${l.start_line}:${l.start_column}:${l.end_line}:${l.end_column}:$value"
+}
+
+/// `isSuppressedByHigherSpecificityFinding`.
+priv fn Detector.suppressed(d: Detector, f: bleaks.Finding, acc: Accepted) -> bool {
+    let end = std.num.max(f.location.start_line, f.location.end_line)
+    if acc.by_line.len() > 0 {
+        let line = f.location.start_line
+        while line <= end {
+            if acc.by_line.get_view(line) is .Some(list) {
+                for i in list.view_of() {
+                    if d.suppressed_by(f, acc.findings[i]) {
+                        return true
+                    }
+                }
+            }
+            line += 1
+        }
+    }
+    if acc.by_block.len() > 0 {
+        let b = f.location.start_line / LINE_BLOCK
+        while b <= end / LINE_BLOCK {
+            if acc.by_block.get_view(b) is .Some(list) {
+                for i in list.view_of() {
+                    if d.suppressed_by(f, acc.findings[i]) {
+                        return true
+                    }
+                }
+            }
+            b += 1
+        }
+    }
+    false
+}
+
+priv fn Detector.specificity(d: Detector, rule_id: str) -> i64 {
+    let ix = d.config.rule_index(rule_id) ?? 0
+    d.config.rules[ix].specificity
+}
+
+/// `isSuppressedByOwner`.
+priv fn Detector.suppressed_by(d: Detector, f: bleaks.Finding, owner: bleaks.Finding) -> bool {
+    if f.rule_id == owner.rule_id || f.attr(bleaks.ATTR_GIT_SHA) != owner.attr(bleaks.ATTR_GIT_SHA) {
+        return false
+    }
+    let spec = d.specificity(f.rule_id)
+    if overlap(f.location, owner.location) && owner.matched.value.contains(f.matched.value) && d.specificity(owner.rule_id) > spec {
+        return true
+    }
+    for s in owner.component_sets {
+        for c in s.components {
+            if f.rule_id != c.rule_id && overlap(f.location, c.location) && c.matched.value.contains(f.matched.value) && d.specificity(c.rule_id) > spec {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `locationsOverlap`: same path, both with lines, inclusive (line, column) ranges intersect.
+pub fn overlap(a: bleaks.Location, b: bleaks.Location) -> bool {
+    a.path == b.path && a.start_line > 0 && b.start_line > 0
+        && (a.start_line < b.end_line || (a.start_line == b.end_line && a.start_column <= b.end_column))
+        && (b.start_line < a.end_line || (b.start_line == a.end_line && b.start_column <= a.end_column))
+}
+
+/// The value and captures of a finding and its components (`CredentialValues`).
+priv fn push_credentials(mut out: Vec<str>, f: bleaks.Finding) {
+    out.push(f.matched.value.clone())
+    f.matched.captures.for_each { _k, v => out.push(v.clone()) }
+    for s in f.component_sets {
+        for c in s.components {
+            out.push(c.matched.value.clone())
+            c.matched.captures.for_each { _k, v => out.push(v.clone()) }
+        }
+    }
+}
+
+/// Line start offsets of `raw` (`appendLineOffsets`): `[0]` plus one after each `\n` that is
+/// not the last byte.
+pub fn line_offsets(raw: str, mut out: Vec<u64>) {
+    out.clear()
+    out.push(0)
+    let b: [u8] = raw
+    let n = b.len()
+    let i = std.bytes.find_byte(b, 0, n, '\n')
+    while i + 1 < n {
+        out.push(i + 1)
+        i = std.bytes.find_byte(b, i + 1, n, '\n')
+    }
+}
+
+/// `offsetToLineNumber`.
+priv fn line_of(offsets: [u64], offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = offsets.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if offsets[mid] < offset { lo = mid + 1 } else { hi = mid }
+    }
+    let found = lo < offsets.len() && offsets[lo] == offset
+    if found || lo == 0 { lo + 1 } else { lo }
+}
+
+/// A match's lines and columns in the fragment (`scan/location.go`).
+@derive(Copy, std.Eq, std.Show)
+pub struct MatchLocation {
+    pub start_line: u64
+    pub end_line: u64
+    pub start_column: u64
+    pub end_column: u64
+    pub start_line_index: u64
+    pub end_line_index: u64
+}
+
+pub fn locate(offsets: [u64], raw_len: u64, start: u64, end: u64) -> MatchLocation {
+    let sl = line_of(offsets, start)
+    let el = line_of(offsets, end)
+    let end_line_index = if el < offsets.len() { offsets[el] } else { raw_len }
+    MatchLocation {
+        start_line: sl,
+        end_line: el,
+        start_column: start - offsets[sl - 1] + 1,
+        end_column: end - offsets[el - 1],
+        start_line_index: offsets[sl - 1],
+        end_line_index,
+    }
+}
+
+/// One regex match: group spans, index 0 the whole match; `.None` for a group that does not
+/// participate.
+priv struct RegexMatch {
+    priv groups: Vec<Option<(u64, u64)>>
+}
+
+/// Where rule `ri`'s regex runs on this pass, empty when it does not run. With the guard table:
+/// betterleaks' keyword windows, required literals and literal guard (`Table.ranges`), or for a
+/// component the whole text under the same requirements (`Table.search`, scan/scanner.go:1539-1543).
+/// On a decoded pass, a rule without components skips windows that overlap no segment decoded
+/// in this pass (`skipUnchanged`, scan/scanner.go:1196-1201): matches there are dropped anyway.
+/// Without the table: the whole text.
+priv fn Detector.rule_ranges(d: Detector, current: str, ri: u64, chain: bleaks.codec.Chain, component: bool, mut sc: Scratch) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let .Some(t) = d.guards else {
+        out.push((0, current.len()))
+        return out
+    }
+    let b: [u8] = current
+    let gi = d.guard_rule[ri]
+    let runs = if component { t.search(gi, b, [], mut sc.ranges) } else { t.ranges(gi, b, sc.guard, mut sc.ranges) }
+    if !runs {
+        return out
+    }
+    let skip_unchanged = chain.depth() > 0 && d.components[ri].len() == 0 && !component
+    let segs = chain.current()
+    for s in sc.ranges.spans {
+        if skip_unchanged {
+            let (lo, hi) = bleaks.codec.overlapping(segs, s.start, s.end)
+            if hi == lo {
+                continue
+            }
+        }
+        out.push((s.start, s.end))
+    }
+    out
+}
+
+/// The matches of `re` in `current` within `ranges` (ordered, disjoint byte ranges on character
+/// boundaries), as Go's `FindAllStringSubmatchIndex` steps through each: successive
+/// leftmost-first matches, one rune past an empty match, no empty match right after a previous
+/// match. Each range is its own haystack, as betterleaks searches `currentRaw[span.Start:span.End]`
+/// (scan/scanner.go:1196-1219), so `^`, `$` and `\b` see the range's edges. Offsets are
+/// positions in `current`. `rs` is `re`'s scratch.
+priv fn find_matches(re: regex.Matcher, current: str, ranges: [(u64, u64)], mut rs: regex.Scratch) -> Vec<RegexMatch> {
+    let out: Vec<RegexMatch> = []
+    for range in ranges {
+        let (lo, hi) = range
+        let text: view str = current[lo..hi]
+        let hay: [u8] = text
+        let from: u64 = 0
+        let last_end: Option<u64> = .None
+        while from <= hay.len() {
+            let .Some(sp) = re.find_bytes_at_scratch(hay, from, mut rs) else { break }
+            let .Some(caps) = re.captures_at_scratch(text, sp.lo, mut rs) else { break }
+            let (s, e) = caps.group(0) ?? (sp.lo, sp.hi)
+            if s == e && last_end == .Some(e) {
+                from = next_char(text, e)
+                continue
+            }
+            last_end = .Some(e)
+            from = if e > s { e } else { next_char(text, e) }
+            let groups: Vec<Option<(u64, u64)>> = Vec.with_capacity(caps.len())
+            for g in 0..caps.len() {
+                groups.push(if caps.group(g) is .Some((a, b)) { .Some((a + lo, b + lo)) } else { .None })
+            }
+            out.push(RegexMatch { groups })
+        }
+    }
+    out
+}
+
+/// `captureSpan`: group `k > 0` (empty when it does not participate), else the first group with
+/// a non-empty span, else `full`.
+priv fn capture_span(m: RegexMatch, group: i64, full: (u64, u64)) -> (u64, u64) {
+    if group > 0 {
+        let g = group.to_u64()
+        if g >= m.groups.len() {
+            return (0, 0)
+        }
+        return m.groups[g] ?? (0, 0)
+    }
+    for g in 1..m.groups.len() {
+        if m.groups[g] is .Some(sp) {
+            if sp.1 > sp.0 {
+                return sp
+            }
+        }
+    }
+    full
+}
+
+/// Whether the rule's path regex matches the fragment's path (`rulePathMatchesFragment`).
+/// `rs` is the path regex's scratch.
+priv fn path_matches(r: bleaks.config.Rule, fragment: bleaks.Fragment, mut rs: regex.Scratch) -> bool {
+    if fragment.path.is_empty() {
+        return false
+    }
+    let .Some(p) = r.path else { return false }
+    p.is_match_bytes_at_scratch(fragment.path, 0, mut rs)
+}
+
+/// The finding's attributes: the fragment's, without `path` and `confidence`.
+priv fn finding_attributes(fragment: bleaks.Fragment) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    fragment.attributes.for_each { k, v =>
+        if k != bleaks.ATTR_PATH && k != bleaks.ATTR_CONFIDENCE {
+            out.insert(k.clone(), v.clone())
+        }
+    }
+    out
+}
+
+/// The attributes filters see (`exprAttributes`): the finding's plus `path`.
+priv fn filter_attributes(f: bleaks.Finding) -> Map<str, str> {
+    let out = f.attributes.clone()
+    if !f.location.path.is_empty() {
+        out.insert(bleaks.ATTR_PATH.clone(), f.location.path.clone())
+    }
+    out
+}
+
+/// Run rule `ri` over `current` (`detectFragmentWithRule`). `prior` holds the fragment's
+/// accepted findings for the early specificity check, which component mode skips.
+priv fn Detector.detect_rule(d: Detector, fragment: bleaks.Fragment, current: str, ri: u64, chain: bleaks.codec.Chain, prior: Accepted, component: bool, mut sc: Scratch, mut suppressed: Vec<str>) -> Vec<RuleMatch> {
+    let out: Vec<RuleMatch> = []
+    let r = d.config.rules[ri]
+    if r.skip_report && !component {
+        return out
+    }
+    let depth = chain.depth()
+    let .Some(re) = r.regex else {
+        if depth > 0 || !path_matches(r, fragment, mut sc.px[ri]) {
+            return out
+        }
+        let f = d.path_finding(ri, fragment)
+        if !d.filter_path_finding(ri, mut f, mut sc) {
+            out.push(RuleMatch { finding: f, decoded: false })
+        }
+        return out
+    }
+    if r.path.is_some() && !path_matches(r, fragment, mut sc.px[ri]) {
+        return out
+    }
+    let ranges = d.rule_ranges(current, ri, chain, component, mut sc)
+    if ranges.is_empty() {
+        return out
+    }
+    let segs_all = chain.current()
+    let hay: [u8] = current
+    let raw = fragment.raw
+    let keep_unchanged = component
+    let unchanged_checked = false
+    for m in find_matches(re, current, ranges.view_of(), mut sc.rx[ri]) {
+        let (s, e) = m.groups[0] ?? (0, 0)
+        // Trim `\n` only (not `\r`): the full match and the default value.
+        let lead = s
+        while lead < e && hay[lead] == '\n' { lead += 1 }
+        let tail = e
+        while tail > lead && hay[tail - 1] == '\n' { tail -= 1 }
+        let secret_len = tail - lead
+        let value = capture_span(m, r.value_group, (lead, tail))
+        let (seg_lo, seg_hi): (u64, u64) = if depth > 0 { bleaks.codec.overlapping(segs_all, s, e) } else { (0, 0) }
+        let has_segs = seg_hi > seg_lo
+        if depth > 0 && !has_segs {
+            if !keep_unchanged && d.components[ri].len() > 0 && !unchanged_checked {
+                unchanged_checked = true
+                keep_unchanged = d.has_decoded_component(fragment, current, ri, segs_all, mut sc)
+            }
+            if !keep_unchanged {
+                continue
+            }
+        }
+        let encodings: Vec<str> = []
+        let decode_depth: u64 = 0
+        let current_line = ""
+        let m0 = s
+        let m1 = e
+        if has_segs {
+            let (a, b) = chain.original_range(s, e)
+            m0 = a
+            m1 = b
+            let (names, dd) = bleaks.codec.decoding(segs_all[seg_lo..seg_hi])
+            encodings = names
+            decode_depth = dd
+            current_line = bleaks.codec.current_line(segs_all[seg_lo..seg_hi], current)
+        } else {
+            m1 = s + secret_len
+            if depth > 0 {
+                if chain.earlier_segments(m0, m1) is .Some((pass, lo, hi)) {
+                    let pass_segs = chain.passes[pass - 1].view_of()
+                    let (names, dd) = bleaks.codec.decoding(pass_segs[lo..hi])
+                    encodings = names
+                    decode_depth = dd
+                    let ls = m0
+                    while ls > 0 && hay[ls - 1] != '\n' { ls -= 1 }
+                    let le = m1
+                    while le < hay.len() && hay[le] != '\n' { le += 1 }
+                    current_line = bleaks.codec.sub(current, ls, le)
+                }
+                let (a, b) = chain.original_range(m0, m1)
+                m0 = a
+                m1 = b
+            }
+        }
+        if !sc.offsets_ready {
+            line_offsets(raw, mut sc.offsets)
+            sc.offsets_ready = true
+        }
+        let loc = locate(sc.offsets.view_of(), raw.len(), m0, m1)
+        let start_column = loc.start_column.to_i64()
+        let end_column = loc.end_column.to_i64()
+        if loc.start_line == 1 { start_column += fragment.start_column }
+        if loc.end_line == 1 { end_column += fragment.start_column }
+        let base_line = std.num.max(fragment.start_line, 1) - 1
+        let f = bleaks.Finding {
+            rule_id: r.id.clone(),
+            rule_hash: d.hashes[ri].clone(),
+            description: r.description.clone(),
+            encodings,
+            decode_depth: decode_depth.to_i64(),
+            matched: bleaks.Match {
+                full: bleaks.codec.sub(current, lead, tail),
+                value: bleaks.codec.sub(current, value.0, value.1),
+                line: bleaks.codec.sub(raw, loc.start_line_index, loc.end_line_index),
+            },
+            tags: r.tags.clone(),
+            location: bleaks.Location {
+                path: fragment.path.clone(),
+                start_line: base_line + loc.start_line.to_i64(),
+                end_line: base_line + loc.end_line.to_i64(),
+                start_column,
+                end_column,
+            },
+            attributes: finding_attributes(fragment),
+            confidence: fragment.attr(bleaks.ATTR_CONFIDENCE),
+        }
+        if loc.start_line == 1 {
+            f.matched.line_column_offset = fragment.start_column
+        }
+        if d.options.redact > 0 && depth == 0 && value.1 > value.0 && value.0 >= loc.start_line_index && value.1 <= loc.end_line_index {
+            f.matched.value_offset = (value.0 - loc.start_line_index + 1).to_i64()
+        }
+        if !r.confidence.is_empty() {
+            f.confidence = r.confidence.clone()
+        }
+        let platform = f.attr(bleaks.ATTR_GIT_PLATFORM)
+        let remote = f.attr(bleaks.ATTR_GIT_REMOTE_URL)
+        if !platform.is_empty() && !remote.is_empty() {
+            let link = scm_link(platform, remote, f)
+            if !link.is_empty() {
+                f.attributes.insert(bleaks.ATTR_URL.clone(), link)
+            }
+        }
+        if d.allowed(f.matched.line) {
+            continue
+        }
+        if current_line.is_empty() {
+            current_line = f.matched.line.clone()
+        }
+        for g in 1..m.groups.len() {
+            if g - 1 < r.group_names.len() && !r.group_names[g - 1].is_empty() {
+                if m.groups[g] is .Some(cs) {
+                    if cs.1 > cs.0 {
+                        f.matched.captures.insert(r.group_names[g - 1].clone(), bleaks.codec.sub(current, cs.0, cs.1))
+                    }
+                }
+            }
+        }
+        if !component && d.suppressed(f, prior) {
+            continue
+        }
+        if !d.context.is_zero() {
+            f.matched.context = d.context.extract(raw, m0, m1)
+            if fragment.invalid_utf8 {
+                f.matched.context = bleaks.invalid_as_replacement(f.matched.context)
+            }
+        }
+        if d.global_filter.is_some() || d.filters[ri].is_some() {
+            let ls: u64 = s
+            while ls > 0 && hay[ls - 1] != '\n' && hay[ls - 1] != '\r' { ls -= 1 }
+            let le: u64 = e
+            while le < hay.len() && hay[le] != '\n' && hay[le] != '\r' { le += 1 }
+            let input = FilterInput {
+                secret: f.matched.value.clone(),
+                full: f.matched.full.clone(),
+                line: current_line.clone(),
+                rule_id: f.rule_id.clone(),
+                description: f.description.clone(),
+                confidence: f.confidence.clone(),
+                context: f.matched.context.clone(),
+                captures: f.matched.captures.clone(),
+                captures_present: true,
+                entropy: go_float(bleaks.scan_entropy(f.matched.value)),
+                match_start: s.to_i64(),
+                match_end: e.to_i64(),
+                match_line_start: ls.to_i64(),
+                match_line_end: le.to_i64(),
+            }
+            let attrs = filter_attributes(f)
+            let tf = if sc.profile { std.perf.now_ns() } else { 0 }
+            let kept = d.run_filters(ri, mut f, mut input, current, attrs, mut sc)
+            if sc.profile { sc.filter_ns += std.perf.now_ns() - tf }
+            if !kept {
+                continue
+            }
+        }
+        if !f.matched.value.is_empty() {
+            f.matched.entropy = bleaks.format_entropy(bleaks.byte_entropy(f.matched.value))
+        }
+        out.push(RuleMatch { finding: f, decoded: has_segs })
+    }
+    if component || d.components[ri].len() == 0 {
+        return out
+    }
+    d.process_components(fragment, current, ri, chain, prior, move out, mut sc, mut suppressed)
+}
+
+/// Evaluate the global filter, then the rule filter. `false` drops the finding. A level written
+/// by `setConfidence` is promoted after each evaluation; an evaluation error keeps the finding.
+priv fn Detector.run_filters(d: Detector, ri: u64, mut f: bleaks.Finding, mut input: FilterInput, current: str, attrs: Map<str, str>, mut sc: Scratch) -> bool {
+    if d.global_filter is .Some(g) {
+        let (verdict, level) = g.eval(input, current, attrs, mut sc.filter)
+        if level is .Some(l) {
+            f.confidence = l.clone()
+            input.confidence = l.clone()
+        }
+        if verdict == .Drop {
+            return false
+        }
+    }
+    if d.filters[ri] is .Some(rf) {
+        let (verdict, level) = rf.eval(input, current, attrs, mut sc.filter)
+        if level is .Some(l) {
+            f.confidence = l.clone()
+        }
+        if verdict == .Drop {
+            return false
+        }
+    }
+    true
+}
+
+/// `newPathOnlyFinding`.
+priv fn Detector.path_finding(d: Detector, ri: u64, fragment: bleaks.Fragment) -> bleaks.Finding {
+    let r = d.config.rules[ri]
+    let f = bleaks.Finding {
+        rule_id: r.id.clone(),
+        rule_hash: d.hashes[ri].clone(),
+        description: r.description.clone(),
+        matched: bleaks.Match { full: "file detected: ${fragment.path}" },
+        tags: r.tags.clone(),
+        location: bleaks.Location { path: fragment.path.clone() },
+        attributes: finding_attributes(fragment),
+        confidence: fragment.attr(bleaks.ATTR_CONFIDENCE),
+    }
+    if !r.confidence.is_empty() {
+        f.confidence = r.confidence.clone()
+    }
+    f
+}
+
+/// `filterPathFinding`: `true` drops the path-only finding.
+priv fn Detector.filter_path_finding(d: Detector, ri: u64, mut f: bleaks.Finding, mut sc: Scratch) -> bool {
+    if d.global_filter.is_none() && d.filters[ri].is_none() {
+        return false
+    }
+    let input = FilterInput {
+        full: f.matched.full.clone(),
+        rule_id: f.rule_id.clone(),
+        description: f.description.clone(),
+        confidence: f.confidence.clone(),
+        captures_present: true,
+        entropy: "0",
+    }
+    !d.run_filters(ri, mut f, mut input, "", filter_attributes(f), mut sc)
+}
+
+/// Whether an allow signature occurs in the matched lines.
+priv fn Detector.allowed(d: Detector, line: str) -> bool {
+    for s in d.options.allow_signatures {
+        if line.contains(s) {
+            return true
+        }
+    }
+    false
+}
+
+/// `hasDecodedComponent`: whether some component regex matches over a current-pass segment.
+priv fn Detector.has_decoded_component(d: Detector, fragment: bleaks.Fragment, current: str, ri: u64, segs: [bleaks.codec.Segment], mut sc: Scratch) -> bool {
+    for c in d.components[ri] {
+        let cr = d.config.rules[c.rule]
+        let .Some(re) = cr.regex else { continue }
+        if cr.path.is_some() && !path_matches(cr, fragment, mut sc.px[c.rule]) {
+            continue
+        }
+        let whole: Vec<(u64, u64)> = [(0, current.len())]
+        for m in find_matches(re, current, whole.view_of(), mut sc.rx[c.rule]) {
+            let (s, e) = m.groups[0] ?? (0, 0)
+            let (lo, hi) = bleaks.codec.overlapping(segs, s, e)
+            if hi > lo {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// `processComponents` (§3.8): attach nearby component matches and enforce required ones.
+priv fn Detector.process_components(d: Detector, fragment: bleaks.Fragment, current: str, ri: u64, chain: bleaks.codec.Chain, prior: Accepted, move primaries: Vec<RuleMatch>, mut sc: Scratch, mut suppressed: Vec<str>) -> Vec<RuleMatch> {
+    if primaries.len() == 0 {
+        return primaries
+    }
+    let comps = d.components[ri].clone()
+    let found: Vec<Vec<RuleMatch>> = []
+    for c in comps {
+        found.push(d.detect_rule(fragment, current, c.rule, chain, prior, true, mut sc, mut suppressed))
+    }
+    let depth = chain.depth()
+    let out: Vec<RuleMatch> = []
+    for p in move primaries {
+        let kept: Vec<bleaks.ComponentFinding> = []
+        let has_new = depth == 0 || p.decoded
+        let missing = false
+        let ignored_required = false
+        for ci in 0..comps.len() {
+            let c = comps[ci]
+            let before = kept.len()
+            let ignored_match = false
+            for m in found[ci] {
+                if !within(fragment, sc.offsets.view_of(), p.finding, m.finding, c.window) {
+                    continue
+                }
+                let h = fingerprint(m.finding.matched.value, d.options.hmac_key)
+                if d.ignored.contains(h) {
+                    ignored_match = true
+                    push_credentials(mut suppressed, m.finding)
+                    continue
+                }
+                if m.decoded {
+                    has_new = true
+                }
+                let mm = m.finding.matched.clone()
+                if !mm.value.is_empty() {
+                    mm.fingerprint = h
+                }
+                kept.push(bleaks.ComponentFinding {
+                    rule_hash: m.finding.rule_hash.clone(),
+                    rule_id: m.finding.rule_id.clone(),
+                    optional: c.optional,
+                    matched: mm,
+                    location: m.finding.location.clone(),
+                    encodings: m.finding.encodings.clone(),
+                    decode_depth: m.finding.decode_depth,
+                })
+            }
+            if !c.optional && kept.len() == before {
+                if ignored_match {
+                    ignored_required = true
+                } else {
+                    missing = true
+                    break
+                }
+                if d.options.redact == 0 {
+                    break
+                }
+            }
+        }
+        if missing || ignored_required {
+            if d.options.redact > 0 && ignored_required && !missing {
+                push_credentials(mut suppressed, p.finding)
+                for k in kept {
+                    suppressed.push(k.matched.value.clone())
+                    k.matched.captures.for_each { _k, v => suppressed.push(v.clone()) }
+                }
+            }
+            continue
+        }
+        if !has_new {
+            continue
+        }
+        let (sets, truncated) = component_sets(kept)
+        let f = p.finding
+        f.component_sets = sets
+        f.component_sets_truncated = truncated
+        out.push(RuleMatch { finding: f, decoded: p.decoded })
+    }
+    out
+}
+
+/// `buildComponentSets`: group by rule id in first-occurrence order, then the Cartesian product
+/// with the last component varying fastest, capped at 100 sets.
+pub fn component_sets(kept: Vec<bleaks.ComponentFinding>) -> (Vec<bleaks.ComponentSet>, bool) {
+    if kept.len() == 0 {
+        return ([], false)
+    }
+    let order: Vec<str> = []
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..kept.len() {
+        let id = kept[i].rule_id
+        let gi = for k in 0..order.len() {
+            if order[k] == id { break k }
+        } else {
+            order.push(id.clone())
+            groups.push([])
+            order.len() - 1
+        }
+        groups[gi].push(i)
+    }
+    let truncated = false
+    let total: u64 = 1
+    for g in groups {
+        if total > MAX_COMPONENT_SETS / g.len() {
+            truncated = true
+            break
+        }
+        total *= g.len()
+    }
+    let idx: Vec<u64> = Vec.filled(groups.len(), 0u64)
+    let sets: Vec<bleaks.ComponentSet> = []
+    while sets.len() < MAX_COMPONENT_SETS {
+        let row: Vec<bleaks.ComponentFinding> = []
+        for gi in 0..groups.len() {
+            row.push(kept[groups[gi][idx[gi]]].clone())
+        }
+        sets.push(bleaks.ComponentSet { components: row })
+        let pos = groups.len()
+        let carried = true
+        while pos > 0 {
+            pos -= 1
+            idx[pos] += 1
+            if idx[pos] < groups[pos].len() {
+                carried = false
+                break
+            }
+            idx[pos] = 0
+        }
+        if carried {
+            break
+        }
+    }
+    (sets, truncated)
+}
+
+/// `withinProximity` (§3.8.1).
+priv fn within(fragment: bleaks.Fragment, offsets: [u64], p: bleaks.Finding, c: bleaks.Finding, w: bleaks.config.Window) -> bool {
+    if w.is_zero() {
+        return true
+    }
+    if w.mode == .Cols {
+        let .Some(ps) = start_offset(fragment, offsets, p) else { return false }
+        let .Some(pe) = end_offset(fragment, offsets, p) else { return false }
+        let .Some(cs) = start_offset(fragment, offsets, c) else { return false }
+        return cs >= std.num.max(ps - w.cols_before, 0) && cs < std.num.min(pe + w.cols_after, fragment.raw.len().to_i64())
+    }
+    if c.location.start_line < p.location.start_line - w.lines_before || c.location.start_line > p.location.end_line + w.lines_after {
+        return false
+    }
+    if p.location.start_line == p.location.end_line && (w.cols_before > 0 || w.cols_after > 0) {
+        let col = c.location.start_column - 1
+        let lo = std.num.max(p.location.start_column - 1 - w.cols_before, 0)
+        let hi = p.location.end_column + w.cols_after
+        return col >= lo && col < hi
+    }
+    true
+}
+
+priv fn start_offset(fragment: bleaks.Fragment, offsets: [u64], f: bleaks.Finding) -> Option<i64> {
+    let line = f.location.start_line - std.num.max(fragment.start_line, 1)
+    if line < 0 || line >= offsets.len().to_i64() || f.location.start_column < 1 {
+        return .None
+    }
+    let col = f.location.start_column - 1 - if line == 0 { fragment.start_column } else { 0 }
+    if col < 0 { .None } else { .Some(offsets[line.to_u64()].to_i64() + col) }
+}
+
+priv fn end_offset(fragment: bleaks.Fragment, offsets: [u64], f: bleaks.Finding) -> Option<i64> {
+    let line = f.location.end_line - std.num.max(fragment.start_line, 1)
+    if line < 0 || line >= offsets.len().to_i64() || f.location.end_column < 0 {
+        return .None
+    }
+    let col = f.location.end_column - if line == 0 { fragment.start_column } else { 0 }
+    if col < 0 { .None } else { .Some(offsets[line.to_u64()].to_i64() + col) }
+}
+
+/// The offset after the character at `at` (Go advances one rune past an empty match).
+priv fn next_char(s: str, at: u64) -> u64 {
+    if at >= s.len() {
+        return at + 1
+    }
+    let j = at + 1
+    while j < s.len() && !s.is_char_boundary(j) { j += 1 }
+    j
+}
+
+/// Go `strconv.FormatFloat(x, 'g', -1, 64)` for the small non-negative values entropy takes.
+pub fn go_float(x: f64) -> str {
+    if x == 0.0 {
+        return "0"
+    }
+    let s = std.text.show(x)
+    if s.contains("e") || s.contains("E") {
+        return s
+    }
+    if x < 0.0001 {
+        return std.text.fmt_f64_sci(x, 16)
+    }
+    s
+}
+
+/// A link to the finding on the remote's web UI (`createScmLink`), or empty.
+pub fn scm_link(platform: str, remote: str, f: bleaks.Finding) -> str {
+    let p = bleaks.config.ascii_lower(platform)
+    if p != "github" && p != "gitlab" && p != "azuredevops" && p != "gitea" && p != "bitbucket" {
+        return ""
+    }
+    let resource = f.attr(bleaks.ATTR_RESOURCE)
+    if resource == "git.tag_message" {
+        let tag_ref = f.attr("git.tag_ref")
+        if !tag_ref.starts_with("refs/tags/") || tag_ref.len() == 10 {
+            return ""
+        }
+        let tag = path_escape(bleaks.config.slice_bytes(tag_ref, 10, tag_ref.len()))
+        if p == "github" || p == "gitea" { return "$remote/releases/tag/$tag" }
+        if p == "gitlab" { return "$remote/-/tags/$tag" }
+        return ""
+    }
+    let sha = f.attr(bleaks.ATTR_GIT_SHA)
+    if sha.is_empty() {
+        return ""
+    }
+    if resource == "git.commit_message" {
+        if p == "github" || p == "azuredevops" || p == "gitea" { return "$remote/commit/$sha" }
+        if p == "gitlab" { return "$remote/-/commit/$sha" }
+        if p == "bitbucket" { return "$remote/commits/$sha" }
+        return ""
+    }
+    let path = f.location.path
+    if path.is_empty() {
+        return ""
+    }
+    let file = path.clone()
+    let inner = false
+    if (try path.find("!")) is .Ok(at) {
+        file = bleaks.prefix(path, at)
+        inner = true
+    }
+    // strings.NewReplacer(" ", "%20", "%", "%25"): one pass, so the `%` of `%20` stays.
+    let cleaned = ""
+    for ch in file.chars() {
+        if ch == ' ' { cleaned.push("%20") } else if ch == '%' { cleaned.push("%25") } else { cleaned.push_scalar(ch) }
+    }
+    let ext = bleaks.config.ascii_lower(extension(cleaned))
+    let md = ext == ".ipynb" || ext == ".md"
+    let l = f.location
+    if p == "github" || p == "gitea" {
+        let link = if p == "github" { "$remote/blob/$sha/$cleaned" } else { "$remote/src/commit/$sha/$cleaned" }
+        if inner { return link }
+        if md { link.push(if p == "github" { "?plain=1" } else { "?display=source" }) }
+        if l.start_line != 0 { link.push("#L${l.start_line}") }
+        if l.end_line != l.start_line { link.push("-L${l.end_line}") }
+        return link
+    }
+    if p == "gitlab" {
+        let link = "$remote/blob/$sha/$cleaned"
+        if inner { return link }
+        if l.start_line != 0 { link.push("#L${l.start_line}") }
+        if l.end_line != l.start_line { link.push("-${l.end_line}") }
+        return link
+    }
+    if p == "azuredevops" {
+        let link = "$remote/commit/$sha?path=/$cleaned"
+        if inner { return link }
+        if l.start_line != 0 { link.push("&line=${l.start_line}") }
+        if l.end_line != l.start_line { link.push("&lineEnd=${l.end_line}") }
+        link.push("&lineStartColumn=1&lineEndColumn=10000000&type=2&lineStyle=plain&_a=files")
+        return link
+    }
+    let link = "$remote/src/$sha/$cleaned"
+    if inner { return link }
+    if l.start_line != 0 { link.push("#lines-${l.start_line}") }
+    if l.end_line != l.start_line { link.push(":${l.end_line}") }
+    link
+}
+
+/// Go `filepath.Ext`.
+priv fn extension(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != '/' {
+        if b[i - 1] == '.' {
+            return bleaks.config.slice_bytes(path, i - 1, b.len())
+        }
+        i -= 1
+    }
+    ""
+}
+
+/// Go `url.PathEscape`.
+priv fn path_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let digits: [u8] = "0123456789ABCDEF"
+    let b: [u8] = s
+    for c in b {
+        let keep = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~' || c == '$' || c == '&' || c == '+' || c == ':' || c == '=' || c == '@'
+        if keep {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_byte(digits[(c >> 4).to_u64()])
+            out.push_byte(digits[(c & 15).to_u64()])
+        }
+    }
+    out.to_str() ?? s.clone()
+}

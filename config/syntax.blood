@@ -1,0 +1,506 @@
+namespace bleaks.config
+
+/// Rewrite Go `regexp` syntax that pkg/regex reads differently. Go reads a `{` that does not open
+/// a valid `{n}`, `{n,}` or `{n,m}` bound, and any `}` outside one, as a literal brace.
+pub fn go_syntax(pattern: str) -> str {
+    let b: [u8] = pattern
+    if !pattern.contains("{") && !pattern.contains("}") {
+        return pattern.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    let i: u64 = 0
+    let in_class = false
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            out.push_byte(c)
+            out.push_byte(b[i + 1])
+            i += 2
+            continue
+        }
+        if in_class {
+            if c == '[' && i + 1 < b.len() && b[i + 1] == ':' {
+                let close = find_from(b, ":]", i + 2)
+                if close > i {
+                    out.push_bytes(b[i..close + 2])
+                    i = close + 2
+                    continue
+                }
+            }
+            if c == ']' { in_class = false }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '[' {
+            in_class = true
+            out.push_byte(c)
+            i += 1
+            if i < b.len() && b[i] == '^' {
+                out.push_byte('^')
+                i += 1
+            }
+            if i < b.len() && b[i] == ']' {
+                out.push_byte(']')
+                i += 1
+            }
+            continue
+        }
+        if c == '{' {
+            let end = bound_end(b, i)
+            if end > i {
+                out.push_bytes(b[i..end + 1])
+                i = end + 1
+                continue
+            }
+            out.push_str("\\{")
+            i += 1
+            continue
+        }
+        if c == '}' {
+            out.push_str("\\}")
+            i += 1
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? pattern.clone()
+}
+
+/// The index of the `}` closing a valid repetition bound opened at `at`, or `at` when there is none.
+priv fn bound_end(b: [u8], at: u64) -> u64 {
+    let i = at + 1
+    let digits: u64 = 0
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        i += 1
+        digits += 1
+    }
+    if digits == 0 || i >= b.len() {
+        return at
+    }
+    if b[i] == '}' {
+        return i
+    }
+    if b[i] != ',' {
+        return at
+    }
+    i += 1
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        i += 1
+    }
+    if i < b.len() && b[i] == '}' { i } else { at }
+}
+
+priv fn find_from(b: [u8], needle: str, from: u64) -> u64 {
+    let n: [u8] = needle
+    let i = from
+    while i + n.len() <= b.len() {
+        if b[i..i + n.len()] == n {
+            return i
+        }
+        i += 1
+    }
+    0
+}
+
+test "go literal braces are escaped" {
+    assert go_syntax("a{2,3}b{4}") == "a{2,3}b{4}"
+    assert go_syntax("\\$?{{[^}]+}}") == "\\$?\\{\\{[^}]+\\}\\}"
+    assert go_syntax("x{,3}") == "x\\{,3\\}"
+    assert go_syntax("[[:alnum:]]{3}") == "[[:alnum:]]{3}"
+}
+
+/// `pattern` with Go's ASCII Perl classes spelled out, for parsing against the builtin Unicode
+/// tables: `\w \d \s` (and negations) become ASCII classes and `\b \B` ASCII boundaries.
+/// `.None` when a negated Perl class sits inside a bracket class, which has no such spelling.
+pub fn ascii_perl_classes(pattern: str) -> Option<str> {
+    let b: [u8] = pattern
+    let out = std.bytes.Bytes.with_capacity(b.len() + 32)
+    let i: u64 = 0
+    let in_class = false
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            let e = b[i + 1]
+            let spelled: str = if in_class {
+                if e == 'w' { "0-9A-Za-z_" } else if e == 'd' { "0-9" } else if e == 's' { "\\t\\n\\f\\r " } else if e == 'W' || e == 'D' || e == 'S' { return .None } else { "" }
+            } else if e == 'w' {
+                "[0-9A-Za-z_]"
+            } else if e == 'W' {
+                "[^0-9A-Za-z_]"
+            } else if e == 'd' {
+                "[0-9]"
+            } else if e == 'D' {
+                "[^0-9]"
+            } else if e == 's' {
+                "[\\t\\n\\f\\r ]"
+            } else if e == 'S' {
+                "[^\\t\\n\\f\\r ]"
+            } else if e == 'b' {
+                "(?-u:\\b)"
+            } else if e == 'B' {
+                "(?-u:\\B)"
+            } else {
+                ""
+            }
+            if spelled.is_empty() {
+                out.push_byte(c)
+                out.push_byte(e)
+            } else {
+                out.push_str(spelled)
+            }
+            i += 2
+            continue
+        }
+        if in_class {
+            if c == '[' && i + 1 < b.len() && b[i + 1] == ':' {
+                let close = find_from(b, ":]", i + 2)
+                if close > i {
+                    out.push_bytes(b[i..close + 2])
+                    i = close + 2
+                    continue
+                }
+            }
+            if c == ']' { in_class = false }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '[' {
+            in_class = true
+            out.push_byte(c)
+            i += 1
+            if i < b.len() && b[i] == '^' {
+                out.push_byte('^')
+                i += 1
+            }
+            if i < b.len() && b[i] == ']' {
+                out.push_byte(']')
+                i += 1
+            }
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    .Some(out.to_str() ?? pattern.clone())
+}
+
+test "perl classes are spelled in ASCII" {
+    assert ascii_perl_classes("\\w+[\\w.-]\\b\\\\w") == .Some("[0-9A-Za-z_]+[0-9A-Za-z_.-](?-u:\\b)\\\\w")
+    assert ascii_perl_classes("[^\\s\\d]\\S") == .Some("[^\\t\\n\\f\\r 0-9][^\\t\\n\\f\\r ]")
+    assert ascii_perl_classes("[\\W]").is_none()
+}
+
+test "a pattern too big for one class mask still compiles" {
+    let c = default_rules_unchecked()?
+    let ix = c.rule_index("openweather-api-key") ?? 0
+    let m = compile_regex(c.rules[ix].regex_source)?
+    let half = "0123456789abcdef"
+    let t = "openweather_api_key = \"${half}${half}\"\n"
+    let caps = m.captures(t) ?? regex.Captures.span(0, 0)
+    assert caps.group(1) == .Some((23, 55))
+    assert !regex.is_match(m, "openweather_api_key = \"0123456789abcdef0123456789abcdeé\"\n")
+}
+
+/// `pattern` with `INVALID_BYTE` (0x1A, what sources write for each ill-formed UTF-8 byte) taken
+/// out of everything that could match it: `.` (with or without `s`), negated classes and
+/// `\S \W \D`. RE2 matches nothing at an ill-formed byte, so a match cannot contain one; this
+/// keeps that true on the sanitized text. A real 0x1A byte in the input is excluded too.
+pub fn exclude_invalid_byte(pattern: str) -> str {
+    let b: [u8] = pattern
+    let out = std.bytes.Bytes.with_capacity(b.len() + 16)
+    // Dot-all state per open group; `(?s)` changes the innermost one.
+    let stack: Vec<bool> = [false]
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            let e = b[i + 1]
+            if e == 'S' {
+                out.push_str("[^\\t\\n\\f\\r \\x1A]")
+            } else if e == 'W' {
+                out.push_str("[^0-9A-Za-z_\\x1A]")
+            } else if e == 'D' {
+                out.push_str("[^0-9\\x1A]")
+            } else {
+                out.push_byte(c)
+                out.push_byte(e)
+            }
+            i += 2
+            continue
+        }
+        if c == '[' {
+            i = copy_class(b, i, mut out)
+            continue
+        }
+        if c == '(' {
+            let top = stack[stack.len() - 1]
+            if i + 1 < b.len() && b[i + 1] == '?' {
+                let j = i + 2
+                let on = true
+                let dotall = top
+                while j < b.len() && ((b[j] >= 'a' && b[j] <= 'z') || (b[j] >= 'A' && b[j] <= 'Z') || b[j] == '-') {
+                    if b[j] == '-' { on = false }
+                    if b[j] == 's' { dotall = on }
+                    j += 1
+                }
+                if j < b.len() && b[j] == ')' {
+                    // `(?flags)` sets the flags until the enclosing group ends.
+                    let k = stack.len() - 1
+                    stack[k] = dotall
+                    out.push_bytes(b[i..j + 1])
+                    i = j + 1
+                    continue
+                }
+                stack.push(if j < b.len() && b[j] == ':' { dotall } else { top })
+            } else {
+                stack.push(top)
+            }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == ')' {
+            if stack.len() > 1 {
+                let _ = stack.pop() ?? false
+            }
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        if c == '.' {
+            out.push_str(if stack[stack.len() - 1] { "[^\\x1A]" } else { "[^\\n\\x1A]" })
+            i += 1
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    out.to_str() ?? pattern.clone()
+}
+
+/// Copy the class opening at `at`, rewriting it to exclude 0x1A; returns the index after it.
+priv fn copy_class(b: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let j = at + 1
+    let negated = j < b.len() && b[j] == '^'
+    if negated { j += 1 }
+    let body_start = j
+    if j < b.len() && b[j] == ']' { j += 1 }
+    while j < b.len() {
+        let c = b[j]
+        if c == '\\' {
+            j += 2
+            continue
+        }
+        if c == '[' && j + 1 < b.len() && b[j + 1] == ':' {
+            let close = find_from(b, ":]", j + 2)
+            if close > j {
+                j = close + 2
+                continue
+            }
+        }
+        if c == ']' {
+            break
+        }
+        j += 1
+    }
+    if j >= b.len() {
+        out.push_bytes(b[at..b.len()])
+        return b.len()
+    }
+    out.push_byte('[')
+    if negated {
+        // First in the body (after a leading literal `]` or `-`), never next to a `-` range.
+        out.push_byte('^')
+        let lead = body_start
+        if lead < j && (b[lead] == ']' || b[lead] == '-') {
+            out.push_byte(b[lead])
+            lead += 1
+        }
+        out.push_str("\\x1A")
+        out.push_bytes(b[lead..j])
+        out.push_byte(']')
+        return j + 1
+    }
+    // A positive class: spell its negated Perl classes without 0x1A.
+    let k = body_start
+    while k < j {
+        if b[k] == '\\' && k + 1 < j {
+            let e = b[k + 1]
+            if e == 'S' {
+                out.push_str("\\x00-\\x08\\x0B\\x0E-\\x19\\x1B-\\x1F!-\\x{10FFFF}")
+            } else if e == 'W' {
+                out.push_str("\\x00-\\x19\\x1B-/:-@\\[-\\^`{-\\x{10FFFF}")
+            } else if e == 'D' {
+                out.push_str("\\x00-\\x19\\x1B-/:-\\x{10FFFF}")
+            } else {
+                out.push_byte(b[k])
+                out.push_byte(e)
+            }
+            k += 2
+            continue
+        }
+        out.push_byte(b[k])
+        k += 1
+    }
+    out.push_byte(']')
+    j + 1
+}
+
+test "the invalid-byte stand-in is excluded" {
+    assert exclude_invalid_byte("a.b") == "a[^\\n\\x1A]b"
+    assert exclude_invalid_byte("(?s:.)(?s).") == "(?s:[^\\x1A])(?s)[^\\x1A]"
+    assert exclude_invalid_byte("(?s:x(.)).") == "(?s:x([^\\x1A]))[^\\n\\x1A]"
+    assert exclude_invalid_byte("[^\\s\"]+\\S\\.") == "[^\\x1A\\s\"]+[^\\t\\n\\f\\r \\x1A]\\."
+    assert exclude_invalid_byte("[^a.-]") == "[^\\x1Aa.-]"
+    assert exclude_invalid_byte("[^-a]") == "[^-\\x1Aa]"
+    assert exclude_invalid_byte("[a.\\S]") == "[a.\\x00-\\x08\\x0B\\x0E-\\x19\\x1B-\\x1F!-\\x{10FFFF}]"
+    assert exclude_invalid_byte("[^]a]") == "[^]\\x1Aa]"
+    let m = compile_regex("secret[^\\s\"]*")?
+    let caps = m.captures("secret\u{1a}abc") ?? regex.Captures.span(0, 0)
+    assert caps.group(0) == .Some((0, 6))
+    let d = compile_regex("x.y")?
+    assert !regex.is_match(d, "x\u{1a}y")
+    let s = compile_regex("x\\Sy")?
+    assert !regex.is_match(s, "x\u{1a}y") && regex.is_match(s, "xéy")
+}
+
+/// A superset of `pattern` for a DFA prefilter: zero-width assertions (`^ $ \A \z \b \B`) are
+/// dropped and lazy quantifiers made greedy. Neither change can turn a matching text into a
+/// non-matching one, so when the relaxed pattern finds nothing, neither does the original. It
+/// lets a DFA reject most fragments for rules whose own regex needs the Pike VM (multi-line
+/// anchors, lazy quantifiers).
+pub fn relaxed_pattern(pattern: str) -> str {
+    let b: [u8] = pattern
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' && i + 1 < b.len() {
+            let e = b[i + 1]
+            if e != 'b' && e != 'B' && e != 'A' && e != 'z' {
+                out.push_byte(c)
+                out.push_byte(e)
+            }
+            i += 2
+            continue
+        }
+        if c == '[' {
+            let start = i
+            i += 1
+            if i < b.len() && b[i] == '^' { i += 1 }
+            if i < b.len() && b[i] == ']' { i += 1 }
+            while i < b.len() && b[i] != ']' {
+                if b[i] == '\\' {
+                    i += 2
+                    continue
+                }
+                if b[i] == '[' && i + 1 < b.len() && b[i + 1] == ':' {
+                    let close = find_from(b, ":]", i + 2)
+                    if close > i {
+                        i = close + 2
+                        continue
+                    }
+                }
+                i += 1
+            }
+            i = std.num.min(i + 1, b.len())
+            out.push_bytes(b[start..i])
+            continue
+        }
+        if c == '(' && i + 1 < b.len() && b[i + 1] == '?' {
+            // Copy a group opening with its flags as is.
+            let j = i + 2
+            while j < b.len() && b[j] != ':' && b[j] != ')' && b[j] != '<' && b[j] != 'P' {
+                j += 1
+            }
+            out.push_bytes(b[i..std.num.min(j + 1, b.len())])
+            i = j + 1
+            continue
+        }
+        if c == '^' || c == '$' {
+            i += 1
+            continue
+        }
+        let quantifier = c == '*' || c == '+' || c == '?' || (c == '}' && i > 0)
+        out.push_byte(c)
+        i += 1
+        if quantifier && i < b.len() && b[i] == '?' {
+            i += 1
+        }
+    }
+    out.to_str() ?? pattern.clone()
+}
+
+test "relaxed patterns drop assertions and laziness" {
+    assert relaxed_pattern("(?m:^)a*?b+?c??(?:x){0,8}?\\b$") == "(?m:)a*b+c?(?:x){0,8}"
+    assert relaxed_pattern("[\\^$*?]\\\\b(?i)x\\Bz") == "[\\^$*?]\\\\b(?i)xz"
+    assert relaxed_pattern("(?P<n>a)(?<m>b)") == "(?P<n>a)(?<m>b)"
+}
+
+/// The tail of `pattern` from its last top-level capture group on, with a leading top-level
+/// `(?flags)` kept: every match of `pattern` ends with a match of it. `.None` when the pattern
+/// has a top-level alternation or no top-level capture group.
+pub fn value_suffix(pattern: str) -> Option<str> {
+    let b: [u8] = pattern
+    let i: u64 = 0
+    let flags = ""
+    if b.len() > 3 && b[0] == '(' && b[1] == '?' {
+        let j: u64 = 2
+        while j < b.len() && ((b[j] >= 'a' && b[j] <= 'z') || (b[j] >= 'A' && b[j] <= 'Z') || b[j] == '-') { j += 1 }
+        if j < b.len() && b[j] == ')' {
+            flags = slice_str(pattern, 0, j + 1)
+            i = j + 1
+        }
+    }
+    let last_group: Option<u64> = .None
+    let depth: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '\\' {
+            i += 2
+            continue
+        }
+        if c == '[' {
+            i += 1
+            if i < b.len() && b[i] == '^' { i += 1 }
+            if i < b.len() && b[i] == ']' { i += 1 }
+            while i < b.len() && b[i] != ']' {
+                if b[i] == '\\' { i += 1 }
+                i += 1
+            }
+            i += 1
+            continue
+        }
+        if c == '|' && depth == 0 {
+            return .None
+        }
+        if c == '(' {
+            if depth == 0 {
+                let capturing = i + 1 >= b.len() || b[i + 1] != '?' || (i + 2 < b.len() && (b[i + 2] == 'P' || b[i + 2] == '<'))
+                if capturing { last_group = .Some(i) }
+            }
+            depth += 1
+        } else if c == ')' && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+    let .Some(at) = last_group else { return .None }
+    .Some("$flags${slice_str(pattern, at, b.len())}")
+}
+
+priv fn slice_str(s: str, lo: u64, hi: u64) -> str {
+    let v: view str = s[lo..hi]
+    v.to_owned()
+}
+
+test "value suffixes" {
+    assert value_suffix("(?i)(?:a|b)x([a-z0-9]{32})(?:['\"]|$)") == .Some("(?i)([a-z0-9]{32})(?:['\"]|$)")
+    assert value_suffix("a(b)c(d)e") == .Some("(d)e")
+    assert value_suffix("a(b)|c").is_none()
+    assert value_suffix("(?:x)y").is_none()
+    assert value_suffix("[(]x(?P<v>y)") == .Some("(?P<v>y)")
+}

@@ -1,0 +1,238 @@
+┌─pem──○
+│
+│
+│   path ...... fs/k.pem
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─plain──○
+│
+│ 1 │ REDACTED
+│   │ ^^^^^^^^
+│
+│   path ...... fs/a.zip!b.txt
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─plain──○
+│
+│ 1 │ emoji 😀 REDACTED
+│   │         ^^^^^^^^
+│
+│   path ...... fs/uni.txt
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─plain──○
+│
+│ 1 │ …aaaaaaaaaaaaaaaaaaaaaa REDACTED bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb…
+│   │                         ^^^^^^^^
+│
+│   path ...... fs/long.txt
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │   key:    SECRET=REDACTED
+│   │                  ^^^^^^^^
+│
+│   path ............ fs/tabs.txt
+│   confidence ...... HIGH
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 2 │ SECRET=REDACTED
+│   │        ^^^^^^^^
+│
+│   path ............ fs/a.txt
+│   confidence ...... HIGH
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │ SECRET=REDACTED
+│   │        ^^^^^^^^
+│
+│   path ............ fs/pct.txt
+│   confidence ...... HIGH
+│   encoding ........ percent
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─multi──○
+│
+│ 2 │ BEGIN KEY
+│ 3 │ REDACTED
+│   │ ^^^^^^^^
+│ 4 │ END KEY
+│
+│   path ............ fs/multi.txt
+│   confidence ...... MEDIUM
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │ pre SECRET=REDACTED
+│   │            ^^^^^^^^
+│
+│   path ............ fs/REDACTED.txt
+│   confidence ...... HIGH
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 2 │ SECRET=REDACTED
+│   │        ^^^^^^^^
+│
+│   path ............ fs/dup.txt
+│   confidence ...... HIGH
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │ SECRET=REDACTED
+│   │        ^^^^^^^^
+│
+│   path ............ fs/enc.txt
+│   confidence ...... HIGH
+│   encoding ........ base64
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │ SECRET=REDACTED
+│   │        ^^^^^^^^
+│
+│   path ............ fs/enc2.txt
+│   confidence ...... HIGH
+│   encoding ........ base64
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─multi──○
+│
+│ 1 │ BEGIN KEY
+│ 2 │ REDACTED
+│   │ ^^^^^^^^
+│ 3 │ END KEY
+│
+│   path ............ fs/big.txt
+│   confidence ...... MEDIUM
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─tok──○
+│
+│ 1 │ SECRET=REDACTED
+│   │        ^^^^^^^^
+│
+│   path ............ fs/hex.txt
+│   confidence ...... HIGH
+│   encoding ........ hex
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─pk──○
+│
+│ 1 │ REDACTED id_REDACTED id_REDACTED
+│   │ ^^^^^^^^
+│
+│   path ............ fs/comp2.txt
+│   confidence ...... LOW
+│ attributes:
+│   resource ...... fs.content
+│ components:
+│   -  pid:1 ...... REDACTED
+│   -  pid:1 ...... REDACTED
+└○
+
+
+┌─tok──○
+│
+│ 1 │ SECRET=REDACTED ⟨binary⟩ cd ⟨binary⟩ z 
+│   │        ^^^^^^^^
+│
+│   path ............ fs/bad.txt
+│   confidence ...... HIGH
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─plain──○
+│
+│ 1 │ REDACTED
+│   │ ^^^^^^^^
+│
+│   path .......... fs/enc3.txt
+│   encoding ...... base64
+│ attributes:
+│   resource ...... fs.content
+└○
+
+
+┌─qk──○
+│
+│ 1 │ REDACTED
+│   │ ^^^^^^^^
+│
+│   path .......... fs/enc3.txt
+│   encoding ...... base64
+│ attributes:
+│   resource ...... fs.content
+│ components:
+│   -  pid:1 ...... REDACTED
+└○
+
+
+┌─pk──○
+│
+│ 1 │ REDACTED
+│   │ ^^^^^^^^
+│
+│   path ............ fs/comp.txt
+│   confidence ...... LOW
+│ attributes:
+│   resource ...... fs.content
+│ components:
+│   -  pid:2 ....... REDACTED
+│      popt:5 ...... REDACTED
+└○
+
+

@@ -1,0 +1,126 @@
+namespace bleaks
+
+/// `bleaks`: betterleaks' command line for local scans. Returns the exit status.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        bleaks.cli.run(std.os.args())
+    }
+}
+
+namespace bleaks.cli
+
+/// Print Kong's usage error: the message on stderr, the command's help on stdout.
+priv fn usage_error(e: UsageError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${help_text(e.usage, "")}\n") catch { _ => {} }
+    std.sys.Stdio.write_err_bytes("bleaks: error: ${e.msg}\n") catch { _ => {} }
+    e.code
+}
+
+/// Run one command line (the arguments after the program name).
+pub fn run(argv: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let start_ns = std.sys.Clock.now()
+    let start_wall = std.sys.Clock.wall()
+    if argv.len() == 0 {
+        std.sys.Stdio.write_out(help_text(.Help, "")) catch { _ => {} }
+        return 0
+    }
+    let parsed = try parse(expand_shorthands(argv))
+    let c = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return usage_error(e),
+    }
+    if c.version {
+        std.sys.Stdio.write_out("$VERSION\n") catch { _ => {} }
+        return 0
+    }
+    if c.help {
+        std.sys.Stdio.write_out(help_text(c.command, c.command_name)) catch { _ => {} }
+        return 0
+    }
+    if c.ignore_file.is_empty() && !c.was_set("ignore-file") {
+        c.ignore_file = std.sys.Env.var("BETTERLEAKS_IGNORE_FILE") ?? ""
+    }
+    if !c.validate && env_true("BETTERLEAKS_VALIDATE") {
+        c.validate = true
+    }
+    if !c.analyze && env_true("BETTERLEAKS_ANALYZE") {
+        c.analyze = true
+    }
+    let is_scan = c.command == .Auto || c.command == .Fs || c.command == .Git || c.command == .Stdin
+    if is_scan {
+        let msg = if c.command == .Git { validate_git(c) } else { validate_scan_flags(c) }
+        if !msg.is_empty() {
+            return usage_error(UsageError { msg: "${command_title(c.command)}: $msg", usage: c.command })
+        }
+    }
+    let level = level_from_name(c.log_level)
+    let color = !c.no_color && (std.sys.Env.var("NO_COLOR") ?? "").is_empty()
+    let log = Logger { level: level ?? INFO, color }
+    if level.is_none() {
+        log.log(WARN, "unknown log level", [Attr { key: "level", value: quote(c.log_level) }])
+    }
+    if c.regex_engine != "re2" && c.regex_engine != "stdlib" {
+        log.fatal("unknown regex engine ${quote_go(c.regex_engine)} (valid values: re2, stdlib)", "")
+        return 1
+    }
+    if c.regex_engine == "stdlib" {
+        log.warn("bleaks matches with RE2 semantics; --regex-engine=stdlib is ignored")
+    }
+    if c.command == .Unsupported {
+        log.fatal("the ${c.command_name} command is not supported by bleaks (local fs, git and stdin scans only)", "")
+        return 1
+    }
+    if is_scan && (c.validate || c.analyze) {
+        log.fatal("credential validation and analysis are not supported by bleaks", "")
+        return 1
+    }
+    let ctx = Ctx { cli: c, log, start_ns, start_wall }
+    match ctx.cli.command {
+        .Help => {
+            std.sys.Stdio.write_out(help_text(.Help, "")) catch { _ => {} }
+            0
+        },
+        .Version => {
+            std.sys.Stdio.write_out("$VERSION\n") catch { _ => {} }
+            0
+        },
+        .Auto => run_auto(ctx),
+        .Fs => run_fs(ctx, ctx.cli.args),
+        .Git => run_git(ctx),
+        .Stdin => run_stdin(ctx),
+        .Fingerprint => run_fingerprint(ctx),
+        .ConfigCheck => run_config_check(ctx),
+        .ConfigShowToml => run_config_show(ctx),
+        .ConfigShowIds => run_config_ids(ctx),
+        .ConfigPath => run_config_path(ctx),
+        .ConfigHash => run_config_hash(ctx),
+        .Unsupported => 1,
+    }
+}
+
+priv fn env_true(name: str) -> bool needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    v == "1" || v == "t" || v == "T" || v == "true" || v == "TRUE" || v == "True"
+}
+
+/// `auto` (`cmd/auto.go`): local paths are always scanned as `filesystem`, even a Git checkout.
+priv fn run_auto(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let targets: Vec<str> = if ctx.cli.args.len() == 0 { ["."] } else { ctx.cli.args.clone() }
+    if targets.len() > 1 {
+        for t in targets {
+            if !(std.sys.Fs.exists(t) ?? false) {
+                ctx.log.fatal("multiple targets must all be existing local paths; scan one remote URL at a time", "")
+                return 1
+            }
+        }
+        ctx.log.log(INFO, "auto: selected source", [Attr { key: "source", value: "filesystem" }, Attr { key: "targets", value: "${targets.len()}" }])
+        return run_fs(ctx, targets)
+    }
+    let target = targets[0]
+    if !(std.sys.Fs.exists(target) ?? false) {
+        ctx.log.fatal("source must be an existing local path or an absolute URL with a supported scheme", "")
+        return 1
+    }
+    ctx.log.log(INFO, "auto: selected source", [Attr { key: "source", value: "filesystem" }, Attr { key: "target", value: quote(target) }])
+    run_fs(ctx, targets)
+}

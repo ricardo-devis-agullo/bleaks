@@ -1,0 +1,302 @@
+namespace bleaks.sources.archive
+
+// A port of the parts of Go's `archive/zip` (klauspost/compress/zip v1.20.2, as used by
+// mholt/archives) that decide which entries betterleaks reads and what bytes they hold:
+// `readDirectoryEnd` (with zip64), `readDirectoryHeader`, `FileHeader.Mode`, `File.Open`
+// and `checksumReader`. Methods: store, deflate, and the ones mholt registers (bzip2 12,
+// zstd 93, xz 95).
+
+priv const ZIP_DIR_END_LEN: u64 = 22
+priv const ZIP_DIR_HEADER_LEN: u64 = 46
+priv const ZIP_FILE_HEADER_LEN: u64 = 30
+
+/// A central-directory record.
+pub struct ZipFile {
+    pub name: str
+    pub flags: u64
+    pub method: u64
+    pub crc32: u32
+    pub compressed_size: u64
+    pub uncompressed_size: u64
+    pub creator_version: u64
+    pub external_attrs: u64
+    pub header_offset: u64
+}
+
+priv fn le16(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8)
+}
+
+priv fn le32(d: [u8], at: u64) -> u64 {
+    le16(d, at) | (le16(d, at + 2) << 16)
+}
+
+priv fn le64(d: [u8], at: u64) -> u64 {
+    le32(d, at) | (le32(d, at + 4) << 32)
+}
+
+/// `findSignatureInBlock`: the last end-of-directory signature whose comment fits.
+priv fn find_dir_end(b: [u8]) -> Option<u64> {
+    if b.len() < ZIP_DIR_END_LEN {
+        return .None
+    }
+    let i = b.len() - ZIP_DIR_END_LEN + 1
+    while i > 0 {
+        i -= 1
+        if b[i] == 'P' && b[i + 1] == 'K' && b[i + 2] == 5 && b[i + 3] == 6 {
+            let n = le16(b, i + ZIP_DIR_END_LEN - 2)
+            if n + ZIP_DIR_END_LEN + i > b.len() {
+                return .None
+            }
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// `zip.NewReader`: the central directory, or None when Go's reader returns an error.
+pub fn zip_files(data: [u8]) -> Option<Vec<ZipFile>> {
+    let size = data.len()
+    let dir_end: u64 = 0
+    let found = false
+    for blen_try in [1024u64, 66560] {
+        let blen: u64 = std.num.min(blen_try, size)
+        let base = size - blen
+        if find_dir_end(data[base..size]) is .Some(p) {
+            dir_end = base + p
+            found = true
+            break
+        }
+        if blen == size {
+            break
+        }
+    }
+    if !found {
+        return .None
+    }
+    let b = dir_end + 4
+    let records = le16(data, b + 6)
+    let dir_size = le32(data, b + 8)
+    let dir_offset = le32(data, b + 12)
+    let comment_len = le16(data, b + 16)
+    if comment_len > size - (b + 18) {
+        return .None
+    }
+    if records == 0xFFFF || dir_size == 0xFFFF || dir_offset == 0xFFFFFFFF {
+        // findDirectory64End
+        if dir_end >= 20 {
+            let loc = dir_end - 20
+            if le32(data, loc) == 0x07064B50 && le32(data, loc + 4) == 0 && le32(data, loc + 16) == 1 {
+                let p = le64(data, loc + 8)
+                // readDirectory64End
+                if p > size || size - p < 56 || le32(data, p) != 0x06064B50 {
+                    return .None
+                }
+                dir_end = p
+                records = le64(data, p + 32)
+                dir_size = le64(data, p + 40)
+                dir_offset = le64(data, p + 48)
+            }
+        }
+    }
+    let max_i64: u64 = 9223372036854775807
+    if dir_size > max_i64 || dir_offset > max_i64 {
+        return .None
+    }
+    // baseOffset = directoryEndOffset - directorySize - directoryOffset, as int64.
+    let base_offset: i64 = dir_end.to_i64() - dir_size.to_i64() - dir_offset.to_i64()
+    let o = base_offset + dir_offset.to_i64()
+    if o < 0 || o >= size.to_i64() {
+        return .None
+    }
+    if base_offset > 0 {
+        let probe: Vec<ZipFile> = []
+        if dir_offset < size && read_dir_header(data, dir_offset, mut probe) != 0 {
+            base_offset = 0
+        }
+    }
+    let files: Vec<ZipFile> = []
+    let pos = (base_offset + dir_offset.to_i64()).to_u64()
+    loop {
+        let used = read_dir_header(data, pos, mut files)
+        if used == 0 {
+            break
+        }
+        let last = files.len() - 1
+        files[last].header_offset = (files[last].header_offset.to_i64() + base_offset).to_u64()
+        pos += used
+    }
+    if (files.len() & 0xFFFF) != (records & 0xFFFF) {
+        return .None
+    }
+    .Some(files)
+}
+
+/// `readDirectoryHeader`: appends the record at `pos` and returns its length, or 0 on
+/// ErrFormat / ErrUnexpectedEOF (which end the directory).
+priv fn read_dir_header(data: [u8], pos: u64, mut out: Vec<ZipFile>) -> u64 {
+    if pos > data.len() || data.len() - pos < ZIP_DIR_HEADER_LEN {
+        return 0
+    }
+    if le32(data, pos) != 0x02014B50 {
+        return 0
+    }
+    let name_len = le16(data, pos + 28)
+    let extra_len = le16(data, pos + 30)
+    let comment_len = le16(data, pos + 32)
+    let total = ZIP_DIR_HEADER_LEN + name_len + extra_len + comment_len
+    if data.len() - pos < total {
+        return 0
+    }
+    let name_at = pos + ZIP_DIR_HEADER_LEN
+    let f = ZipFile {
+        name: bytes_to_str(data[name_at..name_at + name_len]),
+        creator_version: le16(data, pos + 4),
+        flags: le16(data, pos + 8),
+        method: le16(data, pos + 10),
+        crc32: le32(data, pos + 16).to_u32(),
+        compressed_size: le32(data, pos + 20),
+        uncompressed_size: le32(data, pos + 24),
+        external_attrs: le32(data, pos + 38),
+        header_offset: le32(data, pos + 42),
+    }
+    let need_usize = f.uncompressed_size == 0xFFFFFFFF
+    let need_csize = f.compressed_size == 0xFFFFFFFF
+    let need_offset = f.header_offset == 0xFFFFFFFF
+    let x = name_at + name_len
+    let x_end = x + extra_len
+    while x_end - x >= 4 {
+        let tag = le16(data, x)
+        let fsize = le16(data, x + 2)
+        x += 4
+        if x_end - x < fsize {
+            break
+        }
+        let fb = x
+        let fb_end = x + fsize
+        x = fb_end
+        if tag == 0x0001 {
+            if need_usize {
+                need_usize = false
+                if fb_end - fb < 8 {
+                    return 0
+                }
+                f.uncompressed_size = le64(data, fb)
+                fb += 8
+            }
+            if need_csize {
+                need_csize = false
+                if fb_end - fb < 8 {
+                    return 0
+                }
+                f.compressed_size = le64(data, fb)
+                fb += 8
+            }
+            if need_offset {
+                need_offset = false
+                if fb_end - fb < 8 {
+                    return 0
+                }
+                f.header_offset = le64(data, fb)
+            }
+        }
+    }
+    if need_csize || need_offset {
+        return 0
+    }
+    out.push(f)
+    total
+}
+
+/// `FileHeader.Mode()`: 0 regular, 1 directory, 2 symlink, 3 other irregular.
+pub fn zip_mode_kind(f: ZipFile) -> u8 {
+    let creator = f.creator_version >> 8
+    let kind: u8 = 0
+    if creator == 3 || creator == 19 {
+        let m = (f.external_attrs >> 16) & 0xF000
+        if m == 0x4000 {
+            kind = 1
+        } else if m == 0xA000 {
+            kind = 2
+        } else if m == 0x6000 || m == 0x2000 || m == 0x1000 || m == 0xC000 {
+            kind = 3
+        }
+    } else if creator == 11 || creator == 14 || creator == 0 {
+        if f.external_attrs & 0x10 != 0 {
+            kind = 1
+        }
+    }
+    if f.name.ends_with("/") {
+        // ModeDir is OR-ed in; any type bit makes the entry irregular.
+        if kind == 0 {
+            kind = 1
+        }
+    }
+    kind
+}
+
+/// `File.findBodyOffset` plus the method check of `File.Open`: where the compressed data
+/// starts, or None when Open fails.
+pub fn zip_body(data: [u8], f: ZipFile) -> Option<u64> {
+    let h = f.header_offset
+    if h > data.len() || data.len() - h < ZIP_FILE_HEADER_LEN {
+        return .None
+    }
+    if le32(data, h) != 0x04034B50 {
+        return .None
+    }
+    let body = h + ZIP_FILE_HEADER_LEN + le16(data, h + 26) + le16(data, h + 28)
+    let m = f.method
+    if m != 0 && m != 8 && m != 12 && m != 93 && m != 95 {
+        return .None
+    }
+    .Some(body)
+}
+
+/// Read an entry like `File.Open` + `checksumReader` until EOF or the first error.
+pub fn zip_read(data: [u8], f: ZipFile, body: u64) -> Content {
+    let start = std.num.min(body, data.len())
+    let end = if data.len() - start < f.compressed_size { data.len() } else { start + f.compressed_size }
+    let raw = data[start..end]
+    let raw_short = end - start < f.compressed_size
+    let dec = match f.method {
+        0 => Content { data: std.slice.to_vec(raw), status: if raw_short { .Truncated } else { .Ok } },
+        8 => inflate_stream(raw),
+        12 => decode_bzip2(raw),
+        93 => decode_zstd(raw),
+        _ => decode_xz(raw),
+    }
+    if dec.data.len() > f.uncompressed_size {
+        // checksumReader returns ErrFormat on the read that passes the declared size.
+        dec.data.truncate(f.uncompressed_size)
+        dec.status = .Corrupt
+        return dec
+    }
+    if !(dec.status is .Ok) {
+        return dec
+    }
+    if dec.data.len() != f.uncompressed_size {
+        dec.status = .Truncated
+        return dec
+    }
+    let sum = std.hash.crc32(dec.data)
+    if f.flags & 0x8 != 0 {
+        // readDataDescriptor: an optional signature, then the CRC-32 must match.
+        let d = start + f.compressed_size
+        if d > data.len() || data.len() - d < 4 {
+            dec.status = .Truncated
+            return dec
+        }
+        let off = if le32(data, d) == 0x08074B50 { d + 4 } else { d }
+        if data.len() - off < 12 {
+            dec.status = .Truncated
+            return dec
+        }
+        if le32(data, off).to_u32() != f.crc32 || sum != f.crc32 {
+            dec.status = .Corrupt
+        }
+    } else if f.crc32 != 0 && sum != f.crc32 {
+        dec.status = .Corrupt
+    }
+    dec
+}

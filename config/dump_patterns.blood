@@ -1,0 +1,32 @@
+namespace bleaks.config.dump
+
+/// Developer tool: print every pattern the default configuration compiles, one per record,
+/// records separated by a NUL byte, for tools/gen_precompiled.py.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let c = bleaks.config.default_rules_unchecked() catch { _ => return 2 }
+        let out = std.bytes.Bytes.new()
+        for r in c.rules {
+            if !r.regex_source.is_empty() {
+                emit(mut out, r.regex_source)
+                if (try bleaks.config.compile_regex(r.regex_source)) is .Ok(m) {
+                    if m.uses_pike() {
+                        if bleaks.config.prefilter_source(r.regex_source) is .Some(src) {
+                            emit(mut out, src)
+                        }
+                    }
+                }
+            }
+            if !r.path_source.is_empty() {
+                emit(mut out, r.path_source)
+            }
+        }
+        std.sys.Stdio.write_out(out.view_of()) catch { _ => return 1 }
+        0
+    }
+}
+
+priv fn emit(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte(0u8)
+}

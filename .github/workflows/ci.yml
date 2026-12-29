@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: linux-x64, runner: ubuntu-latest, test: true }
+          - { target: linux-arm64, runner: ubuntu-24.04-arm, test: true }
+          - { target: macos-arm64, runner: macos-latest, test: true }
+          - { target: windows-x64, runner: windows-latest, test: true }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: .github/actions-install-blood.sh
+      - name: Fetch packages
+        run: blood --version && blood pkg fetch
+      - name: Test
+        if: matrix.test
+        # The corpus-backed guard test needs the benchmark corpora and a betterleaks checkout.
+        run: blood test --skip-tag corpora
+      - name: Build
+        run: blood build bleaks.main -o "bleaks${{ runner.os == 'Windows' && '.exe' || '' }}"
+      - name: Smoke test
+        run: .github/smoke-test.sh "$PWD/bleaks${{ runner.os == 'Windows' && '.exe' || '' }}"

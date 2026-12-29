@@ -1,0 +1,153 @@
+namespace bleaks.sources.history
+
+// History scans of small repositories built with the git binary (fake secrets only).
+
+priv fn run_git(dir: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    run_git_at(dir, "2021-05-01T00:00:00Z", args)?
+}
+
+/// Run git with a fixed committer date, so the walk order does not depend on the clock.
+priv fn run_git_at(dir: str, date: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("env")
+    std.sys.arg(mut cmd, "GIT_COMMITTER_DATE=$date")
+    std.sys.arg(mut cmd, "git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for a in ["-c", "user.name=Jane Doe", "-c", "user.email=jane@example.com", "-c", "commit.gpgsign=false", "-c", "core.autocrlf=false"] {
+        std.sys.arg(mut cmd, a)
+    }
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+priv fn write_file(repo: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(std.path.join(repo, name), text)?
+}
+
+priv fn commit(repo: str, message: str, date: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    run_git(repo, ["add", "-A"])?
+    run_git_at(repo, date, ["commit", "-q", "--allow-empty", "-m", message.clone(), "--date", date.clone()])?
+}
+
+/// Every fragment as "path:line:old_path:raw", sorted.
+priv fn scan_all(repo: str, options: HistoryOptions) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } fails { HistoryError } {
+    let scan = HistoryScan.open(repo, options)?
+    let out: Vec<str> = []
+    let warnings: Vec<HistoryWarning> = []
+    while !scan.done() {
+        for f in scan.next_batch(2, mut warnings)? {
+            let what = if f.archive.len() > 0 { "<archive ${f.archive.len()}>" } else { f.raw.clone() }
+            let tag = match f.resource {
+                .Patch => "",
+                .CommitMessage => "msg:",
+            }
+            out.push("$tag${f.path}:${f.start_line}:${f.old_path}:$what")
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn build_repo(root: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero } {
+    let repo = std.path.join(root, "repo")
+    std.sys.Fs.make_dir_all(repo)?
+    run_git(repo, ["init", "-q", "-b", "main", "."])?
+    write_file(repo, "secrets.txt", "line one\nline two\nAWS=AKIAIOSFODNN7EXAMPLE\n")?
+    commit(repo, "first", "2021-04-21T10:30:00-05:00")?
+    write_file(repo, "secrets.txt", "line one\nline two changed\nAWS=AKIAIOSFODNN7EXAMPLE\nmore\n")?
+    write_file(repo, "bin.dat", "bin\u{0}ary\n")?
+    commit(repo, "second\n\nwith a body", "2021-04-22T12:00:00+02:00")?
+    run_git(repo, ["mv", "secrets.txt", "moved.txt"])?
+    commit(repo, "pure rename", "2021-04-23T00:00:00Z")?
+    run_git(repo, ["mv", "moved.txt", "final.txt"])?
+    write_file(repo, "final.txt", "line one\nline two changed\nAWS=AKIAIOSFODNN7EXAMPLE\nmore\ntail\n")?
+    commit(repo, "rename with edit", "2021-04-24T00:00:00Z")?
+    run_git(repo, ["rm", "-q", "final.txt"])?
+    commit(repo, "delete", "2021-04-25T00:00:00Z")?
+    run_git(repo, ["tag", "before-merge"])?
+    run_git(repo, ["checkout", "-q", "-b", "side"])?
+    write_file(repo, "side.txt", "from side\n")?
+    commit(repo, "side", "2021-04-27T00:00:00Z")?
+    run_git(repo, ["checkout", "-q", "main"])?
+    write_file(repo, "main.txt", "from main\n")?
+    commit(repo, "main", "2021-04-27T00:00:00Z")?
+    run_git_at(repo, "2021-04-27T00:00:00Z", ["merge", "-q", "--no-ff", "--no-edit", "side"])?
+    repo.clone()
+}
+
+test "history yields added blocks per commit like betterleaks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bleaks-history")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = build_repo(t.path())?
+        let got = scan_all(repo, HistoryOptions { max_archive_depth: 0 })?
+        // A pure rename, a deletion and the merge commit yield nothing; the binary file is
+        // skipped without archive expansion.
+        let want: Vec<str> = [
+            "final.txt:5:moved.txt:tail\n",
+            "main.txt:1::from main\n",
+            "secrets.txt:1::line one\nline two\nAWS=AKIAIOSFODNN7EXAMPLE\n",
+            "secrets.txt:2::line two changed\n",
+            "secrets.txt:4::more\n",
+            "side.txt:1::from side\n",
+        ]
+        assert got == want
+    }
+}
+
+test "history includes merges, messages and binary blobs on request" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bleaks-history")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = build_repo(t.path())?
+        let merges = scan_all(repo, HistoryOptions { include: ["merges"], max_archive_depth: 0 })?
+        // The merge is diffed against its first parent: side.txt is added again.
+        assert merges.len() == 7
+        assert merges.contains("side.txt:1::from side\n")
+        let messages = scan_all(repo, HistoryOptions { include: ["commit-messages"], exclude: ["history"] })?
+        assert messages.len() == 8
+        assert messages.contains("msg::1::second\n\nwith a body\n")
+        let archives = scan_all(repo, HistoryOptions { max_archive_depth: 8 })?
+        assert archives.contains("bin.dat:1::<archive 8>")
+    }
+}
+
+test "history honours revisions, ranges and limits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("bleaks-history")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let repo = build_repo(t.path())?
+        let range = scan_all(repo, HistoryOptions { revision: "before-merge..main", max_archive_depth: 0 })?
+        assert range == ["main.txt:1::from main\n", "side.txt:1::from side\n"]
+        let single = scan_all(repo, HistoryOptions { revision: "before-merge~3", max_archive_depth: 0 })?
+        assert single.len() == 3
+        // The merge (HEAD) shares its committer time with `main` and `side`, so discovery order
+        // decides: HEAD (counted but not diffed), then the `side` branch tip, found among the
+        // refs before the merge's first parent is reached.
+        let limited = scan_all(repo, HistoryOptions { max_count: 2, max_archive_depth: 0 })?
+        assert limited == ["side.txt:1::from side\n"]
+        let bad = try scan_all(repo, HistoryOptions { revision: "a...b" })
+        assert bad.is_err()
+        let missing = try scan_all(repo, HistoryOptions { revision: "no-such-ref" })
+        assert missing.is_err()
+        let scan = HistoryScan.open_filtered(repo, HistoryOptions { max_archive_depth: 0 }, { a, _c => identity(a).contains("Jane Doe <jane@") })?
+        assert scan.commits.len() == 7
+        let nobody = HistoryScan.open_filtered(repo, HistoryOptions {}, { a, _c => a.name == "nobody" })?
+        assert nobody.commits.len() == 0
+    }
+}
+
+test "resource selection is validated" {
+    let ok = try selection(["merges"], [])
+    assert ok.is_ok()
+    let conflict = try selection(["merges"], ["merges"])
+    assert conflict.is_err()
+    let merges_only = try selection(["merges"], ["history"])
+    assert merges_only.is_err()
+    let nothing = try selection([], ["history"])
+    assert nothing.is_err()
+    let unknown = try selection(["bogus"], [])
+    assert unknown.is_err()
+}

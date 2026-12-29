@@ -1,0 +1,381 @@
+namespace bleaks.config
+
+/// The betterleaks version this port follows; `minVersion` is checked against it.
+pub const VERSION: str = "2.0.3"
+
+/// A configuration that cannot be used, with a message in betterleaks' words.
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub msg: str
+}
+
+/// Another rule whose matches contribute to a multipart rule (`config.Component`).
+@derive(std.Eq, std.Show)
+pub struct Component {
+    pub rule_id: str
+    /// Optional components are attached when found but do not gate the primary finding.
+    pub optional: bool = false
+    /// The `--match-context` grammar (`parse_window`); empty means anywhere in the fragment.
+    pub within: str = ""
+}
+
+/// One expected finding of a rule test (`config.ExpectedFinding`).
+pub struct ExpectedFinding {
+    pub rule: str = ""
+    pub secret: str = ""
+    pub captures: Map<str, str> = Map.new()
+    pub component_sets: Vec<Map<str, str>> = []
+}
+
+/// A detection fixture run only by `config check` (`config.RuleTest`). Never hashed.
+pub struct RuleTest {
+    pub name: str = ""
+    pub mode: str = ""
+    pub input: str = ""
+    pub attributes: Map<str, str> = Map.new()
+    /// `.None` when the TOML has no `expect` key, which validation refuses.
+    pub expect: Option<Vec<ExpectedFinding>> = .None
+}
+
+/// One detection rule: the TOML fields (`config.Rule`) plus the compiled regexes.
+pub struct Rule {
+    pub id: str
+    pub description: str = ""
+    /// The Go RE2 pattern; empty means a path-only rule.
+    pub regex_source: str = ""
+    /// The Go RE2 path pattern; empty means any path.
+    pub path_source: str = ""
+    /// The capture group used as the value: 0 picks the first non-empty group.
+    pub value_group: i64 = 0
+    /// Lowercased (Unicode) on load. Empty means the rule runs on every fragment.
+    pub keywords: Vec<str> = []
+    pub tags: Vec<str> = []
+    /// Overlap precedence: a higher value suppresses lower ones (§3.9).
+    pub specificity: i64 = 0
+    /// `low`, `medium`, `high` or empty.
+    pub confidence: str = ""
+    pub components: Vec<Component> = []
+    /// A component-only rule: never runs or reports on its own.
+    pub skip_report: bool = false
+    pub validate_expr: str = ""
+    pub analyze_expr: str = ""
+    pub revoke_expr: str = ""
+    /// The Expr filter; a `true` result discards the finding.
+    pub filter_expr: str = ""
+    pub tests: Vec<RuleTest> = []
+    /// Compiled `regex_source`; `.None` for a path-only rule.
+    pub regex: Option<regex.Matcher> = .None
+    /// Compiled `path_source`.
+    pub path: Option<regex.Matcher> = .None
+    /// A DFA over `relaxed_pattern(regex_source)` when `regex` needs the Pike VM: no match of it
+    /// in a text means no match of `regex` either.
+    pub prefilter: Option<regex.Matcher> = .None
+    /// Capture group names in group order (`""` for an unnamed group).
+    pub group_names: Vec<str> = []
+}
+
+/// A loaded, resolved and validated configuration (`config.Config`).
+pub struct Config {
+    pub title: str = ""
+    pub description: str = ""
+    /// The file the configuration came from (empty for the default or env TOML).
+    pub path: str = ""
+    pub min_version: str = ""
+    /// The global source prefilter (Expr on `attributes`); `true` skips the input.
+    pub prefilter: str = ""
+    /// The global finding filter (Expr); `true` discards the finding.
+    pub filter: str = ""
+    /// Rules in resolved order: file order, or sorted by id after an `[extend]` merge.
+    pub rules: Vec<Rule> = []
+    /// The embedded default configuration as loaded, with every rule: its hashes come from the
+    /// build-time table (`default_hashes.blood`). Rule selection clears it.
+    pub pristine_default: bool = false
+}
+
+/// The index of rule `id` in `c.rules`.
+pub fn Config.rule_index(c: Config, id: str) -> Option<u64> {
+    for i in 0..c.rules.len() {
+        if c.rules[i].id == id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Whether `value` is one of the three confidence levels (case-sensitive).
+pub fn valid_confidence(value: str) -> bool {
+    value == "low" || value == "medium" || value == "high"
+}
+
+/// `confidence.Parse`: trim and lowercase, then require a level or empty.
+pub fn parse_confidence(value: str) -> str fails { ConfigError } {
+    let v = std.text.lower(value.trim())
+    if v.is_empty() || valid_confidence(v) {
+        return v
+    }
+    fail ConfigError { msg: "invalid confidence \"$v\" (expected low, medium, or high)" }
+}
+
+/// `confidence.Meets`: an empty minimum, or an empty or custom value, always passes.
+pub fn confidence_meets(value: str, minimum: str) -> bool {
+    if minimum.is_empty() || !valid_confidence(value) {
+        return true
+    }
+    confidence_rank(value) >= confidence_rank(minimum)
+}
+
+priv fn confidence_rank(value: str) -> u64 {
+    if value == "low" { 1 } else if value == "medium" { 2 } else if value == "high" { 3 } else { 0 }
+}
+
+test "confidence ranks and parsing" {
+    assert confidence_meets("", "high")
+    assert confidence_meets("custom", "high")
+    assert confidence_meets("anything", "")
+    assert !confidence_meets("low", "medium")
+    assert confidence_meets("high", "medium")
+    assert confidence_meets("medium", "medium")
+    assert parse_confidence(" High ")? == "high"
+    assert parse_confidence("")? == ""
+    assert (try parse_confidence("urgent")).is_err()
+}
+
+/// Compile `pattern` (Go RE2 syntax) with Go's ASCII `\w \d \s \b`, falling back to the Pike VM
+/// when the DFA is too big. A pattern whose character classes do not fit one class mask (betterleaks'
+/// `openweather-api-key`) is parsed against the builtin tables, whose byte VM has no such limit,
+/// with the Perl classes spelled out in ASCII (`ascii_perl_classes`) so it matches the same text.
+pub fn compile_regex(pattern: str) -> regex.Matcher fails { ConfigError } {
+    let tables = regex.ascii()
+    let pattern = exclude_invalid_byte(go_syntax(pattern))
+    if (try regex.Matcher.compile_with_unicode(pattern, tables, regex.CompileOptions {})) is .Ok(m) {
+        return m
+    }
+    let runtime = try regex.Matcher.compile_with_unicode(pattern, tables, regex.CompileOptions { budget: .Runtime })
+    match runtime {
+        .Ok(m) => m,
+        .Err(e) => {
+            if ascii_perl_classes(pattern) is .Some(spelled) {
+                if (try regex.parse_runtime(spelled)) is .Ok(parsed) {
+                    if (try regex.Matcher.from_parsed(parsed, regex.CompileOptions { budget: .Runtime })) is .Ok(m) {
+                        return m
+                    }
+                }
+            }
+            fail ConfigError { msg: "error parsing regexp `$pattern`: $e" }
+        },
+    }
+}
+
+/// Regexes compiled when bleaks was built (`precompiled.blood`), found by their source text.
+pub struct Precompiled {
+    priv index: Map<str, u64> = Map.new()
+}
+
+/// The patterns of the embedded default configuration.
+pub fn Precompiled.defaults() -> Precompiled {
+    let index: Map<str, u64> = Map.new()
+    for i in 0..PRECOMPILED_SOURCES.len() {
+        index.insert(PRECOMPILED_SOURCES[i].clone(), i)
+    }
+    Precompiled { index }
+}
+
+/// The build-time compilation of `pattern`, when the table has it.
+pub fn Precompiled.lookup(p: Precompiled, pattern: str) -> Option<regex.Matcher> {
+    let .Some(i) = p.index.lookup(pattern) else { return .None }
+    precompiled(i)
+}
+
+/// `compile_regex(pattern)`, from the build-time table when the pattern is in it.
+pub fn Precompiled.compile(p: Precompiled, pattern: str) -> regex.Matcher fails { ConfigError } {
+    if p.index.lookup(pattern) is .Some(i) {
+        if precompiled(i) is .Some(m) {
+            return m
+        }
+    }
+    compile_regex(pattern)?
+}
+
+/// `(?:a|b|c)`, as betterleaks' `matchesAny` joins its patterns.
+pub fn join_or(patterns: Vec<str>) -> str {
+    let s = "(?:"
+    for i in 0..patterns.len() {
+        if i > 0 {
+            s.push(")|(?:")
+        }
+        s.push(patterns[i])
+    }
+    s.push(")")
+    s
+}
+
+test "join_or wraps each alternative" {
+    assert join_or(["a", "b|c"]) == "(?:a)|(?:b|c)"
+    assert join_or(["x"]) == "(?:x)"
+}
+
+/// ASCII-lowercase `s`.
+pub fn ascii_lower(s: str) -> str { std.text.ascii_lower_str(s) }
+
+/// `Config.Hash()` (§1.8): lowercase hex SHA-256 over the global expressions and every rule.
+pub fn Config.hash(c: Config) -> str {
+    if c.pristine_default {
+        return DEFAULT_CONFIG_HASH.clone()
+    }
+    c.computed_hash()
+}
+
+/// `Config.hash`, computed.
+pub fn Config.computed_hash(c: Config) -> str {
+    let data = std.bytes.Bytes.new()
+    hash_str(mut data, c.prefilter)
+    hash_str(mut data, c.filter)
+    put_uvarint(mut data, c.rules.len())
+    for r in c.rules {
+        hash_rule(mut data, r)
+    }
+    hex_sha256(data.view_of())
+}
+
+/// `ruleHash` (§1.8): the rule followed by each component rule in declaration order. Component
+/// ids must exist (validation guarantees it).
+pub fn Config.rule_hash(c: Config, r: Rule) -> str {
+    if c.pristine_default {
+        if default_rule_hash(r.id) is .Some(h) {
+            return h
+        }
+    }
+    c.computed_rule_hash(r)
+}
+
+/// `Config.rule_hash`, computed.
+pub fn Config.computed_rule_hash(c: Config, r: Rule) -> str {
+    let data = std.bytes.Bytes.new()
+    hash_rule(mut data, r)
+    for comp in r.components {
+        if c.rule_index(comp.rule_id) is .Some(ix) {
+            hash_rule(mut data, c.rules[ix])
+        }
+    }
+    hex_sha256(data.view_of())
+}
+
+/// The build-time hash of default rule `id` (`DEFAULT_RULE_HASHES` is sorted by id).
+priv fn default_rule_hash(id: str) -> Option<str> {
+    let lo: u64 = 0
+    let hi = DEFAULT_RULE_HASHES.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let (k, h) = DEFAULT_RULE_HASHES[mid]
+        if k == id {
+            return .Some(h.clone())
+        }
+        if k < id { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// Every rule's hash, by id.
+pub fn Config.rule_hashes(c: Config) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for r in c.rules {
+        out.insert(r.id.clone(), c.rule_hash(r))
+    }
+    out
+}
+
+priv fn hash_rule(mut data: std.bytes.Bytes, r: Rule) {
+    hash_str(mut data, r.id)
+    hash_str(mut data, r.description)
+    hash_str(mut data, r.regex_source)
+    hash_str(mut data, r.path_source)
+    put_varint(mut data, r.value_group)
+    hash_strs(mut data, r.keywords)
+    hash_strs(mut data, r.tags)
+    put_varint(mut data, r.specificity)
+    hash_str(mut data, r.confidence)
+    hash_str(mut data, r.filter_expr)
+    data.push_byte(if r.skip_report { 1 } else { 0 })
+    put_uvarint(mut data, r.components.len())
+    for comp in r.components {
+        hash_str(mut data, comp.rule_id)
+        hash_str(mut data, comp.within)
+        data.push_byte(if comp.optional { 1 } else { 0 })
+    }
+    hash_str(mut data, r.validate_expr)
+    hash_str(mut data, r.analyze_expr)
+    hash_str(mut data, r.revoke_expr)
+}
+
+priv fn hash_str(mut data: std.bytes.Bytes, s: str) {
+    put_uvarint(mut data, s.len())
+    data.push_str(s)
+}
+
+priv fn hash_strs(mut data: std.bytes.Bytes, l: Vec<str>) {
+    put_uvarint(mut data, l.len())
+    for s in l {
+        hash_str(mut data, s)
+    }
+}
+
+/// Go `binary.AppendUvarint` (LEB128).
+pub fn put_uvarint(mut data: std.bytes.Bytes, x: u64) {
+    let v = x
+    while v >= 0x80 {
+        data.push_byte((v & 0x7F).to_u8() | 0x80)
+        v = v >> 7
+    }
+    data.push_byte(v.to_u8())
+}
+
+/// Go `binary.AppendVarint`: zig-zag, then LEB128.
+@overflow(wrap)
+pub fn put_varint(mut data: std.bytes.Bytes, x: i64) {
+    let ux: u64 = x.to_u64() << 1
+    if x < 0 {
+        ux = ux ^ std.u64.MAX
+    }
+    put_uvarint(mut data, ux)
+}
+
+/// Lowercase hex SHA-256 of `data`.
+pub fn hex_sha256(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let v: [u8] = digest
+    hex_lower(v)
+}
+
+/// Lowercase hex of `bytes`.
+pub fn hex_lower(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let d: [u8] = digits
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        out.push_byte(d[(b >> 4).to_u64()])
+        out.push_byte(d[(b & 15).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+test "varints encode like Go" {
+    let b = std.bytes.Bytes.new()
+    put_uvarint(mut b, 300)
+    put_varint(mut b, -100)
+    put_varint(mut b, 10)
+    put_varint(mut b, 0)
+    let want: Vec<u8> = [0xAC, 0x02, 0xC7, 0x01, 0x14, 0x00]
+    assert b.view_of() == want.view_of()
+    assert hex_sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "the build-time default hashes are the computed ones" {
+    let c = load_default()?
+    assert c.pristine_default
+    assert c.hash() == c.computed_hash()
+    for r in c.rules {
+        assert c.rule_hash(r) == c.computed_rule_hash(r)
+    }
+    c.select_rules([], [c.rules[0].id.clone()])?
+    assert !c.pristine_default
+}

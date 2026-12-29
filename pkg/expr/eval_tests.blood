@@ -1,0 +1,63 @@
+namespace expr.tests
+
+priv fn sample_env() -> expr.Env {
+    let e = expr.Env.new()
+    e.set_field_str(expr.F_SECRET, "Zz9Yy8Xx7Ww6Vv5Uu4Tt3")
+    e.set_field_str(expr.F_MATCH, "client_secret = \"Zz9Yy8Xx7Ww6Vv5Uu4Tt3\"")
+    e.set_attr_str("path", "src/app.py")
+    e
+}
+
+priv fn run_bool(src: str) -> bool fails { expr.CompileError, expr.EvalError } {
+    let prog = expr.compile(src, expr.CompileOptions {})?
+    let env = sample_env()
+    let sc = expr.Scratch.new()
+    let h = expr.NoHost {}
+    expr.eval_bool(prog, mut env, mut sc, mut h)?
+}
+
+test "basic filters" {
+    assert run_bool("entropy(finding[\"secret\"]) > 3.5")?
+    assert !run_bool("entropy(finding[\"secret\"]) < 3.5 || tokenRatio(finding[\"secret\"]) >= 2.5")?
+    assert run_bool("matchesAny(attributes[\"path\"], [`\\.py$`])")?
+    assert run_bool("containsAny(finding.secret, [\"YY8\"])")?
+    assert run_bool("let x = 1; x + 1 == 2")?
+    assert run_bool("len(\"héllo\") == 5")?
+    assert run_bool("finding[\"missing\"] ?? true")?
+    assert run_bool("findMatch(finding[\"match\"], `[a-z_]+`) == \"client_secret\"")?
+}
+
+/// A host with one extra function, `crypto.sha256`, stubbed to return its input's length.
+@derive(Copy)
+priv struct LenHost {}
+
+impl expr.Host for LenHost {
+    fn token_ratio(mut h: LenHost, s: [u8]) -> f64 { 0.0 }
+    fn fails_token_efficiency(mut h: LenHost, s: [u8]) -> bool { s.len() > 3 }
+    fn call(mut h: LenHost, name: str, args: Vec<expr.HostValue>) -> expr.HostValue fails { expr.EvalError } {
+        if args[0] is .Str(b) { return .Int(b.len().to_i64()) }
+        .Nil
+    }
+}
+
+test "host functions and setConfidence" {
+    let opts = expr.CompileOptions { host_functions: ["crypto.sha256"] }
+    let prog = expr.compile("crypto.sha256(finding.secret) == 21 && failsTokenEfficiency(finding.secret)", opts)?
+    let env = sample_env()
+    let sc = expr.Scratch.new()
+    let h = LenHost {}
+    assert expr.eval_bool(prog, mut env, mut sc, mut h)?
+    let set = expr.compile_filter("let _ = setConfidence(\"medium\"); false")?
+    assert !expr.eval_bool(set, mut env, mut sc, mut h)?
+    let level = env.confidence() ?? []
+    assert level.eq(b"medium")
+    assert (try { expr.compile("crypto.sha256(1)", expr.CompileOptions {})? }).is_err()
+}
+
+test "non-bool filter result is an error" {
+    let prog = expr.compile_filter("finding.secret")?
+    let env = sample_env()
+    let sc = expr.Scratch.new()
+    let h = expr.NoHost {}
+    assert (try { expr.eval_bool(prog, mut env, mut sc, mut h)? }).is_err()
+}

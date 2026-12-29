@@ -1,0 +1,175 @@
+namespace bleaks.report.v2
+
+/// The report contract version betterleaks writes as `schema_version` (`report/credential.go`).
+pub const SCHEMA_VERSION: str = "1"
+
+/// The betterleaks release whose report bleaks reproduces.
+pub const BETTERLEAKS_VERSION: str = "2.0.3"
+
+/// One entry of a string map (attributes or captures). Encoders sort entries by key bytes, as
+/// encoding/json sorts map keys, so callers may add them in any order. Keys must be unique.
+@derive(std.Eq, std.Show)
+pub struct Pair {
+    pub key: str
+    pub value: str
+}
+
+/// Where a finding is in its source (`report/finding.go:128-134`). Zero and `""` are omitted.
+@derive(std.Eq, std.Show)
+pub struct ReportLocation {
+    pub path: str = ""
+    pub start_line: u64 = 0
+    pub end_line: u64 = 0
+    pub start_column: u64 = 0
+    pub end_column: u64 = 0
+}
+
+/// The matched text of a finding or component (`report/finding.go:88-124`).
+@derive(std.Eq, std.Show)
+pub struct ReportMatch {
+    pub full: str = ""
+    pub value: str = ""
+    /// The `json.Number` text written raw, e.g. `4.00` (see `format_entropy`); `""` omits it.
+    /// betterleaks sets it for every non-empty value it reports, and redaction keeps it.
+    pub entropy: str = ""
+    /// 64 lowercase hex digits or `hmac-sha256:` + hex; `""` omits it.
+    pub fingerprint: str = ""
+    /// Named capture groups; empty omits the field.
+    pub captures: Vec<Pair> = []
+    /// The `--match-context` window; `""` omits it.
+    pub context: str = ""
+    /// Not serialized. The source line(s) spanned by the match, for pretty output.
+    pub line: str = ""
+    /// Not serialized. Zero-based byte offset of `line` within its source line (long-line chunks).
+    pub line_column_offset: u64 = 0
+    /// Not serialized. One-based byte offset of `value` within `line`, or 0 when unknown.
+    pub value_offset: u64 = 0
+}
+
+/// One component match of a multipart rule (`report/finding.go:154-164`).
+@derive(std.Eq, std.Show)
+pub struct ComponentFinding {
+    pub rule_hash: str = ""
+    pub rule_id: str
+    pub optional: bool = false
+    pub matched: ReportMatch = ReportMatch {}
+    pub location: ReportLocation = ReportLocation {}
+    pub encodings: Vec<str> = []
+    pub decode_depth: u64 = 0
+}
+
+/// One combination of component findings. Its analysis is never present in local scans.
+@derive(std.Eq, std.Show)
+pub struct ComponentSet {
+    pub components: Vec<ComponentFinding> = []
+}
+
+/// A finding as betterleaks reports it (`report/finding.go:16-49`). `attributes` holds the source
+/// attributes as the scanner has them: the encoders drop `path` and `fs.first_fragment` and cut
+/// `git.message` to its first line, like `Finding.MarshalJSON`.
+@derive(std.Eq, std.Show)
+pub struct ReportFinding {
+    pub rule_id: str
+    pub rule_hash: str = ""
+    pub description: str = ""
+    pub confidence: str = ""
+    pub encodings: Vec<str> = []
+    pub decode_depth: u64 = 0
+    pub matched: ReportMatch = ReportMatch {}
+    pub attributes: Vec<Pair> = []
+    pub location: ReportLocation = ReportLocation {}
+    pub component_sets: Vec<ComponentSet> = []
+    pub component_sets_truncated: bool = false
+    pub tags: Vec<str> = []
+}
+
+/// `confidence_counts` of the scan block.
+@derive(Copy, std.Eq, std.Show)
+pub struct ConfidenceCounts {
+    pub high: u64 = 0
+    pub medium: u64 = 0
+    pub low: u64 = 0
+    pub none: u64 = 0
+    pub other: u64 = 0
+}
+
+/// `severity_counts` of the scan block. Local scans count every finding in `none`.
+@derive(Copy, std.Eq, std.Show)
+pub struct SeverityCounts {
+    pub high: u64 = 0
+    pub medium: u64 = 0
+    pub unknown: u64 = 0
+    pub none: u64 = 0
+}
+
+/// `status_counts` of the scan block. Local scans count every finding in `none`.
+@derive(Copy, std.Eq, std.Show)
+pub struct StatusCounts {
+    pub valid: u64 = 0
+    pub invalid: u64 = 0
+    pub revoked: u64 = 0
+    pub needs_validation: u64 = 0
+    pub unknown: u64 = 0
+    pub error: u64 = 0
+    pub none: u64 = 0
+}
+
+/// The `scan` block (`report/report.go:19-74`, SPEC §6.3).
+@derive(std.Eq, std.Show)
+pub struct ScanSummary {
+    /// `complete` or `incomplete`.
+    pub state: str = "complete"
+    /// `filesystem`, `git` or `stdin`.
+    pub source_type: str = "filesystem"
+    /// Targets as typed; empty omits the field (stdin).
+    pub targets: Vec<str> = []
+    /// RFC 3339 UTC with nanoseconds and trailing zeros trimmed (see `format_rfc3339_nano`).
+    pub started: str = ""
+    pub finished: str = ""
+    pub betterleaks_version: str = BETTERLEAKS_VERSION
+    pub config_hash: str = ""
+    pub bytes_scanned: u64 = 0
+    pub num_findings: u64 = 0
+    pub confidence_counts: ConfidenceCounts = ConfidenceCounts {}
+    pub severity_counts: SeverityCounts = SeverityCounts {}
+    pub status_counts: StatusCounts = StatusCounts {}
+}
+
+/// Add the finding counts of `other` (counted with `count`) to `s`.
+pub fn ScanSummary.merge(mut s: ScanSummary, other: ScanSummary) {
+    s.num_findings += other.num_findings
+    let c = other.confidence_counts
+    s.confidence_counts.high += c.high
+    s.confidence_counts.medium += c.medium
+    s.confidence_counts.low += c.low
+    s.confidence_counts.none += c.none
+    s.confidence_counts.other += c.other
+    let v = other.severity_counts
+    s.severity_counts.high += v.high
+    s.severity_counts.medium += v.medium
+    s.severity_counts.unknown += v.unknown
+    s.severity_counts.none += v.none
+    let t = other.status_counts
+    s.status_counts.valid += t.valid
+    s.status_counts.invalid += t.invalid
+    s.status_counts.revoked += t.revoked
+    s.status_counts.needs_validation += t.needs_validation
+    s.status_counts.unknown += t.unknown
+    s.status_counts.error += t.error
+    s.status_counts.none += t.none
+}
+
+/// Count one delivered finding, as `findingCollector.countFinding` does for a local scan
+/// (no analysis: severity and status are `none`).
+pub fn ScanSummary.count(mut s: ScanSummary, f: ReportFinding) {
+    s.num_findings += 1
+    match f.confidence {
+        "high" => s.confidence_counts.high += 1,
+        "medium" => s.confidence_counts.medium += 1,
+        "low" => s.confidence_counts.low += 1,
+        "" => s.confidence_counts.none += 1,
+        _ => s.confidence_counts.other += 1,
+    }
+    s.severity_counts.none += 1
+    s.status_counts.none += 1
+}

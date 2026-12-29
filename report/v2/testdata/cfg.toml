@@ -1,0 +1,52 @@
+title = "report fixtures"
+
+[[rules]]
+id = "tok"
+description = "Token <with> & \"quotes\""
+regex = '''SECRET=(?P<val>[^\n]+)'''
+valueGroup = 1
+keywords = ["secret="]
+tags = ["alpha", "b<>&"]
+confidence = "high"
+
+[[rules]]
+id = "multi"
+description = "Multi-line key"
+regex = '''(?s)BEGIN KEY\n(?P<body>.*?)\nEND KEY'''
+keywords = ["begin key"]
+confidence = "medium"
+
+[[rules]]
+id = "pk"
+description = "Primary key"
+regex = '''pk_[a-z0-9]{8}'''
+keywords = ["pk_"]
+confidence = "low"
+components = [ { id = "pid", within = "3L" }, { id = "popt", optional = true } ]
+
+[[rules]]
+id = "pid"
+regex = '''id_(?P<n>[a-z0-9]{8})'''
+skipReport = true
+
+[[rules]]
+id = "popt"
+regex = '''opt_[a-z0-9]{6}'''
+skipReport = true
+
+[[rules]]
+id = "pem"
+description = "PEM file"
+path = '''\.pem$'''
+
+[[rules]]
+id = "plain"
+regex = '''plain_[A-Z]{10}'''
+keywords = ["plain_"]
+
+[[rules]]
+id = "qk"
+description = "Primary with unbounded component"
+regex = '''qk_[a-z0-9]{8}'''
+keywords = ["qk_"]
+components = [ { id = "pid" } ]

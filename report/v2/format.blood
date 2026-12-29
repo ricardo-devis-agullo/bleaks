@@ -1,0 +1,104 @@
+namespace bleaks.report.v2
+
+/// Go `fmt.Sprintf("%#.3g", x)` for a finite non-negative `x`: three significant digits with
+/// trailing zeros kept, fixed notation for exponents -4..2, else `d.dde±XX`. This is how
+/// betterleaks writes `match.entropy` (`scan/scanner.go:1474`): `0.00`, `4.00`, `3.08`, `0.0123`.
+pub fn format_entropy(x: f64) -> str {
+    if x == 0.0 {
+        return "0.00"
+    }
+    let sci = std.text.fmt_f64_sci(x, 2)
+    let exp = sci_exponent(sci)
+    if exp < -4 || exp >= 3 {
+        return sci
+    }
+    std.text.fmt_f64_fixed_ties_even(x, (2 - exp).to_u64())
+}
+
+priv fn sci_exponent(sci: str) -> i64 {
+    let at = sci.find("e") ?? return 0
+    let digits = sci[at + 2..sci.len()]
+    let n = std.num.parse_i64(digits) ?? 0
+    if sci.byte(at + 1) == '-' { 0 - n } else { n }
+}
+
+/// Shannon entropy of the bytes of `s` in bits per byte, as `exprruntime.ShannonEntropy`
+/// computes it (`internal/exprruntime/bindings_filter.go:234-251`), with the subtraction fused
+/// as Go compiles `h -= p * math.Log2(p)` on arm64.
+pub fn byte_entropy(s: [u8]) -> f64 {
+    if s.len() == 0 {
+        return 0.0
+    }
+    let freq: Vec<u64> = Vec.filled(256, 0)
+    for b in s {
+        freq[b.to_u64()] += 1
+    }
+    let n = s.len().to_f64()
+    let h: f64 = 0.0
+    for c in freq {
+        if c > 0 {
+            let p = c.to_f64() / n
+            h = std.f64.fma(0.0 - p, std.f64.log2(p), h)
+        }
+    }
+    h
+}
+
+/// The `match.entropy` text betterleaks reports for `value`.
+pub fn entropy_text(value: [u8]) -> str {
+    format_entropy(byte_entropy(value))
+}
+
+/// Go `time.Time.Format(time.RFC3339Nano)` of a UTC instant: `2026-12-29T09:20:03.243629Z`,
+/// with the fraction's trailing zeros (and an all-zero fraction) dropped.
+pub fn format_rfc3339_nano(unix_seconds: i64, nanos: u64) -> str {
+    let days = floor_div(unix_seconds, 86400)
+    let secs = unix_seconds - days * 86400
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let out = ""
+    pad(mut out, year, 4)
+    out.push("-")
+    pad(mut out, month, 2)
+    out.push("-")
+    pad(mut out, day, 2)
+    out.push("T")
+    pad(mut out, secs / 3600, 2)
+    out.push(":")
+    pad(mut out, secs / 60 % 60, 2)
+    out.push(":")
+    pad(mut out, secs % 60, 2)
+    if nanos > 0 {
+        let frac = ""
+        pad(mut frac, nanos.to_i64(), 9)
+        let end = frac.len()
+        while end > 0 && frac.byte(end - 1) == '0' {
+            end -= 1
+        }
+        out.push(".")
+        out.push(frac[0..end])
+    }
+    out.push("Z")
+    out
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
+}
+
+priv fn pad(mut out: str, n: i64, width: u64) {
+    let digits = ""
+    std.text.push_i64(mut digits, n)
+    for _i in digits.len()..width {
+        out.push("0")
+    }
+    out.push(digits)
+}

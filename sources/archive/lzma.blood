@@ -1,0 +1,632 @@
+namespace bleaks.sources.archive
+
+// LZMA, LZMA2, and the xz and lzip containers, after XZ Embedded (the decoder behind
+// mikelolasagasti/xz, which mholt/archives uses) and the LZMA SDK. The whole output is
+// kept in memory, so it doubles as the dictionary: a match copies from earlier output.
+// Supported xz filters: LZMA2, Delta and x86 BCJ; other BCJ filters give Status.Unsupported.
+
+priv const P_IS_MATCH: u64 = 0
+priv const P_IS_REP: u64 = 192
+priv const P_IS_REP_G0: u64 = 204
+priv const P_IS_REP_G1: u64 = 216
+priv const P_IS_REP_G2: u64 = 228
+priv const P_IS_REP0_LONG: u64 = 240
+priv const P_POS_SLOT: u64 = 432
+priv const P_SPEC_POS: u64 = 688
+priv const P_ALIGN: u64 = 802
+priv const P_LEN: u64 = 818
+priv const P_REP_LEN: u64 = 1332
+priv const P_LITERAL: u64 = 1846
+
+@derive(Copy, Eq)
+priv enum LzmaEnd { Limit, Marker, Corrupt, Truncated }
+
+priv struct Lzma {
+    probs: Vec<u16> = []
+    lc: u64 = 3
+    lp: u64 = 0
+    pb: u64 = 2
+    state: u64 = 0
+    rep0: u64 = 0
+    rep1: u64 = 0
+    rep2: u64 = 0
+    rep3: u64 = 0
+    pending: u64 = 0
+    range: u64 = 0
+    code: u64 = 0
+    pos: u64 = 0
+    end: u64 = 0
+    overrun: bool = false
+}
+
+priv fn Lzma.reset_state(mut d: Lzma) {
+    let n = P_LITERAL + (0x300 << (d.lc + d.lp))
+    if d.probs.len() != n {
+        d.probs = Vec.filled(n, 1024u16)
+    } else {
+        for i in 0..n {
+            d.probs[i] = 1024
+        }
+    }
+    d.state = 0
+    d.rep0 = 0
+    d.rep1 = 0
+    d.rep2 = 0
+    d.rep3 = 0
+    d.pending = 0
+}
+
+/// Start a range coder over `input[pos..end]`: 5 bytes, the first of which must be 0.
+priv fn Lzma.rc_init(mut d: Lzma, input: [u8], pos: u64, end: u64) -> bool {
+    d.pos = pos
+    d.end = end
+    d.overrun = false
+    d.range = 0xFFFFFFFF
+    d.code = 0
+    if end < pos || end - pos < 5 {
+        d.overrun = true
+        return false
+    }
+    if input[pos] != 0 {
+        return false
+    }
+    for i in 1..5 {
+        d.code = (d.code << 8) | input[pos + i].to_u64()
+    }
+    d.pos = pos + 5
+    true
+}
+
+priv fn Lzma.normalize(mut d: Lzma, input: [u8]) {
+    if d.range < 0x1000000 {
+        d.range = (d.range << 8) & 0xFFFFFFFF
+        let b: u64 = if d.pos < d.end {
+            let v = input[d.pos].to_u64()
+            d.pos += 1
+            v
+        } else {
+            d.overrun = true
+            0
+        }
+        d.code = ((d.code << 8) | b) & 0xFFFFFFFF
+    }
+}
+
+priv fn Lzma.bit(mut d: Lzma, input: [u8], i: u64) -> u64 {
+    d.normalize(input)
+    let p = d.probs[i].to_u64()
+    let bound = (d.range >> 11) * p
+    if d.code < bound {
+        d.range = bound
+        d.probs[i] = (p + ((2048 - p) >> 5)).to_u16()
+        0
+    } else {
+        d.range -= bound
+        d.code -= bound
+        d.probs[i] = (p - (p >> 5)).to_u16()
+        1
+    }
+}
+
+priv fn Lzma.tree(mut d: Lzma, input: [u8], base: u64, bits: u64) -> u64 {
+    let m: u64 = 1
+    for _ in 0..bits {
+        m = (m << 1) | d.bit(input, base + m)
+    }
+    m - (1 << bits)
+}
+
+priv fn Lzma.reverse_tree(mut d: Lzma, input: [u8], base: u64, bits: u64) -> u64 {
+    let m: u64 = 1
+    let sym: u64 = 0
+    for k in 0..bits {
+        let b = d.bit(input, base + m)
+        m = (m << 1) | b
+        sym |= b << k
+    }
+    sym
+}
+
+priv fn Lzma.direct(mut d: Lzma, input: [u8], bits: u64) -> u64 {
+    let r: u64 = 0
+    for _ in 0..bits {
+        d.normalize(input)
+        d.range = d.range >> 1
+        if d.code >= d.range {
+            d.code -= d.range
+            r = (r << 1) | 1
+        } else {
+            r = r << 1
+        }
+    }
+    r
+}
+
+priv fn Lzma.length(mut d: Lzma, input: [u8], base: u64, pos_state: u64) -> u64 {
+    if d.bit(input, base) == 0 {
+        return d.tree(input, base + 2 + (pos_state << 3), 3)
+    }
+    if d.bit(input, base + 1) == 0 {
+        return 8 + d.tree(input, base + 130 + (pos_state << 3), 3)
+    }
+    16 + d.tree(input, base + 258, 8)
+}
+
+/// Copy `len` bytes from `dist + 1` back, stopping at `limit`; the rest stays pending.
+priv fn Lzma.copy_match(mut d: Lzma, mut out: Vec<u8>, len: u64, limit: u64) {
+    let n = std.num.min(len, limit - out.len())
+    let from = out.len() - d.rep0 - 1
+    for i in 0..n {
+        out.push(out[from + i])
+    }
+    d.pending = len - n
+}
+
+/// Decode LZMA symbols into `out` until it reaches `limit`, an end marker, or an error.
+/// `dict_start` is where the dictionary was last reset; `dict_size` bounds distances.
+priv fn Lzma.run(mut d: Lzma, input: [u8], mut out: Vec<u8>, dict_start: u64, dict_size: u64, limit: u64) -> LzmaEnd {
+    if d.pending > 0 && out.len() < limit {
+        let len = d.pending
+        d.copy_match(mut out, len, limit)
+    }
+    let pb_mask = (1 << d.pb) - 1
+    let lp_mask = (1 << d.lp) - 1
+    while out.len() < limit {
+        if d.overrun {
+            return .Truncated
+        }
+        let pos = out.len() - dict_start
+        let pos_state = pos & pb_mask
+        let s = d.state
+        if d.bit(input, P_IS_MATCH + (s << 4) + pos_state) == 0 {
+            let prev: u64 = if pos > 0 { out[out.len() - 1].to_u64() } else { 0 }
+            let base = P_LITERAL + 0x300 * (((pos & lp_mask) << d.lc) + (prev >> (8 - d.lc)))
+            let sym: u64 = 1
+            if s < 7 {
+                while sym < 0x100 {
+                    sym = (sym << 1) | d.bit(input, base + sym)
+                }
+            } else {
+                if d.rep0 >= pos {
+                    return .Corrupt
+                }
+                let match_byte = out[out.len() - d.rep0 - 1].to_u64()
+                let offs: u64 = 0x100
+                while sym < 0x100 {
+                    match_byte = match_byte << 1
+                    let mb = match_byte & offs
+                    let b = d.bit(input, base + offs + mb + sym)
+                    sym = (sym << 1) | b
+                    offs = if b == 0 { offs & ~mb } else { offs & mb }
+                }
+            }
+            out.push((sym & 0xFF).to_u8())
+            d.state = if s < 4 { 0 } else if s < 10 { s - 3 } else { s - 6 }
+            continue
+        }
+        let len: u64 = 0
+        if d.bit(input, P_IS_REP + s) == 1 {
+            if pos == 0 {
+                return .Corrupt
+            }
+            if d.bit(input, P_IS_REP_G0 + s) == 0 {
+                if d.bit(input, P_IS_REP0_LONG + (s << 4) + pos_state) == 0 {
+                    d.state = if s < 7 { 9 } else { 11 }
+                    if d.rep0 >= pos {
+                        return .Corrupt
+                    }
+                    out.push(out[out.len() - d.rep0 - 1])
+                    continue
+                }
+            } else {
+                let dist: u64 = 0
+                if d.bit(input, P_IS_REP_G1 + s) == 0 {
+                    dist = d.rep1
+                } else {
+                    if d.bit(input, P_IS_REP_G2 + s) == 0 {
+                        dist = d.rep2
+                    } else {
+                        dist = d.rep3
+                        d.rep3 = d.rep2
+                    }
+                    d.rep2 = d.rep1
+                }
+                d.rep1 = d.rep0
+                d.rep0 = dist
+            }
+            len = d.length(input, P_REP_LEN, pos_state)
+            d.state = if s < 7 { 8 } else { 11 }
+        } else {
+            d.rep3 = d.rep2
+            d.rep2 = d.rep1
+            d.rep1 = d.rep0
+            len = d.length(input, P_LEN, pos_state)
+            d.state = if s < 7 { 7 } else { 10 }
+            let len_state = std.num.min(len, 3)
+            let slot = d.tree(input, P_POS_SLOT + (len_state << 6), 6)
+            let dist: u64 = slot
+            if slot >= 4 {
+                let direct = (slot >> 1) - 1
+                dist = (2 | (slot & 1)) << direct
+                if slot < 14 {
+                    dist += d.reverse_tree(input, P_SPEC_POS + dist - slot - 1, direct)
+                } else {
+                    dist += d.direct(input, direct - 4) << 4
+                    dist += d.reverse_tree(input, P_ALIGN, 4)
+                    if dist == 0xFFFFFFFF {
+                        return if d.overrun { .Truncated } else { .Marker }
+                    }
+                }
+            }
+            d.rep0 = dist
+        }
+        if d.overrun {
+            return .Truncated
+        }
+        if d.rep0 >= pos || d.rep0 >= dict_size {
+            return .Corrupt
+        }
+        d.copy_match(mut out, len + 2, limit)
+    }
+    if d.overrun { .Truncated } else { .Limit }
+}
+
+priv fn Lzma.set_props(mut d: Lzma, props: u64) -> bool {
+    if props >= 225 {
+        return false
+    }
+    let lc = props % 9
+    let rest = props / 9
+    let lp = rest % 5
+    let pb = rest / 5
+    if lc + lp > 4 {
+        return false
+    }
+    d.lc = lc
+    d.lp = lp
+    d.pb = pb
+    true
+}
+
+/// Decode an LZMA2 stream starting at `pos`. Returns the end status and the position
+/// just after the end-of-stream control byte.
+priv fn lzma2_decode(input: [u8], pos: u64, dict_size: u64, mut out: Vec<u8>) -> (Status, u64) {
+    let d = Lzma {}
+    let p = pos
+    let dict_start = out.len()
+    let need_dict_reset = true
+    let need_props = true
+    loop {
+        if p >= input.len() {
+            return (.Truncated, p)
+        }
+        let control = input[p].to_u64()
+        p += 1
+        if control == 0 {
+            return (.Ok, p)
+        }
+        if control >= 0xE0 || control == 1 {
+            need_props = true
+            need_dict_reset = false
+            dict_start = out.len()
+        } else if need_dict_reset {
+            return (.Corrupt, p)
+        }
+        if control >= 0x80 {
+            if input.len() - p < 4 {
+                return (.Truncated, p)
+            }
+            let unpacked = ((control & 0x1F) << 16) + (input[p].to_u64() << 8) + input[p + 1].to_u64() + 1
+            let packed = (input[p + 2].to_u64() << 8) + input[p + 3].to_u64() + 1
+            p += 4
+            if control >= 0xC0 {
+                if p >= input.len() {
+                    return (.Truncated, p)
+                }
+                let props = input[p].to_u64()
+                p += 1
+                if !d.set_props(props) {
+                    return (.Corrupt, p)
+                }
+                need_props = false
+            } else if need_props {
+                return (.Corrupt, p)
+            }
+            if control >= 0xA0 {
+                d.reset_state()
+            }
+            let chunk_end = p + packed
+            let avail_end = std.num.min(chunk_end, input.len())
+            if !d.rc_init(input, p, avail_end) {
+                return (if d.overrun { .Truncated } else { .Corrupt }, p)
+            }
+            let r = d.run(input, mut out, dict_start, dict_size, out.len() + unpacked)
+            match r {
+                .Limit => {}
+                .Truncated => return (.Truncated, p),
+                _ => return (.Corrupt, p),
+            }
+            if chunk_end > input.len() {
+                return (.Truncated, p)
+            }
+            p = chunk_end
+        } else if control <= 2 {
+            if input.len() - p < 2 {
+                return (.Truncated, p)
+            }
+            let size = (input[p].to_u64() << 8) + input[p + 1].to_u64() + 1
+            p += 2
+            let n = std.num.min(size, input.len() - p)
+            for i in 0..n {
+                out.push(input[p + i])
+            }
+            if n < size {
+                return (.Truncated, p + n)
+            }
+            p += size
+        } else {
+            return (.Corrupt, p)
+        }
+    }
+}
+
+priv fn rd_le32(d: [u8], at: u64) -> u64 {
+    d[at].to_u64() | (d[at + 1].to_u64() << 8) | (d[at + 2].to_u64() << 16) | (d[at + 3].to_u64() << 24)
+}
+
+/// The xz stream header check `xz.NewReader` performs.
+pub fn xz_stream_header_ok(d: [u8]) -> bool {
+    if d.len() < 12 {
+        return false
+    }
+    if !(d[0] == 0xFD && d[1] == '7' && d[2] == 'z' && d[3] == 'X' && d[4] == 'Z' && d[5] == 0) {
+        return false
+    }
+    if d[6] != 0 || d[7] > 15 {
+        return false
+    }
+    std.hash.crc32(d[6..8]).to_u64() == rd_le32(d, 8)
+}
+
+priv fn check_size(t: u8) -> u64 {
+    if t == 0 { 0 } else if t <= 3 { 4 } else if t <= 6 { 8 } else if t <= 9 { 16 } else if t <= 12 { 32 } else { 64 }
+}
+
+/// A multibyte xz integer; None when it runs off the end or exceeds 9 bytes.
+priv fn xz_varint(d: [u8], mut pos: u64, end: u64) -> Option<u64> {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        if pos >= end || shift >= 63 {
+            return .None
+        }
+        let b = d[pos].to_u64()
+        pos += 1
+        v |= (b & 0x7F) << shift
+        if b < 0x80 {
+            return .Some(v)
+        }
+        shift += 7
+    }
+}
+
+pub fn decode_xz(data: [u8]) -> Content {
+    let out: Vec<u8> = []
+    let p: u64 = 0
+    let streams: u64 = 0
+    loop {
+        if streams > 0 {
+            // Stream padding: multiples of four zero bytes, then EOF or another stream.
+            let z = p
+            while z < data.len() && data[z] == 0 {
+                z += 1
+            }
+            if z == data.len() {
+                return Content { data: out, status: if (z - p) % 4 == 0 { .Ok } else { .Corrupt } }
+            }
+            if (z - p) % 4 != 0 {
+                return Content { data: out, status: .Corrupt }
+            }
+            p = z
+        }
+        if data.len() - p < 12 {
+            return Content { data: out, status: if streams > 0 { .Corrupt } else { .Truncated } }
+        }
+        if !xz_stream_header_ok(data[p..data.len()]) {
+            return Content { data: out, status: .Corrupt }
+        }
+        let check = check_size(data[p + 7])
+        p += 12
+        streams += 1
+        // Blocks until the index indicator.
+        loop {
+            if p >= data.len() {
+                return Content { data: out, status: .Truncated }
+            }
+            let hs = data[p].to_u64()
+            if hs == 0 {
+                break
+            }
+            let hlen = (hs + 1) * 4
+            if data.len() - p < hlen {
+                return Content { data: out, status: .Truncated }
+            }
+            let hend = p + hlen
+            if std.hash.crc32(data[p..hend - 4]).to_u64() != rd_le32(data, hend - 4) {
+                return Content { data: out, status: .Corrupt }
+            }
+            let flags = data[p + 1].to_u64()
+            if flags & 0x3C != 0 {
+                return Content { data: out, status: .Corrupt }
+            }
+            let q = p + 2
+            let filters = (flags & 3) + 1
+            if flags & 0x40 != 0 {
+                let .Some(_) = xz_varint(data, mut q, hend - 4) else { return Content { data: out, status: .Corrupt } }
+            }
+            if flags & 0x80 != 0 {
+                let .Some(_) = xz_varint(data, mut q, hend - 4) else { return Content { data: out, status: .Corrupt } }
+            }
+            let dict_size: u64 = 0
+            // Filters before LZMA2, as (id, delta distance), undone in reverse order.
+            let pre: Vec<(u64, u64)> = []
+            for fi in 0..filters {
+                let .Some(id) = xz_varint(data, mut q, hend - 4) else { return Content { data: out, status: .Corrupt } }
+                let .Some(psize) = xz_varint(data, mut q, hend - 4) else { return Content { data: out, status: .Corrupt } }
+                if psize > hend - 4 - q {
+                    return Content { data: out, status: .Corrupt }
+                }
+                let last = fi + 1 == filters
+                if id == 0x21 {
+                    if !last || psize != 1 || data[q] > 40 {
+                        return Content { data: out, status: .Corrupt }
+                    }
+                    let b = data[q].to_u64()
+                    dict_size = if b == 40 { 0xFFFFFFFF } else { (2 | (b & 1)) << (b / 2 + 11) }
+                } else if id == 0x03 {
+                    if last || psize != 1 {
+                        return Content { data: out, status: .Corrupt }
+                    }
+                    pre.push((id, data[q].to_u64() + 1))
+                } else if id == 0x04 && !last && (psize == 0 || (psize == 4 && rd_le32(data, q) == 0)) {
+                    pre.push((id, 0))
+                } else if id >= 0x04 && id <= 0x0B {
+                    return Content { data: out, status: .Unsupported }
+                } else {
+                    return Content { data: out, status: .Corrupt }
+                }
+                q += psize
+            }
+            if dict_size == 0 {
+                return Content { data: out, status: .Corrupt }
+            }
+            let block_start = out.len()
+            let (st, after) = lzma2_decode(data, hend, dict_size, mut out)
+            let k = pre.len()
+            while k > 0 {
+                k -= 1
+                let (fid, dist) = pre[k]
+                if fid == 0x03 {
+                    delta_decode(mut out, block_start, dist)
+                } else {
+                    let block = out.slice(block_start, out.len())
+                    bcj_x86_decode(mut block)
+                    out.truncate(block_start)
+                    out.append_move(block)
+                }
+            }
+            if !(st is .Ok) {
+                return Content { data: out, status: st }
+            }
+            // Block padding to a multiple of four, then the check field.
+            let unpadded = after - p
+            let padded = after + ((4 - unpadded % 4) % 4) + check
+            if padded > data.len() {
+                return Content { data: out, status: .Truncated }
+            }
+            p = padded
+        }
+        // Index: indicator, record count, records, padding, CRC32.
+        let q = p + 1
+        let .Some(count) = xz_varint(data, mut q, data.len()) else { return Content { data: out, status: .Truncated } }
+        for _ in 0..count {
+            let .Some(_) = xz_varint(data, mut q, data.len()) else { return Content { data: out, status: .Truncated } }
+            let .Some(_) = xz_varint(data, mut q, data.len()) else { return Content { data: out, status: .Truncated } }
+        }
+        let ilen = q - p
+        q = q + ((4 - ilen % 4) % 4) + 4
+        // Stream footer.
+        if q > data.len() || data.len() - q < 12 {
+            return Content { data: out, status: .Truncated }
+        }
+        if data[q + 10] != 'Y' || data[q + 11] != 'Z' {
+            return Content { data: out, status: .Corrupt }
+        }
+        p = q + 12
+    }
+}
+
+/// The Delta filter, applied in place to one block's output.
+priv fn delta_decode(mut out: Vec<u8>, start: u64, dist: u64) {
+    for i in start + dist..out.len() {
+        let v = (out[i].to_u64() + out[i - dist].to_u64()) & 0xFF
+        out[i] = v.to_u8()
+    }
+}
+
+/// lzip-go `NewReader`: magic, version 1 and a dictionary size in 4 KiB..512 MiB.
+pub fn lzip_header_ok(d: [u8]) -> bool {
+    if d.len() < 6 || d[0] != 'L' || d[1] != 'Z' || d[2] != 'I' || d[3] != 'P' || d[4] != 1 {
+        return false
+    }
+    let size = lzip_dict_size(d[5])
+    size >= 4096 && size <= 536870912
+}
+
+priv fn lzip_dict_size(b: u8) -> u64 {
+    let base: u64 = 1 << (b & 0x1F).to_u64()
+    base - (base / 16) * (b >> 5).to_u64()
+}
+
+pub fn decode_lzip(data: [u8]) -> Content {
+    let out: Vec<u8> = []
+    let p: u64 = 0
+    let members: u64 = 0
+    while p < data.len() {
+        if members > 0 && !(data.len() - p >= 4 && data[p] == 'L' && data[p + 1] == 'Z' && data[p + 2] == 'I' && data[p + 3] == 'P') {
+            return Content { data: out, status: .Corrupt }
+        }
+        if !lzip_header_ok(data[p..data.len()]) {
+            return Content { data: out, status: if data.len() - p < 6 { .Truncated } else { .Corrupt } }
+        }
+        let dict_size = lzip_dict_size(data[p + 5])
+        let d = Lzma {}
+        d.reset_state()
+        let start = out.len()
+        if !d.rc_init(data, p + 6, data.len()) {
+            return Content { data: out, status: if d.overrun { .Truncated } else { .Corrupt } }
+        }
+        let r = d.run(data, mut out, start, dict_size, std.u64.MAX)
+        match r {
+            .Marker => {}
+            .Truncated => return Content { data: out, status: .Truncated },
+            _ => return Content { data: out, status: .Corrupt },
+        }
+        // The encoder's flush leaves at most one byte the decoder did not normalise in;
+        // the trailer's member size tells which.
+        let trailer = d.pos
+        if data.len() - trailer < 20 {
+            return Content { data: out, status: .Truncated }
+        }
+        if data.len() - trailer >= 21 && rd_le32(data, trailer + 13) | (rd_le32(data, trailer + 17) << 32) == trailer + 21 - p {
+            trailer += 1
+        }
+        let crc = rd_le32(data, trailer)
+        if std.hash.crc32(out[start..out.len()]).to_u64() != crc {
+            return Content { data: out, status: .Corrupt }
+        }
+        p = trailer + 20
+        members += 1
+    }
+    Content { data: out, status: if members == 0 { .Truncated } else { .Ok } }
+}
+
+/// A raw LZMA stream of `size` bytes (or up to an end marker), as 7z's LZMA coder holds.
+priv fn lzma1_decode(input: [u8], props: u64, dict: u64, size: u64) -> Content {
+    let d = Lzma {}
+    if !d.set_props(props) {
+        return Content { data: [], status: .Corrupt }
+    }
+    d.reset_state()
+    let out: Vec<u8> = Vec.with_capacity(std.num.min(size, 1 << 28))
+    if !d.rc_init(input, 0, input.len()) {
+        return Content { data: out, status: if d.overrun { .Truncated } else { .Corrupt } }
+    }
+    let r = d.run(input, mut out, 0, dict, size)
+    let st = match r {
+        .Limit | .Marker => Status.Ok,
+        .Truncated => Status.Truncated,
+        .Corrupt => Status.Corrupt,
+    }
+    Content { data: out, status: st }
+}

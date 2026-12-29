@@ -1,0 +1,151 @@
+namespace bleaks.cli
+
+// Command-line parsing against betterleaks' Kong behaviour (observed with the 2.0.3 binary).
+
+priv fn p(args: Vec<str>) -> Cli {
+    parse(expand_shorthands(args)) catch { e => Cli { command_name: "ERROR ${e.code}: ${e.msg}" } }
+}
+
+priv fn err(args: Vec<str>) -> (u8, str) {
+    match try parse(expand_shorthands(args)) {
+        .Ok(_) => (0, ""),
+        .Err(e) => (e.code, e.msg.clone()),
+    }
+}
+
+test "no arguments print the help" {
+    assert p([]).command == .Help
+    assert p(["--help"]).command == .Help
+    assert p(["--help"]).help
+    let fs = p(["fs", "-h"])
+    assert fs.command == .Fs && fs.help
+}
+
+test "commands, aliases and the default auto command" {
+    assert p(["fs", "."]).command == .Fs
+    assert p(["filesystem", "a", "b"]).args == ["a", "b"]
+    assert p(["git"]).command == .Git
+    assert p(["stdin"]).command == .Stdin
+    assert p(["version"]).command == .Version
+    let auto = p(["some/path", "-s"])
+    assert auto.command == .Auto && auto.args == ["some/path"] && auto.silent
+    // Flags alone still select auto (it scans "."); a positional that names no command too.
+    assert p(["-s"]).command == .Auto
+    assert p(["frob"]).command == .Auto
+    assert p(["github", "x"]).command == .Unsupported
+}
+
+test "flags may come before the command" {
+    let c = p(["-s", "-o", "r.json", "--max-commits", "3", "git", "repo"])
+    assert c.command == .Git
+    assert c.args == ["repo"]
+    assert c.silent && c.output == "r.json" && c.max_commits == 3
+    // Only the first positional is routed: a later command name is a target.
+    let a = p([".", "fs"])
+    assert a.command == .Auto && a.args == [".", "fs"]
+}
+
+test "config subcommands" {
+    let ids = p(["config", "show", "ids", "c.toml"])
+    assert ids.command == .ConfigShowIds && ids.args == ["c.toml"]
+    let toml = p(["config", "show", "c.toml"])
+    assert toml.command == .ConfigShowToml && toml.args == ["c.toml"]
+    let hash = p(["config", "hash", "--rule", "github-pat"])
+    assert hash.command == .ConfigHash && hash.rule == "github-pat"
+    assert p(["config", "path"]).command == .ConfigPath
+    assert p(["config", "check"]).command == .ConfigCheck
+    let group = p(["config"])
+    assert group.help && group.command_name == "config"
+}
+
+test "values: attached, separate, short clusters and lists" {
+    let c = p(["fs", "-sj2", "--max-decode-depth=0", "--confidence", "HIGH", "-c=x.toml"])
+    assert c.silent && c.jobs == 2 && c.max_decode_depth == 0 && c.confidence == "HIGH"
+    assert c.config == "x.toml"
+    let lists = p(["fs", "--disable-rule", "a,b", "-dr", "c", "-dr=d", "-ir=e", "--allow-signature", "x,y"])
+    assert lists.disable_rules == ["a", "b", "c", "d"]
+    assert lists.isolate_rules == ["e"]
+    assert lists.allow_signatures == ["x,y"]
+    let attrs = p(["stdin", "--set-attr", "path=a,b.yml", "--set-attr", "k=v"])
+    assert attrs.set_attr == ["path=a,b.yml", "k=v"]
+    let git = p(["git", "--include", "commit-messages,merges", "--exclude=history"])
+    assert git.include == ["commit-messages", "merges"] && git.exclude == ["history"]
+    let b = p(["fs", "--silent=false", "--no-color=true"])
+    assert !b.silent && b.no_color
+}
+
+test "redact is a boolean-like flag" {
+    assert p(["fs", "--redact"]).redact == 100
+    assert p(["fs", "--redact=50"]).redact == 50
+    let sep = p(["fs", "--redact", "50", "a.txt"])
+    assert sep.redact == 100 && sep.args == ["50", "a.txt"]
+    // Over 100 parses; the scanner rejects it later (exit 1, incomplete scan).
+    assert p(["fs", "--redact=150"]).redact == 150
+    assert err(["fs", "--redact=x"]).0 == 80
+}
+
+test "-dr and -ir expand only before --" {
+    assert expand_shorthands(["-dr", "a", "--", "-ir"]) == ["--disable-rule", "a", "--", "-ir"]
+    let c = p(["fs", "--", "-weird"])
+    assert c.args == ["-weird"]
+}
+
+test "unknown and out-of-scope flags exit 126" {
+    assert err(["fs", "--bogus"]) == (126, "unknown flag --bogus")
+    assert err(["fs", "--revision", "x", "."]) == (126, "unknown flag --revision")
+    assert err(["stdin", "--max-archive-depth", "1"]).0 == 126
+    assert err(["fs", "-Z"]) == (126, "unknown flag -Z")
+}
+
+test "bad values exit 80 with Kong's messages" {
+    assert err(["fs", "-j", "x", "."]) == (80, "--jobs: expected a valid 64 bit int but got \"x\"")
+    assert err(["fs", "-j", "-1"]) == (80, "--jobs: expected int value but got \"-1\" (short flag); perhaps try --jobs=\"-1\"?")
+    assert err(["fs", "--max-target-megabytes=x"]).1 == "--max-target-megabytes: expected a valid 64 bit int but got \"x\""
+    assert err(["version", "extra"]) == (80, "unexpected argument extra")
+    assert err(["git", "a", "b"]) == (80, "unexpected argument b")
+    assert err(["stdin", "x"]).0 == 80
+}
+
+test "scan flag validation" {
+    assert validate_scan_flags(p(["fs", "--confidence", "foo"])) == "invalid confidence \"foo\" (expected low, medium, or high)"
+    assert validate_scan_flags(p(["fs", "--confidence", " Medium "])) == ""
+    assert validate_scan_flags(p(["fs", "--allow-signature", "x", "--no-allow-signatures"])) == "--allow-signature and --no-allow-signatures cannot be combined"
+    assert validate_scan_flags(p(["fs", "--allow-signature="])) == "--allow-signature must not be empty"
+    assert validate_scan_flags(p(["fs", "--jobs=-2"])) == "--jobs must be non-negative"
+    assert validate_scan_flags(p(["fs", "--status", "valid"])) == "--status requires --validate or --analyze"
+}
+
+test "integers parse like strconv.ParseInt with base 0" {
+    assert parse_int("42") == .Some(42)
+    assert parse_int("-7") == .Some(-7)
+    assert parse_int("0x1f") == .Some(31)
+    assert parse_int("010") == .Some(8)
+    assert parse_int("1_000") == .Some(1000)
+    assert parse_int("") == .None
+    assert parse_int("12a") == .None
+    assert parse_int("99999999999999999999") == .None
+}
+
+test "history dates" {
+    assert parse_history_date("1970-01-02", false) == .Some(86400 * 1_000_000_000)
+    assert parse_history_date("1970-01-01", true) == .Some(86400 * 1_000_000_000 - 1)
+    assert parse_history_date("1970-01-01T01:00:00+01:00", false) == .Some(0)
+    assert parse_history_date("1970-01-01T00:00:01.5Z", false) == .Some(1_500_000_000)
+    assert parse_history_date("2021-02-30", false) == .None
+    assert parse_history_date("yesterday", false) == .None
+}
+
+test "nested targets are dropped" {
+    assert remove_nested(["a", "a/b", "c"], "/w") == ["a", "c"]
+    assert remove_nested([".", "./x"], "/w") == ["."]
+    assert remove_nested(["ab", "a"], "/w") == ["ab", "a"]
+}
+
+test "the default prefilter is read as a list of path regexes" {
+    let cfg = bleaks.config.default_rules_unchecked() catch { _ => bleaks.config.Config {} }
+    let list = path_regexes(cfg.prefilter) ?? []
+    assert list.len() == 22
+    assert list[0] == "gitleaks\\.toml"
+    assert path_regexes("matchesAny(attributes[\"path\"], [`a`]) || true").is_none()
+    assert path_regexes("matchesAny(attributes[\"resource\"], [`a`])").is_none()
+}

@@ -1,0 +1,411 @@
+namespace bleaks.guards
+
+/// A keyword occurrence: pattern `pattern` at `start..end` of the text.
+@derive(Copy, std.Eq, std.Show)
+pub struct Hit {
+    pub pattern: u32
+    pub start: u64
+    pub end: u64
+}
+
+/// Keyword hits with positions, as betterleaks' `ahocorasick.Matcher.Visit` reports them
+/// (internal/ahocorasick/matcher.go:202-313): every occurrence of every pattern, overlapping ones
+/// included, ASCII case ignored, `ſ` (U+017F) and `K` (U+212A) read as `s` and `k`; ordered by
+/// end offset, and at one end longer patterns first (a state's own output, then those inherited
+/// through failure links). Patterns with a non-ASCII byte never match (matcher.go:66-71).
+pub struct Matcher {
+    priv classes: [u8; 256]
+    priv nclasses: u64
+    /// `delta[state + class]`, states premultiplied by `nclasses`.
+    priv delta: Vec<u32>
+    /// Premultiplied states at or above this one end a pattern.
+    priv first_out: u64
+    priv out_start: Vec<u32>
+    priv out_ids: Vec<u32>
+    priv lengths: Vec<u64>
+    /// The longest pattern that can match, in bytes.
+    priv max_len: u64 = 0
+    /// `pairs[b0 | b1 << 8] != 0` when the byte pair can be the first or second pair of a match
+    /// (`prefixPairs`, internal/ahocorasick/prefix.go); empty when a pattern is shorter than 3.
+    priv pairs: Vec<u8> = []
+}
+
+pub fn Matcher.build(patterns: [str]) -> Matcher {
+    let classes = [0u8; 256]
+    let nclasses: u64 = 1
+    let lengths: Vec<u64> = []
+    for p in patterns {
+        let b: [u8] = p
+        lengths.push(b.len())
+        if !std.bytes.is_ascii(b) {
+            continue
+        }
+        for c in b {
+            let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+            if classes[lc.to_u64()] == 0 {
+                classes[lc.to_u64()] = nclasses.to_u8()
+                nclasses += 1
+            }
+        }
+    }
+    for c in 65..=90 {
+        let upper: u64 = c
+        classes[upper] = classes[upper + 32]
+    }
+    let children: Vec<Vec<(u8, u32)>> = [[]]
+    let links: Vec<u32> = [0u32]
+    let outs: Vec<Vec<u32>> = [[]]
+    for pi in 0..patterns.len() {
+        let b: [u8] = patterns[pi]
+        if b.len() == 0 || !std.bytes.is_ascii(b) {
+            continue
+        }
+        let s: u32 = 0
+        for c in b {
+            let cls = classes[c.to_u64()]
+            let next: u32 = 0
+            for e in children[s.to_u64()] {
+                if e.0 == cls {
+                    next = e.1
+                }
+            }
+            if next == 0 {
+                next = children.len().to_u32()
+                children.push([])
+                links.push(0)
+                outs.push([])
+                children[s.to_u64()].push((cls, next))
+            }
+            s = next
+        }
+        outs[s.to_u64()].push(pi.to_u32())
+    }
+    let n = children.len()
+    let delta: Vec<u32> = Vec.filled(n * nclasses, 0u32)
+    let queue: Vec<u32> = []
+    for e in children[0] {
+        delta[e.0.to_u64()] = e.1
+        queue.push(e.1)
+    }
+    let qi: u64 = 0
+    while qi < queue.len() {
+        let s = queue[qi].to_u64()
+        qi += 1
+        let f = links[s].to_u64()
+        // A state's own pattern first, then the shorter ones its failure link ends.
+        let inherited = outs[f].clone()
+        outs[s].append_move(move inherited)
+        for c in 0..nclasses {
+            delta[s * nclasses + c] = delta[f * nclasses + c]
+        }
+        for e in children[s] {
+            let t = e.1.to_u64()
+            links[t] = if s == 0 { 0 } else { delta[f * nclasses + e.0.to_u64()] }
+            delta[s * nclasses + e.0.to_u64()] = e.1
+            queue.push(e.1)
+        }
+    }
+    // States without outputs first (the root stays 0), then premultiply.
+    let order: Vec<u64> = []
+    for s in 0..n {
+        if outs[s].is_empty() { order.push(s) }
+    }
+    let quiet = order.len()
+    for s in 0..n {
+        if !outs[s].is_empty() { order.push(s) }
+    }
+    let renum: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        renum[order[i]] = i
+    }
+    let table: Vec<u32> = Vec.filled(n * nclasses, 0u32)
+    for i in 0..n {
+        let old = order[i]
+        for c in 0..nclasses {
+            table[i * nclasses + c] = (renum[delta[old * nclasses + c].to_u64()] * nclasses).to_u32()
+        }
+    }
+    let out_start: Vec<u32> = []
+    let out_ids: Vec<u32> = []
+    for i in 0..n {
+        out_start.push(out_ids.len().to_u32())
+        for k in outs[order[i]] {
+            out_ids.push(k)
+        }
+    }
+    out_start.push(out_ids.len().to_u32())
+    let max_len: u64 = 0
+    for p in patterns {
+        let b: [u8] = p
+        if std.bytes.is_ascii(b) {
+            max_len = std.num.max(max_len, b.len())
+        }
+    }
+    Matcher { classes, nclasses, delta: table, first_out: quiet * nclasses, out_start, out_ids, lengths, max_len, pairs: prefix_pairs(patterns) }
+}
+
+/// `compilePrefixPairs` for ASCII-folded patterns: every case spelling of each pattern's first
+/// two byte pairs. The walk sees `ſ` and `K` already spelled `s` and `k` (`visit`).
+priv fn prefix_pairs(patterns: [str]) -> Vec<u8> {
+    let usable: u64 = 0
+    for p in patterns {
+        let b: [u8] = p
+        if !std.bytes.is_ascii(b) {
+            continue
+        }
+        if b.len() < 3 {
+            return []
+        }
+        usable += 1
+    }
+    if usable == 0 {
+        return []
+    }
+    let pairs: Vec<u8> = Vec.filled(65536, 0u8)
+    for p in patterns {
+        let b: [u8] = p
+        if !std.bytes.is_ascii(b) {
+            continue
+        }
+        for e0 in case_spellings(b[0]) {
+            for e1 in case_spellings(b[1]) {
+                pairs[e0.to_u64() | (e1.to_u64() << 8)] = 1
+                for e2 in case_spellings(b[2]) {
+                    pairs[e1.to_u64() | (e2.to_u64() << 8)] = 1
+                }
+            }
+        }
+    }
+    pairs
+}
+
+priv fn case_spellings(c: u8) -> Vec<u8> {
+    let lc = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+    if lc >= 'a' && lc <= 'z' { [lc, lc - 32] } else { [lc] }
+}
+
+/// Replace `hits` with the keyword hits of `text`, in betterleaks' visiting order.
+pub fn Matcher.visit(m: Matcher, text: [u8], mut hits: Vec<Hit>) {
+    hits.clear()
+    if m.lengths.is_empty() || text.is_empty() {
+        return
+    }
+    if !has_unicode_fold(text) {
+        m.walk(text, mut hits)
+        return
+    }
+    // Spell each fold as its ASCII letter, then map offsets back to the text.
+    let folded = std.bytes.Bytes.with_capacity(text.len())
+    let source: Vec<u64> = []
+    let i: u64 = 0
+    while i < text.len() {
+        source.push(i)
+        if i + 1 < text.len() && text[i] == 0xc5 && text[i + 1] == 0xbf {
+            folded.push_byte('s')
+            i += 2
+        } else if i + 2 < text.len() && text[i] == 0xe2 && text[i + 1] == 0x84 && text[i + 2] == 0xaa {
+            folded.push_byte('k')
+            i += 3
+        } else {
+            folded.push_byte(text[i])
+            i += 1
+        }
+    }
+    source.push(text.len())
+    m.walk(folded.view_of(), mut hits)
+    for h in mut hits {
+        h.start = source[h.start]
+        h.end = source[h.end]
+    }
+}
+
+/// betterleaks' `Visit` loop (internal/ahocorasick/matcher.go:202-334). Every 4096 bytes a
+/// sample of byte pairs picks a mode. In sparse text, the walk skips, while at the root, the
+/// starts that `pairs` rules out. In dense text, four lanes walk at once to keep four loads in
+/// flight; lanes 1-3 first walk the `max_len` bytes before their start without reporting, so
+/// each starts in the state a single walk would have there, and the lanes' hits concatenate in
+/// end order.
+@overflow(wrap)
+priv fn Matcher.walk(m: Matcher, text: [u8], mut hits: Vec<Hit>) {
+    let n = text.len()
+    if m.max_len == 0 {
+        return
+    }
+    let delta = m.delta.view_of()
+    let first_out = m.first_out
+    let has_pairs = !m.pairs.is_empty()
+    let s: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let end = std.num.min(n, i + 4096)
+        if has_pairs && !m.dense(text, i, end) {
+            while i < end {
+                if s == 0 {
+                    i += m.skip(text, i)
+                    if i >= n {
+                        break
+                    }
+                }
+                s = delta[s + m.classes[text[i].to_u64()].to_u64()].to_u64()
+                i += 1
+                if s >= first_out {
+                    m.emit(s, i, mut hits)
+                }
+            }
+            continue
+        }
+        if end - i >= 4 * (m.max_len + 64) {
+            let (ni, ns) = m.walk4(text, i, end, s, mut hits)
+            i = ni
+            s = ns
+        }
+        while i < end {
+            s = delta[s + m.classes[text[i].to_u64()].to_u64()].to_u64()
+            i += 1
+            if s >= first_out {
+                m.emit(s, i, mut hits)
+            }
+        }
+    }
+}
+
+/// `dense`: whether at least 4 of 16 sampled pairs in the next 64 bytes can start a match.
+priv fn Matcher.dense(m: Matcher, text: [u8], i: u64, end: u64) -> bool {
+    if end - i < 64 {
+        return true
+    }
+    let hits: u64 = 0
+    let k: u64 = 0
+    while k < 64 {
+        hits += m.pairs[text[i + k].to_u64() | (text[i + k + 1].to_u64() << 8)].to_u64()
+        k += 4
+    }
+    hits >= 4
+}
+
+/// `skip`: how many starts from `i` on cannot begin a match. A match starting at `j` or `j + 1`
+/// has one of its first two pairs at `j + 1`.
+priv fn Matcher.skip(m: Matcher, text: [u8], i: u64) -> u64 {
+    let n = text.len()
+    if n - i < 3 {
+        return 0
+    }
+    let pairs = m.pairs.view_of()
+    let base = i + 1
+    let j: u64 = 0
+    while n - base - j >= 8 {
+        let p = base + j
+        let any = pairs[text[p].to_u64() | (text[p + 1].to_u64() << 8)] | pairs[text[p + 2].to_u64() | (text[p + 3].to_u64() << 8)]
+            | pairs[text[p + 4].to_u64() | (text[p + 5].to_u64() << 8)] | pairs[text[p + 6].to_u64() | (text[p + 7].to_u64() << 8)]
+        if any != 0 {
+            break
+        }
+        j += 8
+    }
+    while n - base - j >= 2 {
+        let p = base + j
+        if pairs[text[p].to_u64() | (text[p + 1].to_u64() << 8)] != 0 {
+            break
+        }
+        j += 2
+    }
+    j
+}
+
+/// `visitDense4` over `text[start..end]` from state `s0`: returns where it stopped and the state
+/// there; the rest of the range is the caller's.
+@overflow(wrap)
+priv fn Matcher.walk4(m: Matcher, text: [u8], start: u64, end: u64, state: u64, mut hits: Vec<Hit>) -> (u64, u64) {
+    let delta = m.delta.view_of()
+    let first_out = m.first_out
+    let lane = (end - start) / 4
+    let p1 = start + lane
+    let p2 = p1 + lane
+    let p3 = p2 + lane
+    let w = m.max_len
+    let s1: u64 = 0
+    let s2: u64 = 0
+    let s3: u64 = 0
+    for k in 0..w {
+        s1 = delta[s1 + m.classes[text[p1 - w + k].to_u64()].to_u64()].to_u64()
+        s2 = delta[s2 + m.classes[text[p2 - w + k].to_u64()].to_u64()].to_u64()
+        s3 = delta[s3 + m.classes[text[p3 - w + k].to_u64()].to_u64()].to_u64()
+    }
+    let s0 = state
+    let h1: Vec<Hit> = []
+    let h2: Vec<Hit> = []
+    let h3: Vec<Hit> = []
+    for k in 0..lane {
+        s0 = delta[s0 + m.classes[text[start + k].to_u64()].to_u64()].to_u64()
+        s1 = delta[s1 + m.classes[text[p1 + k].to_u64()].to_u64()].to_u64()
+        s2 = delta[s2 + m.classes[text[p2 + k].to_u64()].to_u64()].to_u64()
+        s3 = delta[s3 + m.classes[text[p3 + k].to_u64()].to_u64()].to_u64()
+        if s0 >= first_out || s1 >= first_out || s2 >= first_out || s3 >= first_out {
+            if s0 >= first_out { m.emit(s0, start + k + 1, mut hits) }
+            if s1 >= first_out { m.emit(s1, p1 + k + 1, mut h1) }
+            if s2 >= first_out { m.emit(s2, p2 + k + 1, mut h2) }
+            if s3 >= first_out { m.emit(s3, p3 + k + 1, mut h3) }
+        }
+    }
+    hits.append_move(move h1)
+    hits.append_move(move h2)
+    hits.append_move(move h3)
+    (p3 + lane, s3)
+}
+
+/// One automaton over `text[lo..hi]` from the root: the reference the fast walk must agree with.
+@overflow(wrap)
+priv fn Matcher.walk_plain(m: Matcher, text: [u8], mut hits: Vec<Hit>) {
+    let delta = m.delta.view_of()
+    let s: u64 = 0
+    for i in 0..text.len() {
+        s = delta[s + m.classes[text[i].to_u64()].to_u64()].to_u64()
+        if s >= m.first_out {
+            m.emit(s, i + 1, mut hits)
+        }
+    }
+}
+
+/// The hits of (premultiplied) state `s` ending at `end`, longest first.
+@overflow(wrap)
+priv fn Matcher.emit(m: Matcher, s: u64, end: u64, mut hits: Vec<Hit>) {
+    let st = s / m.nclasses
+    for k in m.out_start[st].to_u64()..m.out_start[st + 1].to_u64() {
+        let id = m.out_ids[k]
+        hits.push(Hit { pattern: id, start: end - m.lengths[id.to_u64()], end })
+    }
+}
+
+/// Whether `text` holds `ſ` (C5 BF) or `K` (E2 84 AA). Two substring searches, not a search for
+/// the lead bytes: binary data has a C5 or E2 every 128 bytes.
+priv fn has_unicode_fold(text: [u8]) -> bool {
+    let n = text.len()
+    let long_s: [u8] = "\u{17f}"
+    let kelvin: [u8] = "\u{212a}"
+    std.bytes.find(text, 0, n, long_s) < n || std.bytes.find(text, 0, n, kelvin) < n
+}
+
+test "the skipping and four-lane walks report the plain walk's hits in its order" {
+    let m = Matcher.build(["ecret", "secret", "key", "api_key", "ghp_", "e-k"])
+    let dense = "secret key api_key apikey ghp_x e-key "
+    let sparse = "lorem ipsum dolor sit amet "
+    for at in [0u64, 1, 2, 3, 7, 8, 9, 1020, 1023, 1024, 1025, 2047, 2048, 3071, 3072, 4095, 4096, 4097, 8190, 9000, 11999] {
+        for mode in 0..3 {
+            let text = std.bytes.Bytes.new()
+            while text.len() < 12000 {
+                text.push_str(if mode == 0 { sparse } else if mode == 1 { dense } else if (text.len() / 4096) % 2 == 0 { dense } else { sparse })
+            }
+            let buf = text.slice_mut(0, text.len())
+            let word: [u8] = "SECRET API_KEY"
+            for k in 0..std.num.min(word.len(), buf.len() - at) {
+                buf[at + k] = word[k]
+            }
+            let b: [u8] = text.view_of()
+            let want: Vec<Hit> = []
+            m.walk_plain(b, mut want)
+            let got: Vec<Hit> = []
+            m.visit(b, mut got)
+            assert got == want
+        }
+    }
+}

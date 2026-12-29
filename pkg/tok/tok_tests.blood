@@ -1,0 +1,57 @@
+namespace tok
+
+// betterleaks' internal/tokenizer/tokenizer_test.go TestCounter cases.
+test "count_tokens matches betterleaks' readable cases" {
+    assert count_tokens("") == 0
+    assert count_tokens("MIGRATE_HELM_2TO3") == 9
+    assert count_tokens("linkedinX9qB2mK7pR4zT8") == 15
+    assert count_tokens("this-is-a-long-readable-placeholder-value") == 7
+    assert count_tokens("ghp_aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5") == 38
+    assert count_tokens("line one\r\nline two\n\nline three") == 8
+    assert count_tokens("<|endoftext|>") == 7
+    assert count_tokens("こんにちは世界") == 4
+    assert count_tokens("🔐 secrets café") == 5
+    let long = ""
+    for _ in 0..1000 {
+        long.push("a")
+    }
+    assert count_tokens(long) == 125
+}
+
+// betterleaks' internal/words/search_test.go cases.
+test "contains_word matches betterleaks' cases" {
+    assert !contains_word("", 3)
+    assert !contains_word("ab", 3)
+    assert !contains_word("xyzabc", 3)
+    assert contains_word("pass", 3)
+    assert contains_word("password", 3)
+    assert contains_word("xxwordxx", 3)
+    assert contains_word("word", 4)
+    assert !contains_word("aba", 4)
+    assert contains_word("xxPaSsWoRdxx", 5)
+}
+
+test "contains_word lowercases U+212A and U+0130 to ASCII" {
+    assert contains_word("\u{212A}itten", 6)
+    assert !contains_word("Kxitten", 6)
+    assert contains_word("\u{0130}nfo", 4)
+}
+
+test "filters" {
+    assert !fails_token_efficiency("")
+    assert token_ratio("") == 0.0
+    assert fails_token_efficiency("this-is-a-long-readable-placeholder-value")
+    assert !fails_token_efficiency("ghp_aB3dE5fG7hI9jK1mN3pQ5rS7tU9vW1xY3zA5")
+    assert token_ratio("MIGRATE_HELM_2TO3") == 17.0 / 9.0
+}
+
+test "invalid UTF-8 counts like Go" {
+    let bad: [u8; 3] = [0x61, 0xFF, 0x62]
+    assert count_tokens(bad) == count_tokens("a\u{FFFD}b")
+}
+
+test "ascii_class equals regexp2's classes" {
+    for c in 0..128 {
+        assert ascii_class(c.to_u8()) == ASCII_CLASS[c]
+    }
+}
