@@ -89,6 +89,10 @@ priv fn case_symlinks_are_ignored_unless_followed(root: str) needs { std.sys.Fs 
 }
 
 test "symlinks are ignored unless followed" {
+    if std.os.target() is .Windows {
+        // Creating symlinks on Windows needs elevation or Developer Mode.
+        return
+    }
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.with_prefix("bleaks-link")?
         let r = try case_symlinks_are_ignored_unless_followed(t.path())

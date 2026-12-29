@@ -95,6 +95,17 @@ Findings are written in a different (also nondeterministic) order; compare repor
 text omits the unsupported commands and flags, and the banner and `version` say bleaks. If you
 find any other difference, please [open an issue](../../issues) with a minimal input.
 
+## Need gitleaks compatibility?
+
+bleaks follows betterleaks, which dropped several gitleaks features. If you rely on them, use
+[bleak](https://github.com/ricardo-devis-agullo/bleak), the Blood port of gitleaks 8.30.1:
+
+- `.gitleaks.toml` in the scanned directory, with gitleaks' allowlists and `[extend]`.
+- `.gitleaksignore` fingerprints, loaded automatically.
+- Baselines (`--baseline-path`).
+- JSON, CSV, SARIF and JUnit reports.
+- gitleaks' command line (`dir`, `git --log-opts`, `stdin`, `-f`/`-r`) and its 222 default rules.
+
 ## Benchmarks
 
 bleaks against the official betterleaks 2.0.3 release (linux x64), same input, same flags,

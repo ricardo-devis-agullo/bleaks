@@ -45,8 +45,14 @@ priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Paths use the host's syntax, so a Windows drive path counts as absolute.
+pub fn host_resolve(dir: str, path: str) -> str {
+    let f = std.path.host_flavor()
+    if std.path.is_abs_in(f, path) { std.path.normalize_in(f, path) } else { std.path.normalize_in(f, std.path.join_in(f, dir, path)) }
+}
+
 priv fn resolve_from(dir: str, path: str) -> str {
-    if std.path.is_abs(path) { std.path.normalize(path) } else { std.path.normalize(std.path.join(dir, path)) }
+    host_resolve(dir, path)
 }
 
 priv fn is_git_dir(dir: str) -> bool needs { std.sys.Fs } {
@@ -60,11 +66,8 @@ priv fn is_git_dir(dir: str) -> bool needs { std.sys.Fs } {
 }
 
 priv fn absolute(path: str) -> str needs { std.sys.Fs } {
-    if std.path.is_abs(path) {
-        return std.path.normalize(path)
-    }
     let cwd = std.sys.Fs.resolve(".") catch { _ => "." }
-    std.path.normalize(std.path.join(cwd, path))
+    host_resolve(cwd, path)
 }
 
 /// Find the repository containing `path` the way Git does (`layout.go:32-70`) and open it.
@@ -74,7 +77,7 @@ pub fn Repo.open(path: str) -> Repo needs { std.sys.Fs } fails { HistoryError } 
         fail HistoryError.Missing { msg: "repository does not exist: $path" }
     }
     if !is_dir(dir) {
-        dir = std.path.parent(dir) catch { _ => dir.clone() }
+        dir = std.path.parent_in(std.path.host_flavor(), dir) catch { _ => dir.clone() }
     }
     loop {
         let dot_git = std.path.join(dir, ".git")
@@ -93,7 +96,7 @@ pub fn Repo.open(path: str) -> Repo needs { std.sys.Fs } fails { HistoryError } 
         if is_git_dir(dir) {
             return open_layout(dir)?
         }
-        let parent = std.path.parent(dir) catch { _ => dir.clone() }
+        let parent = std.path.parent_in(std.path.host_flavor(), dir) catch { _ => dir.clone() }
         if parent == dir || parent.is_empty() {
             fail HistoryError.Missing { msg: "repository does not exist: $path" }
         }

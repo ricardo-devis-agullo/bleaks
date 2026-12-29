@@ -257,7 +257,7 @@ pub fn Store.open(objects_dir: str, width: u64) -> Store needs { std.sys.Fs } fa
                 if l.is_empty() || l.starts_with("#") {
                     continue
                 }
-                alts.push(if std.path.is_abs(l) { l.clone() } else { std.path.normalize(std.path.join(dir, l)) })
+                alts.push(host_resolve(dir, l))
             }
             let i = alts.len()
             while i > 0 {
